@@ -1634,6 +1634,23 @@ class IntercomProApp:
         acc_label = str(acc.get("label") or self.device_info.name)
         self.ringing_account_id = acc_id
 
+        # Immediately capture & cache the LIVE caller photo at the exact moment of the ring!
+        ring_api = self.account_apis.get(acc_id)
+        if ring_api:
+            def _snap_caller():
+                data = ring_api.get_snapshot(timestamp=None)
+                if data:
+                    p = os.path.join(self.thumb_cache_dir, f"{acc_id}_{ev.timestamp}.jpg")
+                    try:
+                        with open(p, "wb") as f:
+                            f.write(data)
+                    except Exception:
+                        pass
+                    if self.running and acc_id == str(self.active_account.get("id")):
+                        self.root.after(0, self._render_events_list)
+
+            threading.Thread(target=_snap_caller, daemon=True).start()
+
         if acc_id == str(self.active_account.get("id")):
             self._render_events_list()
             self.timeline.set_events(self.call_events, self.cam_events)
@@ -1754,6 +1771,9 @@ class IntercomProApp:
         in_archive = (int(time.time()) - ev.timestamp) <= self.device_info.quota_seconds
         acc_id = str(self.active_account.get("id") or "")
         api = self.api
+        cache_path = os.path.join(self.thumb_cache_dir, f"{acc_id}_{ev.timestamp}.jpg")
+        has_cached_photo = os.path.exists(cache_path) and os.path.getsize(cache_path) > 500
+        photo_available = in_archive or has_cached_photo
 
         card = ctk.CTkFrame(
             self.events_scroll, fg_color=C_CARD, corner_radius=12, border_width=1, border_color=C_BORDER
@@ -1764,11 +1784,23 @@ class IntercomProApp:
         inner.pack(fill="x", padx=8, pady=8)
 
         thumb_lbl = ctk.CTkLabel(
-            inner, text="", image=self._placeholder_thumb, width=90, height=56, cursor="hand2"
+            inner,
+            text="" if photo_available else ">72ч",
+            image=self._placeholder_thumb if photo_available else None,
+            fg_color="transparent" if photo_available else C_TRACK,
+            text_color=C_TEXT_MUTED,
+            corner_radius=8,
+            font=(FONT_FAMILY, 10, "bold"),
+            width=90,
+            height=56,
+            cursor="hand2" if photo_available else "arrow",
         )
         thumb_lbl.pack(side="left", padx=(0, 8))
-        thumb_lbl.bind("<Button-1>", lambda _e: self._open_event_snapshot_modal(ev))
-        HoverTooltip(thumb_lbl, "Открыть фото с зумом")
+        if photo_available:
+            thumb_lbl.bind("<Button-1>", lambda _e: self._open_event_snapshot_modal(ev))
+            HoverTooltip(thumb_lbl, "Открыть реальный кадр звонка с зумом")
+        else:
+            HoverTooltip(thumb_lbl, "Звонок старше 72ч — облачный архив уже очищен")
 
         info = ctk.CTkFrame(inner, fg_color="transparent")
         info.pack(side="left", fill="both", expand=True)
@@ -1792,14 +1824,15 @@ class IntercomProApp:
         actions_row = ctk.CTkFrame(info, fg_color="transparent")
         actions_row.pack(fill="x")
 
-        photo_btn = ctk.CTkButton(
-            actions_row, text="Фото", image=self.icons.get("camera", 12, C_TEXT), compound="left",
-            width=66, height=25, corner_radius=7, fg_color=C_CARD_HOVER, hover_color="#2a344d",
-            border_width=1, border_color=C_BORDER, text_color=C_TEXT, font=(FONT_FAMILY, 10, "bold"),
-            command=lambda: self._open_event_snapshot_modal(ev),
-        )
-        photo_btn.pack(side="left", padx=(0, 4))
-        HoverTooltip(photo_btn, "Открыть снимок звонящего")
+        if photo_available:
+            photo_btn = ctk.CTkButton(
+                actions_row, text="Фото", image=self.icons.get("camera", 12, C_TEXT), compound="left",
+                width=66, height=25, corner_radius=7, fg_color=C_CARD_HOVER, hover_color="#2a344d",
+                border_width=1, border_color=C_BORDER, text_color=C_TEXT, font=(FONT_FAMILY, 10, "bold"),
+                command=lambda: self._open_event_snapshot_modal(ev),
+            )
+            photo_btn.pack(side="left", padx=(0, 4))
+            HoverTooltip(photo_btn, "Открыть снимок звонящего из архива")
 
         if in_archive:
             def _play_video():
@@ -1825,6 +1858,14 @@ class IntercomProApp:
             dl_btn.configure(command=lambda ts=ev.timestamp, b=dl_btn, a=api: self._export_event_clip(ts - 10, 60, b, a))
             dl_btn.pack(side="left")
             HoverTooltip(dl_btn, "Скачать 1-минутный MP4 клип в Галерею")
+        elif not photo_available:
+            expired = ctk.CTkButton(
+                actions_row, text="Архив истёк (>72ч)", width=140, height=25, corner_radius=7,
+                fg_color=C_TRACK, hover_color=C_TRACK, border_width=1, border_color="#1d2333",
+                text_color=C_TEXT_MUTED, font=(FONT_FAMILY, 10), state="disabled",
+            )
+            expired.pack(side="left")
+            HoverTooltip(expired, "Облачный архив Дом.ру хранится 72 часа. Новые звонки сохраняются автоматически.")
         else:
             no_vid = ctk.CTkButton(
                 actions_row, text="Нет видео", width=82, height=25, corner_radius=7,
@@ -1832,9 +1873,10 @@ class IntercomProApp:
                 text_color=C_TEXT_MUTED, font=(FONT_FAMILY, 10), state="disabled",
             )
             no_vid.pack(side="left")
-            HoverTooltip(no_vid, "Видеоархив хранится 72 часа (доступно только фото)")
+            HoverTooltip(no_vid, "Видеоархив хранится 72 часа (сохранено только фото)")
 
-        self.thumb_executor.submit(self._load_thumbnail_worker, ev.timestamp, thumb_lbl, (90, 56), api, acc_id)
+        if photo_available:
+            self.thumb_executor.submit(self._load_thumbnail_worker, ev.timestamp, thumb_lbl, (90, 56), api, acc_id)
 
     def _create_cam_event_card(self, ce: CameraEvent) -> None:
         in_archive = (int(time.time()) - ce.timestamp) <= self.device_info.quota_seconds
@@ -1859,14 +1901,14 @@ class IntercomProApp:
         actions_row = ctk.CTkFrame(card, fg_color="transparent")
         actions_row.pack(fill="x", padx=10, pady=(2, 8))
 
-        ctk.CTkButton(
-            actions_row, text="Фото", image=self.icons.get("camera", 12, C_TEXT), compound="left",
-            width=72, height=26, corner_radius=7, fg_color=C_CARD_HOVER, hover_color="#2a344d",
-            border_width=1, border_color=C_BORDER, text_color=C_TEXT, font=(FONT_FAMILY, 10, "bold"),
-            command=lambda: self._open_timestamp_snapshot_modal(ce.timestamp, "Событие камеры"),
-        ).pack(side="left", padx=(0, 6))
-
         if in_archive:
+            ctk.CTkButton(
+                actions_row, text="Фото", image=self.icons.get("camera", 12, C_TEXT), compound="left",
+                width=72, height=26, corner_radius=7, fg_color=C_CARD_HOVER, hover_color="#2a344d",
+                border_width=1, border_color=C_BORDER, text_color=C_TEXT, font=(FONT_FAMILY, 10, "bold"),
+                command=lambda: self._open_timestamp_snapshot_modal(ce.timestamp, "Событие камеры"),
+            ).pack(side="left", padx=(0, 6))
+
             ctk.CTkButton(
                 actions_row, text="Видео", image=self.icons.get("play", 10, "#93c5fd"), compound="left",
                 width=76, height=26, corner_radius=7, fg_color=C_ARCHIVE_BG, hover_color="#1b3566",
@@ -1883,7 +1925,7 @@ class IntercomProApp:
             dl_btn.pack(side="left")
         else:
             no_vid = ctk.CTkButton(
-                actions_row, text="Нет видео", width=84, height=26, corner_radius=7,
+                actions_row, text="Архив истёк (>72ч)", width=140, height=26, corner_radius=7,
                 fg_color=C_TRACK, hover_color=C_TRACK, border_width=1, border_color="#1d2333",
                 text_color=C_TEXT_MUTED, font=(FONT_FAMILY, 10), state="disabled",
             )
@@ -1913,10 +1955,10 @@ class IntercomProApp:
                 dt = datetime.datetime.fromtimestamp(start_ts)
                 fname = f"clip_{dt.strftime('%Y%m%d_%H%M%S')}.mp4"
                 out_path = os.path.join(self.videos_dir, fname)
-                cmd = [
-                    "ffmpeg", "-y", "-rtsp_transport", "tcp", "-i", url,
-                    "-t", str(duration_sec), "-c", "copy", "-movflags", "+faststart", out_path,
-                ]
+                cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+                if url.lower().startswith("rtsp://"):
+                    cmd += ["-rtsp_transport", "tcp"]
+                cmd += ["-i", url, "-t", str(duration_sec), "-c", "copy", "-movflags", "+faststart", out_path]
                 creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
                 proc = subprocess.run(
                     cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -2115,7 +2157,7 @@ class IntercomProApp:
             except Exception:
                 pass
         api = api_override or self.api
-        data = api.get_snapshot(timestamp=ts)
+        data = api.get_snapshot(timestamp=ts, quota_seconds=self.device_info.quota_seconds)
         if data and save_disk:
             try:
                 with open(cache_path, "wb") as f:
@@ -2447,10 +2489,10 @@ class IntercomProApp:
 
             stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
             out_path = os.path.join(self.videos_dir, f"domru_{stamp}.mp4")
-            cmd = [
-                "ffmpeg", "-y", "-rtsp_transport", "tcp", "-i", url,
-                "-c", "copy", "-movflags", "+faststart", out_path,
-            ]
+            cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+            if url.lower().startswith("rtsp://"):
+                cmd += ["-rtsp_transport", "tcp"]
+            cmd += ["-i", url, "-c", "copy", "-movflags", "+faststart", out_path]
             try:
                 creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
                 proc = subprocess.Popen(

@@ -1,6 +1,7 @@
 import copy
 import json
 import os
+import subprocess
 import time
 import uuid
 from dataclasses import dataclass
@@ -476,26 +477,54 @@ class DomruAPI:
         except Exception as e:
             return False, f"Ошибка сети: {e}"
 
-    def get_snapshot(self, timestamp: Optional[int] = None) -> Optional[bytes]:
-        """Fetch live JPEG snapshot or historical archive snapshot at Unix timestamp."""
-        try:
-            if timestamp is None:
+    def get_snapshot(self, timestamp: Optional[int] = None, quota_seconds: int = 259200) -> Optional[bytes]:
+        """
+        Fetch JPEG snapshot:
+        - Live (timestamp=None): fast REST videosnapshots endpoint.
+        - Historical (timestamp=<unix_ts>): extracts the REAL archive frame at that exact second
+          via ffmpeg from the archive stream (because Dom.ru's /snapshots endpoint ignores TS and
+          always returns the current live image). Returns None if older than cloud archive quota.
+        """
+        if timestamp is None:
+            try:
                 r = self._get(
                     f"/rest/v1/places/{self.place_id}/accesscontrols/{self.door_id}/videosnapshots",
                     timeout=8.0,
                 )
-            else:
-                r = self._get(
-                    f"/rest/v1/forpost/cameras/{self.camera_id}/snapshots",
-                    params={"TS": str(int(timestamp))},
-                    timeout=8.0,
-                )
-            if r.status_code == 200 and r.content and len(r.content) > 500:
-                # Verify JPEG magic header
-                if r.content[:2] == b"\xff\xd8":
+                if r.status_code == 200 and r.content and len(r.content) > 500 and r.content[:2] == b"\xff\xd8":
                     return r.content
+            except Exception as e:
+                print("[API live snapshot error]:", e)
+            return None
+
+        # Historical frame: only available within cloud archive quota
+        age = int(time.time()) - int(timestamp)
+        if age > quota_seconds:
+            return None
+        if age <= 8:
+            return self.get_snapshot(timestamp=None)
+
+        url, _ = self.get_stream_url(timestamp=int(timestamp), light_stream=False, speed=1.0)
+        if not url:
+            return None
+
+        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error"]
+        if url.lower().startswith("rtsp://"):
+            cmd += ["-rtsp_transport", "tcp"]
+        cmd += ["-i", url, "-frames:v", "1", "-q:v", "3", "-f", "image2pipe", "-vcodec", "mjpeg", "-"]
+        try:
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            proc = subprocess.run(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=10,
+                creationflags=creationflags,
+            )
+            if proc.returncode == 0 and len(proc.stdout) > 500 and proc.stdout[:2] == b"\xff\xd8":
+                return proc.stdout
         except Exception as e:
-            print("[API snapshot error]:", e)
+            print("[API archive snapshot error]:", e)
         return None
 
     def get_call_events(self, include_notifications: bool = False) -> List[CallEvent]:
