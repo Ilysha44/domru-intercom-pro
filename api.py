@@ -44,6 +44,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "dnd_enabled": False,
     "dnd_start_hour": 23,
     "dnd_end_hour": 8,
+    "check_updates_on_start": True,
+    "installed_commit": "",
 }
 
 

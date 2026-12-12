@@ -57,6 +57,7 @@ from tray import (
     apply_window_taskbar_identity,
     ensure_ico_file,
 )
+from updater import check_for_updates
 
 try:
     import winsound
@@ -695,6 +696,8 @@ class IntercomProApp:
         # Background monitors
         threading.Thread(target=self._stream_watchdog_loop, daemon=True).start()
         threading.Thread(target=self._event_monitor_loop, daemon=True).start()
+        if self.cfg.get("check_updates_on_start", True):
+            self.root.after(4500, self._check_updates_silent_async)
         self._tick_ui()
 
         if not is_config_ready(self.cfg):
@@ -1307,19 +1310,19 @@ class IntercomProApp:
         self._clear_extra_tiles()
         self.primary_tile.grid_forget()
 
-        # Reset grid weights
+        # Reset grid weights AND clear uniform groups so returning to Single fills 100% width!
         for r in range(2):
-            self.video_outer.grid_rowconfigure(r, weight=0)
+            self.video_outer.grid_rowconfigure(r, weight=0, uniform="", minsize=0)
         for c in range(2):
-            self.video_outer.grid_columnconfigure(c, weight=0)
+            self.video_outer.grid_columnconfigure(c, weight=0, uniform="", minsize=0)
 
         if self.view_mode == "single" or self.is_pip:
             if self.primary_tile_hdr.winfo_ismapped():
                 self.primary_tile_hdr.pack_forget()
             self.primary_tile.configure(border_color="#1a2030", border_width=1)
-            self.primary_tile.grid(row=0, column=0, sticky="nsew")
-            self.video_outer.grid_rowconfigure(0, weight=1)
-            self.video_outer.grid_columnconfigure(0, weight=1)
+            self.primary_tile.grid(row=0, column=0, sticky="nsew", padx=0, pady=0)
+            self.video_outer.grid_rowconfigure(0, weight=1, uniform="", minsize=0)
+            self.video_outer.grid_columnconfigure(0, weight=1, uniform="", minsize=0)
             return
 
         # --- GRID / MULTI-CAMERA MODE ---
@@ -2565,12 +2568,59 @@ class IntercomProApp:
         except Exception:
             pass
 
-    # ------------------------------------------------------------------ SETTINGS, TRAY & MODES
-    def open_settings(self, add_new_account: bool = False) -> None:
+    # ------------------------------------------------------------------ SETTINGS, UPDATES, TRAY & MODES
+    def _check_updates_silent_async(self) -> None:
+        if not self.running:
+            return
+
+        def _worker():
+            info = check_for_updates(self.base_dir, self.cfg)
+            if not self.running or not info.ok:
+                return
+            # Record baseline commit SHA on first check if empty
+            if not self.cfg.get("installed_commit") and info.remote_sha:
+                self.cfg["installed_commit"] = info.remote_sha
+                try:
+                    save_config(self.cfg)
+                except Exception:
+                    pass
+                return
+            if info.has_update:
+                msg = f"Доступно обновление с GitHub ({info.remote_ref}): {info.summary[:50]}"
+                self.root.after(
+                    0,
+                    lambda: self.show_toast(
+                        msg, accent=C_ARCHIVE, action_text="Обновления",
+                        action_cmd=lambda: self.open_settings(initial_section="updates"),
+                        duration_ms=8000,
+                    ),
+                )
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def open_settings(self, add_new_account: bool = False, initial_section: Optional[str] = None) -> None:
         SettingsModal(
             self.root, self.cfg, self.script_path,
-            on_save=self._apply_settings, add_new_account=add_new_account,
+            on_save=self._apply_settings,
+            add_new_account=add_new_account,
+            initial_section=initial_section,
+            on_restart=self.restart_app,
         )
+
+    def restart_app(self) -> None:
+        """Cleanly relaunch the app after installing an update."""
+        exe_path = os.path.join(self.base_dir, "DomruIntercom.exe")
+        if os.path.exists(exe_path):
+            cmd = [exe_path]
+        else:
+            pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+            runner = pyw if os.path.exists(pyw) else sys.executable
+            cmd = [runner, self.script_path]
+        self.quit_app()
+        try:
+            subprocess.Popen(cmd, cwd=self.base_dir)
+        except Exception:
+            pass
 
     def _apply_settings(self, new_cfg: Dict[str, Any], creds_changed: bool) -> None:
         self.cfg = new_cfg
@@ -2747,10 +2797,22 @@ class IntercomProApp:
                 border_color=C_ARCHIVE if self.archive_speed > 1.0 else C_BORDER,
             )
 
-    def show_toast(self, message: str, accent: str = C_ARCHIVE, show_folder: bool = False, duration_ms: int = 3800) -> None:
+    def show_toast(
+        self,
+        message: str,
+        accent: str = C_ARCHIVE,
+        show_folder: bool = False,
+        duration_ms: int = 3800,
+        action_text: Optional[str] = None,
+        action_cmd: Optional[Callable[[], None]] = None,
+    ) -> None:
         self.toast_label.configure(text=message)
         self.toast_bar.configure(border_color=accent)
-        if show_folder:
+        if action_text and action_cmd:
+            self.toast_action_btn.configure(text=action_text, command=action_cmd)
+            self.toast_action_btn.pack(side="right", padx=8, pady=4)
+        elif show_folder:
+            self.toast_action_btn.configure(text="Открыть Галерею", command=self._open_gallery_tab)
             self.toast_action_btn.pack(side="right", padx=8, pady=4)
         else:
             self.toast_action_btn.pack_forget()

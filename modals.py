@@ -1,16 +1,26 @@
 import copy
 import ctypes
 import io
+import os
 import sys
 import threading
 import tkinter as tk
+import webbrowser
 from typing import Any, Callable, Dict, List, Optional
 
 import customtkinter as ctk
 from PIL import Image, ImageTk
 
-from api import DomruAPI, get_active_account, make_account
+from api import DomruAPI, get_active_account, make_account, save_config
 from tray import is_windows_autostart_enabled, set_windows_autostart
+from updater import (
+    APP_VERSION,
+    GITHUB_REPO_URL,
+    UpdateInfo,
+    check_for_updates,
+    download_and_apply_update,
+    get_local_commit,
+)
 
 C_VOID = "#090b10"
 C_SURFACE = "#0f121a"
@@ -318,6 +328,7 @@ class SettingsModal(ctk.CTkToplevel):
         ("connection", "Подключение"),
         ("system", "Система и трей"),
         ("notifications", "Уведомления"),
+        ("updates", "Обновления"),
     ]
 
     def __init__(
@@ -327,6 +338,8 @@ class SettingsModal(ctk.CTkToplevel):
         script_path: str,
         on_save: Callable[[Dict[str, Any], bool], None],
         add_new_account: bool = False,
+        initial_section: Optional[str] = None,
+        on_restart: Optional[Callable[[], None]] = None,
     ):
         super().__init__(master)
         self.title("Настройки — Дом.ру Интерком Pro")
@@ -342,10 +355,13 @@ class SettingsModal(ctk.CTkToplevel):
             cfg.get("accounts") or [make_account("Основной домофон", acc_id="acc_1")]
         )
         self._script_path = script_path
+        self._app_dir = os.path.dirname(os.path.abspath(script_path))
         self._on_save = on_save
+        self._on_restart = on_restart
         self._token_visible = False
         self._found_contracts: list = []
-        self._active_section = "sms" if add_new_account else "accounts"
+        self._last_update_info: Optional[UpdateInfo] = None
+        self._active_section = initial_section or ("sms" if add_new_account else "accounts")
         self._items: List[Dict[str, Any]] = []
         self._nav_buttons: Dict[str, ctk.CTkButton] = {}
 
@@ -490,10 +506,13 @@ class SettingsModal(ctk.CTkToplevel):
         self._build_connection_section()
         self._build_system_section(cfg)
         self._build_notifications_section(cfg)
+        self._build_updates_section(cfg)
 
         # Load selected account & show initial section
         self._load_account_into_form(self._cur_idx)
         self._select_section(self._active_section)
+        if self._active_section == "updates":
+            self.after(150, self._check_updates_now)
         self.bind("<Escape>", lambda e: self.destroy())
         self.bind("<Control-f>", lambda e: self.search_entry.focus_set())
 
@@ -798,6 +817,149 @@ class SettingsModal(ctk.CTkToplevel):
         self.dnd_end.pack(side="left", padx=8)
         self._register_item("notifications", "ночной тихие часы не беспокоить ночь dnd quiet sleep", c3)
 
+    def _build_updates_section(self, cfg: Dict[str, Any]) -> None:
+        c1 = self._card(border_color=C_ARCHIVE)
+        local_sha = get_local_commit(self._app_dir, cfg)
+        ver_str = f"v{APP_VERSION}" + (f" ({local_sha})" if local_sha else "")
+
+        hdr = ctk.CTkFrame(c1, fg_color="transparent")
+        hdr.pack(fill="x", padx=14, pady=(12, 4))
+        ctk.CTkLabel(
+            hdr, text="Дом.ру Интерком Pro", font=(FONT_FAMILY, 13, "bold"), text_color=C_TEXT
+        ).pack(side="left")
+        ctk.CTkLabel(
+            hdr, text=ver_str, fg_color=C_ARCHIVE_BG, text_color="#93c5fd",
+            corner_radius=6, font=("Consolas", 11, "bold"), padx=8, pady=2,
+        ).pack(side="right")
+
+        ctk.CTkLabel(
+            c1,
+            text=f"Репозиторий: {GITHUB_REPO_URL}",
+            font=(FONT_FAMILY, 11), text_color=C_TEXT_MUTED, anchor="w",
+        ).pack(fill="x", padx=14, pady=(0, 10))
+
+        btn_row = ctk.CTkFrame(c1, fg_color="transparent")
+        btn_row.pack(fill="x", padx=14, pady=(0, 8))
+
+        self.check_upd_btn = ctk.CTkButton(
+            btn_row, text="Проверить обновления", width=174, height=32, corner_radius=8,
+            fg_color=C_ARCHIVE, hover_color="#2563eb", text_color="#ffffff",
+            font=(FONT_FAMILY, 11, "bold"), command=self._check_updates_now,
+        )
+        self.check_upd_btn.pack(side="left", padx=(0, 8))
+
+        self.apply_upd_btn = ctk.CTkButton(
+            btn_row, text="⬇ Обновить сейчас", width=152, height=32, corner_radius=8,
+            fg_color=C_SUCCESS, hover_color="#059669", text_color="#ffffff",
+            font=(FONT_FAMILY, 11, "bold"), command=self._apply_update_now,
+        )
+
+        self.restart_upd_btn = ctk.CTkButton(
+            btn_row, text="Перезапустить", width=130, height=32, corner_radius=8,
+            fg_color=C_ARCHIVE_BG, hover_color="#1b3566", border_width=1, border_color=C_ARCHIVE,
+            text_color="#93c5fd", font=(FONT_FAMILY, 11, "bold"), command=self._restart_after_update,
+        )
+
+        ctk.CTkButton(
+            btn_row, text="Открыть GitHub", width=124, height=32, corner_radius=8,
+            fg_color=C_CARD_HOVER, hover_color="#2a344c", border_width=1, border_color=C_BORDER,
+            text_color=C_TEXT, font=(FONT_FAMILY, 11, "bold"),
+            command=lambda: webbrowser.open(GITHUB_REPO_URL),
+        ).pack(side="right")
+
+        self.upd_status = ctk.CTkLabel(
+            c1,
+            text="Нажмите «Проверить обновления», чтобы сверить версию с GitHub",
+            font=(FONT_FAMILY, 11), text_color=C_TEXT_SUB, anchor="w", wraplength=510, justify="left",
+        )
+        self.upd_status.pack(fill="x", padx=14, pady=(2, 12))
+
+        self._register_item(
+            "updates",
+            "обновления апдейт гитхаб github версия проверить скачать update release commit",
+            c1,
+        )
+
+        c2 = self._card()
+        self.sw_auto_update = self._switch_row(
+            c2, "Проверять обновления при запуске",
+            "Тихо проверяет GitHub при старте и показывает уведомление, если вышла новая версия",
+            bool(cfg.get("check_updates_on_start", True)),
+        )
+        self._register_item("updates", "автопроверка обновлений при запуске старт github update", c2)
+
+    def _check_updates_now(self) -> None:
+        self.check_upd_btn.configure(state="disabled", text="Проверяю...")
+        self.apply_upd_btn.pack_forget()
+        self.restart_upd_btn.pack_forget()
+        self.upd_status.configure(text="Связываюсь с GitHub...", text_color=C_AMBER)
+
+        def _worker():
+            info = check_for_updates(self._app_dir, self._orig_cfg)
+
+            def _apply():
+                self.check_upd_btn.configure(state="normal", text="Проверить обновления")
+                if not info.ok:
+                    self.upd_status.configure(text=f"✕ {info.error}", text_color=C_DOOR)
+                    return
+                self._last_update_info = info
+                if not self._orig_cfg.get("installed_commit") and info.remote_sha:
+                    self._orig_cfg["installed_commit"] = info.remote_sha
+                if info.has_update:
+                    self.upd_status.configure(
+                        text=f"★ Доступно обновление: {info.remote_ref} ({info.date_str})\nИзменения: {info.summary}",
+                        text_color="#93c5fd",
+                    )
+                    self.apply_upd_btn.pack(side="left", padx=(0, 8))
+                else:
+                    self.upd_status.configure(
+                        text=f"✓ Установлена актуальная версия ({info.remote_ref}, {info.date_str})\nПоследний коммит: {info.summary}",
+                        text_color=C_SUCCESS,
+                    )
+                    # Also allow manual force re-sync if desired
+                    self.apply_upd_btn.configure(text="⬇ Синхронизировать")
+                    self.apply_upd_btn.pack(side="left", padx=(0, 8))
+
+            self.after(0, _apply)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _apply_update_now(self) -> None:
+        info = self._last_update_info
+        if not info or not info.remote_sha:
+            return
+        self.apply_upd_btn.configure(state="disabled", text="Загрузка...")
+        self.upd_status.configure(text="Скачиваю обновлённые модули с GitHub и проверяю синтаксис...", text_color=C_AMBER)
+
+        def _worker():
+            ok, msg, _ = download_and_apply_update(self._app_dir, info.remote_sha)
+
+            def _done():
+                self.apply_upd_btn.configure(state="normal")
+                if ok:
+                    self._orig_cfg["installed_commit"] = info.remote_sha
+                    try:
+                        save_config(self._build_candidate_cfg())
+                    except Exception:
+                        pass
+                    self.apply_upd_btn.pack_forget()
+                    if self._on_restart:
+                        self.restart_upd_btn.pack(side="left", padx=(0, 8))
+                    self.upd_status.configure(text="✓ " + msg, text_color=C_SUCCESS)
+                else:
+                    self.apply_upd_btn.configure(text="⬇ Повторить")
+                    self.upd_status.configure(text="✕ " + msg, text_color=C_DOOR)
+
+            self.after(0, _done)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _restart_after_update(self) -> None:
+        cb = self._on_restart
+        self.destroy()
+        if cb:
+            cb()
+
     # ------------------------------------------------------------------ NAVIGATION & SEARCH
     def _select_section(self, key: str) -> None:
         self._active_section = key
@@ -970,6 +1132,7 @@ class SettingsModal(ctk.CTkToplevel):
         cfg["dnd_enabled"] = bool(self.sw_dnd.get())
         cfg["dnd_start_hour"] = int(self.dnd_start.get().split(":")[0])
         cfg["dnd_end_hour"] = int(self.dnd_end.get().split(":")[0])
+        cfg["check_updates_on_start"] = bool(self.sw_auto_update.get())
         return cfg
 
     def _get_selected_contract(self) -> Optional[Dict[str, Any]]:

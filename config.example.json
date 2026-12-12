@@ -26,5 +26,7 @@
   "courier_mode_minutes": 15,
   "dnd_enabled": false,
   "dnd_start_hour": 23,
-  "dnd_end_hour": 8
+  "dnd_end_hour": 8,
+  "check_updates_on_start": true,
+  "installed_commit": ""
 }
