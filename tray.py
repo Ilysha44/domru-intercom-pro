@@ -9,7 +9,10 @@ try:
     import winreg
     import win32api
     import win32con
+    import win32event
     import win32gui
+    import winerror
+    from win32com.propsys import propsys, pscon
 
     HAS_WIN32 = True
 except ImportError:
@@ -18,6 +21,9 @@ except ImportError:
 
 AUTOSTART_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 AUTOSTART_NAME = "DomruIntercomPro"
+APP_USER_MODEL_ID = "Ilysha44.DomruIntercomPro"
+SINGLE_INSTANCE_MUTEX = "Local\\DomruIntercomPro_SingleInstance"
+WAKE_EVENT_NAME = "Local\\DomruIntercomPro_WakeEvent"
 
 
 def ensure_ico_file(ico_path: str) -> str:
@@ -35,6 +41,89 @@ def ensure_ico_file(ico_path: str) -> str:
     d.rounded_rectangle([42, 98, 86, 108], radius=5, fill=(255, 255, 255, 230))
     img.save(ico_path, format="ICO", sizes=[(16, 16), (32, 32), (48, 48), (64, 64)])
     return ico_path
+
+
+def apply_window_taskbar_identity(hwnd: int, exe_or_cmd: str, icon_resource: str, display_name: str = "Дом.ру Интерком Pro") -> None:
+    """Bind the running Tkinter window's HWND to the exact same AppUserModelID and RelaunchCommand as the pinned .exe."""
+    if not HAS_WIN32 or sys.platform != "win32" or not hwnd:
+        return
+    try:
+        store = propsys.SHGetPropertyStoreForWindow(hwnd, propsys.IID_IPropertyStore)
+        store.SetValue(pscon.PKEY_AppUserModel_ID, propsys.PROPVARIANTType(APP_USER_MODEL_ID))
+        store.SetValue(pscon.PKEY_AppUserModel_RelaunchCommand, propsys.PROPVARIANTType(exe_or_cmd))
+        store.SetValue(pscon.PKEY_AppUserModel_RelaunchIconResource, propsys.PROPVARIANTType(icon_resource))
+        store.SetValue(pscon.PKEY_AppUserModel_RelaunchDisplayNameResource, propsys.PROPVARIANTType(display_name))
+        store.Commit()
+    except Exception as e:
+        print("[Taskbar identity error]:", e)
+
+
+def stamp_shortcut_appid(lnk_path: str) -> bool:
+    """Write AppUserModelID into a .lnk shortcut so Windows merges pinned shortcut and running window into ONE icon."""
+    if not HAS_WIN32 or sys.platform != "win32" or not os.path.exists(lnk_path):
+        return False
+    try:
+        # GPS_READWRITE = 2
+        store = propsys.SHGetPropertyStoreFromParsingName(os.path.abspath(lnk_path), None, 2, propsys.IID_IPropertyStore)
+        store.SetValue(pscon.PKEY_AppUserModel_ID, propsys.PROPVARIANTType(APP_USER_MODEL_ID))
+        store.Commit()
+        return True
+    except Exception as e:
+        print("[Shortcut AppID error]:", e)
+        return False
+
+
+class SingleInstanceGuard:
+    """Ensures only one app instance runs; clicking the taskbar icon again wakes the existing window."""
+
+    def __init__(self, on_wake: Callable[[], None]):
+        self.on_wake = on_wake
+        self._mutex = None
+        self._wake_event = None
+        self._running = False
+
+    def acquire_or_wake_existing(self) -> bool:
+        """Returns True if we are the primary instance; False if an existing instance was woken."""
+        if not HAS_WIN32 or sys.platform != "win32":
+            return True
+        try:
+            self._mutex = win32event.CreateMutex(None, False, SINGLE_INSTANCE_MUTEX)
+            if win32api.GetLastError() == winerror.ERROR_ALREADY_EXISTS:
+                # Signal the already-running instance to pop up!
+                try:
+                    ev = win32event.OpenEvent(win32con.EVENT_MODIFY_STATE, False, WAKE_EVENT_NAME)
+                    win32event.SetEvent(ev)
+                    win32api.CloseHandle(ev)
+                except Exception:
+                    pass
+                return False
+
+            self._wake_event = win32event.CreateEvent(None, False, False, WAKE_EVENT_NAME)
+            self._running = True
+            threading.Thread(target=self._listen_loop, daemon=True).start()
+            return True
+        except Exception:
+            return True
+
+    def _listen_loop(self) -> None:
+        while self._running and self._wake_event:
+            try:
+                res = win32event.WaitForSingleObject(self._wake_event, 500)
+                if res == win32event.WAIT_OBJECT_0 and self._running:
+                    self.on_wake()
+            except Exception:
+                break
+
+    def release(self) -> None:
+        self._running = False
+        for h in (self._wake_event, self._mutex):
+            if h:
+                try:
+                    win32api.CloseHandle(h)
+                except Exception:
+                    pass
+        self._wake_event = None
+        self._mutex = None
 
 
 def is_windows_autostart_enabled() -> bool:

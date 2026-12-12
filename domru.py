@@ -50,7 +50,13 @@ from modals import (
     SnapshotModal,
     apply_windows_dark_chrome,
 )
-from tray import SystemTrayController, ensure_ico_file
+from tray import (
+    APP_USER_MODEL_ID,
+    SingleInstanceGuard,
+    SystemTrayController,
+    apply_window_taskbar_identity,
+    ensure_ico_file,
+)
 
 try:
     import winsound
@@ -647,12 +653,17 @@ class IntercomProApp:
         self.root.configure(fg_color=C_VOID)
         self.root.geometry(self.saved_geometry)
         self.root.minsize(700, 470)
+        ico_path = os.path.join(self.captures_dir, ".app_icon.ico")
+        ensure_ico_file(ico_path)
         try:
-            self._app_icon = create_app_icon_photo()
-            self.root.iconphoto(True, self._app_icon)
+            if sys.platform == "win32":
+                self.root.iconbitmap(default=ico_path)
+            else:
+                self._app_icon = create_app_icon_photo()
+                self.root.iconphoto(True, self._app_icon)
         except Exception:
             pass
-        self.root.after(20, lambda: apply_windows_dark_chrome(self.root))
+        self.root.after(20, self._apply_native_window_chrome)
 
         # VLC Engine (shared instance spawns independent players per tile!)
         self.vlc_instance = vlc.Instance(
@@ -667,9 +678,10 @@ class IntercomProApp:
         self.root.update_idletasks()
         self.player.set_hwnd(self.video_surface.winfo_id())
 
+        # Single-instance wake listener (clicking pinned taskbar icon wakes tray/hidden window!)
+        self.instance_guard: Optional[SingleInstanceGuard] = None
+
         # Start Windows System Tray
-        ico_path = os.path.join(self.captures_dir, ".app_icon.ico")
-        ensure_ico_file(ico_path)
         self.tray = SystemTrayController(
             ico_path=ico_path,
             tooltip="Дом.ру Интерком Pro",
@@ -703,6 +715,26 @@ class IntercomProApp:
         if acc_id not in self.account_apis:
             self.account_apis[acc_id] = DomruAPI(self.active_account)
         return self.account_apis[acc_id]
+
+    def _apply_native_window_chrome(self) -> None:
+        apply_windows_dark_chrome(self.root)
+        if sys.platform == "win32":
+            try:
+                import ctypes
+                hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
+                exe_path = os.path.join(self.base_dir, "DomruIntercom.exe")
+                ico_path = os.path.join(self.captures_dir, ".app_icon.ico")
+                if os.path.exists(exe_path):
+                    cmd = f'"{exe_path}"'
+                    icon_res = f"{exe_path},0"
+                else:
+                    pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+                    runner = pyw if os.path.exists(pyw) else sys.executable
+                    cmd = f'"{runner}" "{self.script_path}"'
+                    icon_res = ico_path
+                apply_window_taskbar_identity(hwnd, cmd, icon_res, "Дом.ру Интерком Pro")
+            except Exception:
+                pass
 
     def _rebuild_api_registry(self) -> None:
         self.account_apis.clear()
@@ -2758,6 +2790,11 @@ class IntercomProApp:
         self.timeline.hide_preview()
         self._clear_extra_tiles()
         try:
+            if self.instance_guard:
+                self.instance_guard.release()
+        except Exception:
+            pass
+        try:
             self.tray.stop()
         except Exception:
             pass
@@ -2790,11 +2827,31 @@ class IntercomProApp:
 
 
 def main() -> None:
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)
+        except Exception:
+            pass
+
+    wake_target = {"app": None}
+
+    def _on_wake():
+        app_ref = wake_target["app"]
+        if app_ref is not None:
+            app_ref.root.after(0, app_ref.restore_from_tray)
+
+    guard = SingleInstanceGuard(on_wake=_on_wake)
+    if not guard.acquire_or_wake_existing():
+        return
+
     start_in_tray = "--tray" in sys.argv
     ctk.set_appearance_mode("dark")
     ctk.set_default_color_theme("dark-blue")
     root = ctk.CTk()
     app = IntercomProApp(root, start_in_tray=start_in_tray)
+    app.instance_guard = guard
+    wake_target["app"] = app
     root.protocol("WM_DELETE_WINDOW", app.on_window_close)
     root.mainloop()
 
