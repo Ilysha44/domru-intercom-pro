@@ -125,6 +125,73 @@ class DomruAPI:
             }
         )
 
+    def auto_discover(self) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+        """
+        Automatically discover place_id, door_id, camera_id, operator, and timezone_offset
+        using only the Bearer token via /rest/v1/subscriberplaces and /accesscontrols.
+        """
+        token = str(self.cfg.get("token") or "").strip()
+        if not token or token.startswith("YOUR_"):
+            return False, "Сначала вставьте Bearer Token", None
+        try:
+            r = self._get("/rest/v1/subscriberplaces", timeout=8.0)
+            if r.status_code in (401, 403):
+                return False, f"Токен недействителен (HTTP {r.status_code})", None
+            if r.status_code != 200:
+                return False, f"Ошибка /subscriberplaces (HTTP {r.status_code})", None
+
+            places = r.json().get("data") or []
+            if not places:
+                return False, "На аккаунте не найдено ни одного адреса (place)", None
+
+            # Pick first place with valid id
+            place_obj = places[0].get("place") or {}
+            place_id = str(place_obj.get("id") or "")
+            operator_id = str(place_obj.get("operatorId") or self.cfg.get("operator") or "2")
+            if not place_id:
+                return False, "Не удалось определить Place ID", None
+
+            self.session.headers["Operator"] = operator_id
+
+            r2 = self._get(f"/rest/v1/places/{place_id}/accesscontrols", timeout=8.0)
+            if r2.status_code != 200:
+                return False, f"Найден Place ID {place_id}, но ошибка /accesscontrols (HTTP {r2.status_code})", None
+
+            controls = r2.json().get("data") or []
+            if not controls:
+                return False, f"По адресу {place_id} не найдено домофонов", None
+
+            # Prefer control with both video & open enabled
+            chosen = controls[0]
+            for c in controls:
+                if c.get("allowOpen") and c.get("externalCameraId"):
+                    chosen = c
+                    break
+
+            door_id = str(chosen.get("id") or "")
+            camera_id = str(chosen.get("externalCameraId") or "")
+            tz_offset = int(chosen.get("timeZone") or 10800)
+            name = " ".join(str(chosen.get("name") or "Домофон").split())
+
+            # Fallback: fetch camera from /rest/v1/forpost/cameras if externalCameraId was null
+            if not camera_id:
+                rc = self._get("/rest/v1/forpost/cameras", timeout=6.0)
+                if rc.status_code == 200:
+                    cams = rc.json().get("data") or []
+                    if cams:
+                        camera_id = str(cams[0].get("ID") or "")
+
+            discovered = {
+                "place_id": place_id,
+                "door_id": door_id,
+                "camera_id": camera_id,
+                "operator": operator_id,
+                "timezone_offset": tz_offset,
+            }
+            return True, f"Найдено: {name} (Place {place_id}, Door {door_id}, Cam {camera_id})", discovered
+        except Exception as e:
+            return False, f"Ошибка сети: {e}", None
+
     def test_connection(self) -> Tuple[bool, str, Optional[DeviceInfo]]:
         """Validate credentials against the Dom.ru API without triggering any door actions."""
         if not is_config_ready(self.cfg):

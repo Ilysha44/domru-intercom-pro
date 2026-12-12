@@ -395,19 +395,29 @@ class SettingsModal(ctk.CTkToplevel):
         self.e_camera = self._grid_field(grid, 1, 0, "Camera ID", str(cfg.get("camera_id") or ""))
         self.e_operator = self._grid_field(grid, 1, 2, "Operator", str(cfg.get("operator") or "2"))
 
-        # Test connection button + status
+        # Auto-discover & Test connection buttons + status
         test_row = ctk.CTkFrame(conn_card, fg_color="transparent")
-        test_row.pack(fill="x", padx=14, pady=(8, 12))
+        test_row.pack(fill="x", padx=14, pady=(8, 4))
+
+        self.discover_btn = ctk.CTkButton(
+            test_row, text="Автоопределить ID", width=152, height=32, corner_radius=8,
+            fg_color=C_ARCHIVE_BG, hover_color="#1b3566", border_width=1, border_color=C_ARCHIVE,
+            text_color="#93c5fd", font=(FONT_FAMILY, 11, "bold"), command=self._run_auto_discover,
+        )
+        self.discover_btn.pack(side="left", padx=(0, 8))
+
         self.test_btn = ctk.CTkButton(
-            test_row, text="Проверить подключение", width=175, height=32, corner_radius=8,
+            test_row, text="Проверить", width=110, height=32, corner_radius=8,
             fg_color=C_CARD_HOVER, hover_color="#2a344c", border_width=1, border_color=C_BORDER,
             text_color=C_TEXT, font=(FONT_FAMILY, 11, "bold"), command=self._run_test,
         )
         self.test_btn.pack(side="left")
+
         self.test_status = ctk.CTkLabel(
-            test_row, text="", font=(FONT_FAMILY, 11), text_color=C_TEXT_SUB, anchor="w"
+            conn_card, text="Вставьте Bearer Token и нажмите «Автоопределить ID»",
+            font=(FONT_FAMILY, 11), text_color=C_TEXT_MUTED, anchor="w", wraplength=480, justify="left",
         )
-        self.test_status.pack(side="left", padx=12, fill="x", expand=True)
+        self.test_status.pack(fill="x", padx=14, pady=(2, 12))
 
         # --- SECTION 2: BEHAVIOR & SAFETY ---
         self._section_label(body, "Поведение и безопасность")
@@ -538,6 +548,33 @@ class SettingsModal(ctk.CTkToplevel):
         cfg["dnd_start_hour"] = int(self.dnd_start.get().split(":")[0])
         cfg["dnd_end_hour"] = int(self.dnd_end.get().split(":")[0])
         return cfg
+
+    def _run_auto_discover(self) -> None:
+        cand = self._build_candidate_cfg()
+        self.test_status.configure(text="Ищу адреса, двери и камеры по токену...", text_color=C_AMBER)
+
+        def _worker():
+            ok, msg, found = DomruAPI(cand).auto_discover()
+
+            def _apply():
+                if ok and found:
+                    for entry, key in [
+                        (self.e_place, "place_id"),
+                        (self.e_door, "door_id"),
+                        (self.e_camera, "camera_id"),
+                        (self.e_operator, "operator"),
+                    ]:
+                        entry.delete(0, "end")
+                        entry.insert(0, str(found.get(key) or ""))
+                    if "timezone_offset" in found:
+                        self._orig_cfg["timezone_offset"] = found["timezone_offset"]
+                    self.test_status.configure(text="✓ " + msg, text_color=C_SUCCESS)
+                else:
+                    self.test_status.configure(text="✕ " + msg, text_color=C_DOOR)
+
+            self.after(0, _apply)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _run_test(self) -> None:
         cand = self._build_candidate_cfg()
