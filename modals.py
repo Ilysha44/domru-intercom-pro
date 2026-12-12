@@ -310,7 +310,15 @@ class SnapshotModal(ctk.CTkToplevel):
 
 
 class SettingsModal(ctk.CTkToplevel):
-    """Full in-app multi-account settings & SMS login wizard."""
+    """Categorized two-column settings & account manager with instant live search."""
+
+    SECTIONS = [
+        ("accounts", "Аккаунты"),
+        ("sms", "Вход по SMS"),
+        ("connection", "Подключение"),
+        ("system", "Система и трей"),
+        ("notifications", "Уведомления"),
+    ]
 
     def __init__(
         self,
@@ -321,20 +329,25 @@ class SettingsModal(ctk.CTkToplevel):
         add_new_account: bool = False,
     ):
         super().__init__(master)
-        self.title("Настройки и аккаунты — Дом.ру Интерком Pro")
+        self.title("Настройки — Дом.ру Интерком Pro")
         self.configure(fg_color=C_VOID)
-        self.geometry("600x720")
-        self.minsize(520, 580)
+        self.geometry("780x590")
+        self.minsize(680, 500)
         self.after(20, lambda: apply_windows_dark_chrome(self))
         self.grab_set()
         self.focus_force()
 
         self._orig_cfg = copy.deepcopy(cfg)
-        self._accounts: List[Dict[str, Any]] = copy.deepcopy(cfg.get("accounts") or [make_account("Основной домофон", acc_id="acc_1")])
+        self._accounts: List[Dict[str, Any]] = copy.deepcopy(
+            cfg.get("accounts") or [make_account("Основной домофон", acc_id="acc_1")]
+        )
         self._script_path = script_path
         self._on_save = on_save
         self._token_visible = False
         self._found_contracts: list = []
+        self._active_section = "sms" if add_new_account else "accounts"
+        self._items: List[Dict[str, Any]] = []
+        self._nav_buttons: Dict[str, ctk.CTkButton] = {}
 
         # Pick initial account index
         active_id = cfg.get("active_account_id")
@@ -349,47 +362,159 @@ class SettingsModal(ctk.CTkToplevel):
             self._accounts.append(new_acc)
             self._cur_idx = len(self._accounts) - 1
 
-        # Header
-        top = ctk.CTkFrame(self, fg_color=C_SURFACE, corner_radius=0, height=54)
+        # --- TOP HEADER WITH LIVE SEARCH ---
+        top = ctk.CTkFrame(self, fg_color=C_SURFACE, corner_radius=0, height=58)
         top.pack(fill="x", side="top")
         top.pack_propagate(False)
-        ctk.CTkLabel(
-            top, text="Настройки и аккаунты", font=(FONT_FAMILY, 15, "bold"), text_color=C_TEXT
-        ).pack(side="left", padx=18)
-        ctk.CTkLabel(
-            top, text="Поддержка нескольких камер", font=(FONT_FAMILY, 11), text_color=C_TEXT_MUTED
-        ).pack(side="right", padx=18)
 
-        # Bottom Save/Cancel bar
-        bar = ctk.CTkFrame(self, fg_color=C_SURFACE, corner_radius=0, height=58)
+        ctk.CTkLabel(
+            top, text="Настройки", font=(FONT_FAMILY, 16, "bold"), text_color=C_TEXT
+        ).pack(side="left", padx=(18, 10))
+
+        self.active_acc_pill = ctk.CTkLabel(
+            top,
+            text="",
+            fg_color=C_ARCHIVE_BG,
+            text_color="#93c5fd",
+            corner_radius=999,
+            font=(FONT_FAMILY, 11, "bold"),
+            padx=10,
+            pady=3,
+        )
+        self.active_acc_pill.pack(side="left")
+
+        # Search input right side
+        search_wrap = ctk.CTkFrame(
+            top, fg_color=C_CARD, corner_radius=9, border_width=1, border_color=C_BORDER, height=34
+        )
+        search_wrap.pack(side="right", padx=16, pady=12)
+
+        self.search_entry = ctk.CTkEntry(
+            search_wrap,
+            placeholder_text="Поиск настроек...",
+            width=220,
+            height=28,
+            fg_color="transparent",
+            border_width=0,
+            text_color=C_TEXT,
+            placeholder_text_color=C_TEXT_MUTED,
+            font=(FONT_FAMILY, 12),
+        )
+        self.search_entry.pack(side="left", padx=(10, 2), pady=2)
+        self.search_entry.bind("<KeyRelease>", lambda _e: self._refresh_visible_items())
+
+        self.search_clear_btn = ctk.CTkButton(
+            search_wrap,
+            text="✕",
+            width=24,
+            height=24,
+            corner_radius=6,
+            fg_color="transparent",
+            hover_color=C_CARD_HOVER,
+            text_color=C_TEXT_MUTED,
+            font=(FONT_FAMILY, 11, "bold"),
+            command=self._clear_search,
+        )
+
+        ctk.CTkFrame(self, fg_color=C_BORDER, height=1, corner_radius=0).pack(fill="x", side="top")
+
+        # --- BOTTOM SAVE / CANCEL BAR ---
+        bar = ctk.CTkFrame(self, fg_color=C_SURFACE, corner_radius=0, height=56)
         bar.pack(fill="x", side="bottom")
         bar.pack_propagate(False)
+        ctk.CTkFrame(self, fg_color=C_BORDER, height=1, corner_radius=0).pack(fill="x", side="bottom")
 
         ctk.CTkButton(
             bar, text="Сохранить всё", width=136, height=34, corner_radius=8,
             fg_color=C_ARCHIVE, hover_color="#2563eb", text_color="#ffffff",
             font=(FONT_FAMILY, 12, "bold"), command=self._handle_save,
-        ).pack(side="right", padx=16, pady=12)
+        ).pack(side="right", padx=16, pady=11)
 
         ctk.CTkButton(
             bar, text="Отмена", width=92, height=34, corner_radius=8,
             fg_color=C_CARD, hover_color=C_CARD_HOVER, text_color=C_TEXT_SUB,
             font=(FONT_FAMILY, 12), command=self.destroy,
-        ).pack(side="right", padx=4, pady=12)
+        ).pack(side="right", padx=4, pady=11)
 
-        # Scrollable form body
-        body = ctk.CTkScrollableFrame(
-            self, fg_color="transparent", scrollbar_button_color="#232c40"
+        # --- MAIN TWO-COLUMN BODY ---
+        main_body = ctk.CTkFrame(self, fg_color=C_VOID, corner_radius=0)
+        main_body.pack(fill="both", expand=True)
+
+        # Left navigation rail
+        nav = ctk.CTkFrame(main_body, fg_color=C_SURFACE, corner_radius=0, width=192)
+        nav.pack(side="left", fill="y")
+        nav.pack_propagate(False)
+        ctk.CTkFrame(main_body, fg_color=C_BORDER, width=1, corner_radius=0).pack(side="left", fill="y")
+
+        ctk.CTkLabel(
+            nav, text="РАЗДЕЛЫ", font=(FONT_FAMILY, 10, "bold"), text_color=C_TEXT_MUTED, anchor="w"
+        ).pack(fill="x", padx=16, pady=(14, 6))
+
+        for sec_key, sec_title in self.SECTIONS:
+            btn = ctk.CTkButton(
+                nav,
+                text=sec_title,
+                height=36,
+                corner_radius=8,
+                anchor="w",
+                fg_color="transparent",
+                hover_color=C_CARD_HOVER,
+                text_color=C_TEXT_SUB,
+                font=(FONT_FAMILY, 12, "bold"),
+                command=lambda k=sec_key: self._select_section(k),
+            )
+            btn.pack(fill="x", padx=10, pady=2)
+            self._nav_buttons[sec_key] = btn
+
+        # Right scrollable content panel
+        self.content = ctk.CTkScrollableFrame(
+            main_body, fg_color="transparent", scrollbar_button_color="#232c40", scrollbar_button_hover_color="#33405c"
         )
-        body.pack(fill="both", expand=True, padx=14, pady=10)
+        self.content.pack(side="left", fill="both", expand=True, padx=14, pady=10)
 
-        # --- SECTION -1: ACCOUNT SWITCHER & MANAGER ---
-        self._section_label(body, "Аккаунты и камеры (можно добавить 2 и более)")
-        acc_card = ctk.CTkFrame(body, fg_color=C_SURFACE, corner_radius=12, border_width=1, border_color=C_ARCHIVE)
-        acc_card.pack(fill="x", pady=(4, 14))
+        self.section_heading = ctk.CTkLabel(
+            self.content, text="", font=(FONT_FAMILY, 15, "bold"), text_color=C_TEXT, anchor="w"
+        )
+        self.section_heading.pack(fill="x", padx=4, pady=(2, 10))
+
+        self.empty_search_lbl = ctk.CTkLabel(
+            self.content,
+            text="Ничего не найдено",
+            font=(FONT_FAMILY, 12),
+            text_color=C_TEXT_MUTED,
+        )
+
+        # Build all section widgets once (registered for category switching & live search!)
+        self._build_accounts_section()
+        self._build_sms_section()
+        self._build_connection_section()
+        self._build_system_section(cfg)
+        self._build_notifications_section(cfg)
+
+        # Load selected account & show initial section
+        self._load_account_into_form(self._cur_idx)
+        self._select_section(self._active_section)
+        self.bind("<Escape>", lambda e: self.destroy())
+        self.bind("<Control-f>", lambda e: self.search_entry.focus_set())
+
+    # ------------------------------------------------------------------ SECTION BUILDERS
+    def _register_item(self, section: str, keywords: str, widget: ctk.CTkFrame) -> None:
+        self._items.append({"section": section, "keywords": keywords.lower(), "widget": widget})
+
+    def _card(self, border_color: str = C_BORDER) -> ctk.CTkFrame:
+        return ctk.CTkFrame(
+            self.content, fg_color=C_SURFACE, corner_radius=12, border_width=1, border_color=border_color
+        )
+
+    def _build_accounts_section(self) -> None:
+        # Card 1: Account selector + Add / Delete + Rename
+        acc_card = self._card(border_color=C_ARCHIVE)
+        ctk.CTkLabel(
+            acc_card, text="Выбранный аккаунт (камера)", font=(FONT_FAMILY, 12, "bold"), text_color=C_TEXT, anchor="w"
+        ).pack(fill="x", padx=14, pady=(12, 6))
 
         acc_row1 = ctk.CTkFrame(acc_card, fg_color="transparent")
-        acc_row1.pack(fill="x", padx=14, pady=(12, 6))
+        acc_row1.pack(fill="x", padx=14, pady=(0, 8))
 
         self.acc_menu = ctk.CTkOptionMenu(
             acc_row1,
@@ -411,28 +536,64 @@ class SettingsModal(ctk.CTkToplevel):
         ).pack(side="left", padx=(0, 6))
 
         self.del_acc_btn = ctk.CTkButton(
-            acc_row1, text="Удалить", width=78, height=32, corner_radius=8,
+            acc_row1, text="Удалить", width=76, height=32, corner_radius=8,
             fg_color="#2a141c", hover_color="#451926", border_width=1, border_color="#5c1d2d",
             text_color="#fb7185", font=(FONT_FAMILY, 11, "bold"), command=self._delete_account,
         )
         self.del_acc_btn.pack(side="left")
 
         acc_row2 = ctk.CTkFrame(acc_card, fg_color="transparent")
-        acc_row2.pack(fill="x", padx=14, pady=(2, 12))
-        ctk.CTkLabel(acc_row2, text="Название", width=74, anchor="w", font=(FONT_FAMILY, 12), text_color=C_TEXT_SUB).pack(side="left")
+        acc_row2.pack(fill="x", padx=14, pady=(0, 12))
+        ctk.CTkLabel(acc_row2, text="Название", width=76, anchor="w", font=(FONT_FAMILY, 12), text_color=C_TEXT_SUB).pack(side="left")
         self.e_label = ctk.CTkEntry(
             acc_row2, placeholder_text="Например: Дом / Офис / Родители",
             fg_color=C_CARD, border_color=C_BORDER, text_color=C_TEXT, height=30,
         )
         self.e_label.pack(side="left", fill="x", expand=True, padx=(4, 0))
+        self.e_label.bind("<KeyRelease>", lambda _e: self._sync_active_pill())
 
-        # --- SECTION 0: QUICK SMS LOGIN (AUTO-GET BEARER TOKEN + ALL IDS) ---
-        self._section_label(body, "Быстрый вход по SMS для выбранного аккаунта")
-        sms_card = ctk.CTkFrame(body, fg_color=C_SURFACE, corner_radius=12, border_width=1, border_color=C_BORDER)
-        sms_card.pack(fill="x", pady=(4, 14))
+        self._register_item(
+            "accounts",
+            "аккаунты камера добавить удалить переименовать название вторая мультикамера accounts multi camera",
+            acc_card,
+        )
+
+        # Card 2: Quick action buttons to configure selected account
+        hint_card = self._card()
+        ctk.CTkLabel(
+            hint_card,
+            text="Настройка выбранного аккаунта",
+            font=(FONT_FAMILY, 12, "bold"), text_color=C_TEXT, anchor="w",
+        ).pack(fill="x", padx=14, pady=(12, 4))
+        ctk.CTkLabel(
+            hint_card,
+            text="Чтобы подключить новый домофон, выберите слот выше и перейдите во «Вход по SMS» или вставьте готовый токен в разделе «Подключение».",
+            font=(FONT_FAMILY, 11), text_color=C_TEXT_MUTED, anchor="w", wraplength=500, justify="left",
+        ).pack(fill="x", padx=14, pady=(0, 10))
+        q_row = ctk.CTkFrame(hint_card, fg_color="transparent")
+        q_row.pack(fill="x", padx=14, pady=(0, 12))
+        ctk.CTkButton(
+            q_row, text="Войти по SMS →", width=142, height=30, corner_radius=8,
+            fg_color=C_ARCHIVE_BG, hover_color="#1b3566", border_width=1, border_color=C_ARCHIVE,
+            text_color="#93c5fd", font=(FONT_FAMILY, 11, "bold"),
+            command=lambda: self._select_section("sms"),
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            q_row, text="Токен и ID вручную →", width=165, height=30, corner_radius=8,
+            fg_color=C_CARD_HOVER, hover_color="#2a344c", border_width=1, border_color=C_BORDER,
+            text_color=C_TEXT, font=(FONT_FAMILY, 11, "bold"),
+            command=lambda: self._select_section("connection"),
+        ).pack(side="left")
+        self._register_item("accounts", "аккаунт настроить подключить второй домофон", hint_card)
+
+    def _build_sms_section(self) -> None:
+        sms_card = self._card()
+        ctk.CTkLabel(
+            sms_card, text="Быстрый вход по номеру телефона и SMS", font=(FONT_FAMILY, 12, "bold"), text_color=C_TEXT, anchor="w"
+        ).pack(fill="x", padx=14, pady=(12, 8))
 
         r1 = ctk.CTkFrame(sms_card, fg_color="transparent")
-        r1.pack(fill="x", padx=14, pady=(12, 6))
+        r1.pack(fill="x", padx=14, pady=(0, 6))
         ctk.CTkLabel(r1, text="Телефон", width=74, anchor="w", font=(FONT_FAMILY, 12), text_color=C_TEXT_SUB).pack(side="left")
         self.e_phone = ctk.CTkEntry(
             r1, placeholder_text="+7 900 123-45-67", fg_color=C_CARD, border_color=C_BORDER, text_color=C_TEXT, height=32
@@ -476,19 +637,26 @@ class SettingsModal(ctk.CTkToplevel):
 
         self.sms_status = ctk.CTkLabel(
             sms_card,
-            text="Получите Bearer Token и все ID автоматически без снифферов трафика",
-            font=(FONT_FAMILY, 10), text_color=C_TEXT_MUTED, anchor="w", wraplength=510, justify="left",
+            text="Автоматически получит Bearer Token и все ID домофона без снифферов трафика",
+            font=(FONT_FAMILY, 10), text_color=C_TEXT_MUTED, anchor="w", wraplength=500, justify="left",
         )
-        self.sms_status.pack(fill="x", padx=14, pady=(2, 10))
+        self.sms_status.pack(fill="x", padx=14, pady=(4, 12))
 
-        # --- SECTION 1: API CONNECTION (SELECTED ACCOUNT) ---
-        self._section_label(body, "Параметры подключения выбранного аккаунта")
-        conn_card = ctk.CTkFrame(body, fg_color=C_SURFACE, corner_radius=12, border_width=1, border_color=C_BORDER)
-        conn_card.pack(fill="x", pady=(4, 14))
+        self._register_item(
+            "sms",
+            "вход смс sms телефон номер авторизация логин получить токен код адрес login phone",
+            sms_card,
+        )
+
+    def _build_connection_section(self) -> None:
+        conn_card = self._card()
+        ctk.CTkLabel(
+            conn_card, text="Bearer Token и идентификаторы Дом.ру", font=(FONT_FAMILY, 12, "bold"), text_color=C_TEXT, anchor="w"
+        ).pack(fill="x", padx=14, pady=(12, 8))
 
         tk_row = ctk.CTkFrame(conn_card, fg_color="transparent")
-        tk_row.pack(fill="x", padx=14, pady=(12, 6))
-        ctk.CTkLabel(tk_row, text="Bearer Token", width=106, anchor="w", font=(FONT_FAMILY, 12), text_color=C_TEXT_SUB).pack(side="left")
+        tk_row.pack(fill="x", padx=14, pady=(0, 6))
+        ctk.CTkLabel(tk_row, text="Bearer Token", width=102, anchor="w", font=(FONT_FAMILY, 12), text_color=C_TEXT_SUB).pack(side="left")
         self.e_token = ctk.CTkEntry(
             tk_row, show="•", fg_color=C_CARD, border_color=C_BORDER, text_color=C_TEXT, height=32
         )
@@ -529,50 +697,54 @@ class SettingsModal(ctk.CTkToplevel):
 
         self.test_status = ctk.CTkLabel(
             conn_card, text="Вставьте Bearer Token и нажмите «Автоопределить ID»",
-            font=(FONT_FAMILY, 11), text_color=C_TEXT_MUTED, anchor="w", wraplength=510, justify="left",
+            font=(FONT_FAMILY, 11), text_color=C_TEXT_MUTED, anchor="w", wraplength=500, justify="left",
         )
         self.test_status.pack(fill="x", padx=14, pady=(2, 12))
 
-        # Populate selected account fields
-        self._load_account_into_form(self._cur_idx)
+        self._register_item(
+            "connection",
+            "подключение токен bearer token place_id door_id camera_id operator api автоопределить проверить",
+            conn_card,
+        )
 
-        # --- SECTION 2: BEHAVIOR & SAFETY ---
-        self._section_label(body, "Поведение и безопасность")
-        beh_card = ctk.CTkFrame(body, fg_color=C_SURFACE, corner_radius=12, border_width=1, border_color=C_BORDER)
-        beh_card.pack(fill="x", pady=(4, 14))
-
+    def _build_system_section(self, cfg: Dict[str, Any]) -> None:
+        # Individual searchable cards for crisp filtering!
+        c1 = self._card()
         self.sw_tray = self._switch_row(
-            beh_card, "Сворачивать в трей при закрытии (умный сон)",
+            c1, "Сворачивать в трей при закрытии (умный сон)",
             "Останавливает видеопоток в фоне (0% CPU), но ловит звонки и открывается при вызове",
             bool(cfg.get("minimize_to_tray", True)),
         )
+        self._register_item("system", "трей сворачивать закрытие умный сон фон cpu tray minimize", c1)
+
+        c2 = self._card()
         self.sw_autostart = self._switch_row(
-            beh_card, "Автозапуск с Windows (в трее)",
+            c2, "Автозапуск с Windows (в трее)",
             "Запускает мониторинг звонков при старте системы без лишних окон",
             is_windows_autostart_enabled(),
         )
+        self._register_item("system", "автозапуск windows старт загрузка системы autostart startup", c2)
+
+        c3 = self._card()
         self.sw_confirm = self._switch_row(
-            beh_card, "Подтверждать открытие двери",
-            "Защита от случайного клика: кнопка потребует повторного нажатия в течение 3 сек",
+            c3, "Подтверждать открытие двери (2 клика)",
+            "Защита от случайного нажатия: кнопка потребует повторного клика в течение 3 сек",
             bool(cfg.get("confirm_open", False)),
         )
-        self.sw_sound = self._switch_row(
-            beh_card, "Звук при входящем звонке",
-            "Проигрывать системный сигнал при новом вызове",
-            bool(cfg.get("sound_on_call", True)),
-        )
-        self.sw_toast = self._switch_row(
-            beh_card, "Уведомления Windows при звонке",
-            "Показывать всплывающее системное уведомление справа снизу",
-            bool(cfg.get("toast_on_call", True)),
-        )
+        self._register_item("system", "подтверждать дверь открытие защита клик безопасность confirm door", c3)
 
-        # Courier duration selector
-        cour_row = ctk.CTkFrame(beh_card, fg_color="transparent")
-        cour_row.pack(fill="x", padx=14, pady=(8, 12))
+        c4 = self._card()
+        cour_row = ctk.CTkFrame(c4, fg_color="transparent")
+        cour_row.pack(fill="x", padx=14, pady=12)
+        txt = ctk.CTkFrame(cour_row, fg_color="transparent")
+        txt.pack(side="left", fill="x", expand=True, padx=(0, 10))
         ctk.CTkLabel(
-            cour_row, text="Длительность «Режима курьера»", font=(FONT_FAMILY, 12, "bold"), text_color=C_TEXT
-        ).pack(side="left")
+            txt, text="Длительность «Режима курьера»", font=(FONT_FAMILY, 12, "bold"), text_color=C_TEXT, anchor="w"
+        ).pack(fill="x")
+        ctk.CTkLabel(
+            txt, text="На сколько минут включается авто-открытие при следующем звонке",
+            font=(FONT_FAMILY, 10), text_color=C_TEXT_MUTED, anchor="w",
+        ).pack(fill="x")
         self.courier_seg = ctk.CTkSegmentedButton(
             cour_row, values=["5 мин", "15 мин", "30 мин", "60 мин"],
             fg_color=C_CARD, selected_color=C_ARCHIVE, selected_hover_color="#2563eb",
@@ -580,22 +752,35 @@ class SettingsModal(ctk.CTkToplevel):
             font=(FONT_FAMILY, 11, "bold"),
         )
         cur_min = int(cfg.get("courier_mode_minutes", 15))
-        default_seg = f"{cur_min} мин" if cur_min in (5, 15, 30, 60) else "15 мин"
-        self.courier_seg.set(default_seg)
+        self.courier_seg.set(f"{cur_min} мин" if cur_min in (5, 15, 30, 60) else "15 мин")
         self.courier_seg.pack(side="right")
+        self._register_item("system", "курьер автооткрытие авто-открытие таймер минуты доставка courier", c4)
 
-        # --- SECTION 3: QUIET HOURS (DND) ---
-        self._section_label(body, "Ночной режим «Не беспокоить»")
-        dnd_card = ctk.CTkFrame(body, fg_color=C_SURFACE, corner_radius=12, border_width=1, border_color=C_BORDER)
-        dnd_card.pack(fill="x", pady=(4, 8))
+    def _build_notifications_section(self, cfg: Dict[str, Any]) -> None:
+        c1 = self._card()
+        self.sw_sound = self._switch_row(
+            c1, "Звук при входящем звонке",
+            "Проигрывать системный сигнал при новом вызове в домофон",
+            bool(cfg.get("sound_on_call", True)),
+        )
+        self._register_item("notifications", "звук сигнал звонок пищать аудио sound ring bell", c1)
 
+        c2 = self._card()
+        self.sw_toast = self._switch_row(
+            c2, "Системные уведомления Windows",
+            "Показывать всплывающее уведомление справа снизу при звонке",
+            bool(cfg.get("toast_on_call", True)),
+        )
+        self._register_item("notifications", "уведомления windows тост всплывающее оповещения toast notification", c2)
+
+        c3 = self._card()
         self.sw_dnd = self._switch_row(
-            dnd_card, "Включить тихие часы",
-            "Не пищать и не разворачивать окно из трея ночью (звонки всё равно запишутся в журнал)",
+            c3, "Ночной режим «Не беспокоить»",
+            "Не пищать и не разворачивать окно из трея ночью (звонки всё равно запишутся)",
             bool(cfg.get("dnd_enabled", False)),
         )
-        hours_row = ctk.CTkFrame(dnd_card, fg_color="transparent")
-        hours_row.pack(fill="x", padx=14, pady=(4, 12))
+        hours_row = ctk.CTkFrame(c3, fg_color="transparent")
+        hours_row.pack(fill="x", padx=14, pady=(2, 12))
         ctk.CTkLabel(hours_row, text="Тихо с", font=(FONT_FAMILY, 12), text_color=C_TEXT_SUB).pack(side="left")
         hours_list = [f"{h:02d}:00" for h in range(24)]
         self.dnd_start = ctk.CTkOptionMenu(
@@ -611,13 +796,61 @@ class SettingsModal(ctk.CTkToplevel):
         )
         self.dnd_end.set(f"{int(cfg.get('dnd_end_hour', 8)):02d}:00")
         self.dnd_end.pack(side="left", padx=8)
+        self._register_item("notifications", "ночной тихие часы не беспокоить ночь dnd quiet sleep", c3)
 
-        self.bind("<Escape>", lambda e: self.destroy())
+    # ------------------------------------------------------------------ NAVIGATION & SEARCH
+    def _select_section(self, key: str) -> None:
+        self._active_section = key
+        if self.search_entry.get().strip():
+            self.search_entry.delete(0, "end")
+        self._refresh_visible_items()
 
-    def _section_label(self, parent, text: str) -> None:
-        ctk.CTkLabel(
-            parent, text=text, font=(FONT_FAMILY, 12, "bold"), text_color=C_TEXT_SUB, anchor="w"
-        ).pack(fill="x", padx=4, pady=(4, 2))
+    def _clear_search(self) -> None:
+        self.search_entry.delete(0, "end")
+        self._refresh_visible_items()
+
+    def _refresh_visible_items(self) -> None:
+        q = self.search_entry.get().strip().lower()
+        if q:
+            if not self.search_clear_btn.winfo_ismapped():
+                self.search_clear_btn.pack(side="right", padx=(0, 4), pady=2)
+        else:
+            if self.search_clear_btn.winfo_ismapped():
+                self.search_clear_btn.pack_forget()
+
+        # Update left nav highlight
+        for k, btn in self._nav_buttons.items():
+            active = (not q) and (k == self._active_section)
+            btn.configure(
+                fg_color=C_ARCHIVE_BG if active else "transparent",
+                text_color="#93c5fd" if active else C_TEXT_SUB,
+            )
+
+        # Hide all first
+        self.empty_search_lbl.pack_forget()
+        for item in self._items:
+            item["widget"].pack_forget()
+
+        if q:
+            self.section_heading.configure(text=f"Поиск: «{self.search_entry.get().strip()}»")
+            shown = 0
+            for item in self._items:
+                if q in item["keywords"]:
+                    item["widget"].pack(fill="x", pady=(0, 10))
+                    shown += 1
+            if shown == 0:
+                self.empty_search_lbl.configure(text=f"По запросу «{self.search_entry.get().strip()}» ничего не найдено")
+                self.empty_search_lbl.pack(pady=36)
+        else:
+            title_map = dict(self.SECTIONS)
+            self.section_heading.configure(text=title_map.get(self._active_section, "Настройки"))
+            for item in self._items:
+                if item["section"] == self._active_section:
+                    item["widget"].pack(fill="x", pady=(0, 10))
+
+    def _sync_active_pill(self) -> None:
+        lbl = self.e_label.get().strip() or f"Домофон {self._cur_idx + 1}"
+        self.active_acc_pill.configure(text=f"● {lbl}")
 
     def _grid_field(self, parent, row: int, col: int, label: str, value: str) -> ctk.CTkEntry:
         ctk.CTkLabel(
@@ -630,11 +863,13 @@ class SettingsModal(ctk.CTkToplevel):
 
     def _switch_row(self, parent, title: str, subtitle: str, initial: bool) -> ctk.CTkSwitch:
         row = ctk.CTkFrame(parent, fg_color="transparent")
-        row.pack(fill="x", padx=14, pady=7)
+        row.pack(fill="x", padx=14, pady=10)
         txt = ctk.CTkFrame(row, fg_color="transparent")
         txt.pack(side="left", fill="x", expand=True, padx=(0, 12))
         ctk.CTkLabel(txt, text=title, font=(FONT_FAMILY, 12, "bold"), text_color=C_TEXT, anchor="w").pack(fill="x")
-        ctk.CTkLabel(txt, text=subtitle, font=(FONT_FAMILY, 10), text_color=C_TEXT_MUTED, anchor="w").pack(fill="x")
+        ctk.CTkLabel(
+            txt, text=subtitle, font=(FONT_FAMILY, 10), text_color=C_TEXT_MUTED, anchor="w", wraplength=410, justify="left"
+        ).pack(fill="x")
         sw = ctk.CTkSwitch(
             row, text="", width=42, onvalue=True, offvalue=False,
             fg_color=C_CARD_HOVER, progress_color=C_ARCHIVE,
@@ -679,7 +914,7 @@ class SettingsModal(ctk.CTkToplevel):
             entry.delete(0, "end")
             entry.insert(0, str(val))
 
-        # Reset SMS wizard UI for this account
+        self._sync_active_pill()
         self._found_contracts = []
         self.e_phone.delete(0, "end")
         self.e_sms.delete(0, "end")
@@ -703,6 +938,7 @@ class SettingsModal(ctk.CTkToplevel):
         self._accounts.append(new_acc)
         self._load_account_into_form(len(self._accounts) - 1)
         self.sms_status.configure(text="Добавлен новый слот! Войдите по SMS или вставьте Bearer Token.", text_color=C_ARCHIVE)
+        self._select_section("sms")
 
     def _delete_account(self) -> None:
         if len(self._accounts) <= 1:
@@ -847,7 +1083,9 @@ class SettingsModal(ctk.CTkToplevel):
                     labels = self._account_menu_labels()
                     self.acc_menu.configure(values=labels)
                     self.acc_menu.set(labels[self._cur_idx])
+                    self._sync_active_pill()
                     self.test_status.configure(text="✓ " + msg, text_color=C_SUCCESS)
+                    self.sms_status.configure(text="✓ " + msg + " — нажмите «Сохранить всё»", text_color=C_SUCCESS)
                 else:
                     self.test_status.configure(text="✕ " + msg, text_color=C_DOOR)
 
