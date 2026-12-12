@@ -1209,8 +1209,12 @@ class SettingsModal(ctk.CTkToplevel):
                     if auth.get("operator"):
                         self.e_operator.delete(0, "end")
                         self.e_operator.insert(0, auth["operator"])
+                    pref_place = str(contract.get("placeId") or "").strip()
+                    if pref_place:
+                        self.e_place.delete(0, "end")
+                        self.e_place.insert(0, pref_place)
                     self.sms_status.configure(text="✓ Токен получен! Определяю ID домофона...", text_color=C_SUCCESS)
-                    self._run_auto_discover()
+                    self._run_auto_discover(preferred_place_id=pref_place or None)
                 else:
                     self.sms_status.configure(text="✕ " + msg, text_color=C_DOOR)
 
@@ -1218,12 +1222,12 @@ class SettingsModal(ctk.CTkToplevel):
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _run_auto_discover(self) -> None:
+    def _run_auto_discover(self, preferred_place_id: Optional[str] = None) -> None:
         cand = self._build_current_account_candidate()
         self.test_status.configure(text="Ищу адреса, двери и камеры по токену...", text_color=C_AMBER)
 
         def _worker():
-            ok, msg, found = DomruAPI(cand).auto_discover()
+            ok, msg, found = DomruAPI(cand).auto_discover(preferred_place_id=preferred_place_id)
 
             def _apply():
                 if ok and found:
@@ -1251,6 +1255,7 @@ class SettingsModal(ctk.CTkToplevel):
                     self.sms_status.configure(text="✓ " + msg + " — нажмите «Сохранить всё»", text_color=C_SUCCESS)
                 else:
                     self.test_status.configure(text="✕ " + msg, text_color=C_DOOR)
+                    self.sms_status.configure(text="✕ " + msg, text_color=C_DOOR)
 
             self.after(0, _apply)
 

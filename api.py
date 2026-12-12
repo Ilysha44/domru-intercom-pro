@@ -211,11 +211,16 @@ class DomruAPI:
         self.door_id = str(config.get("door_id") or "")
         self.camera_id = str(config.get("camera_id") or "")
         self.tz_offset = int(config.get("timezone_offset", 10800))
+        op = str(config.get("operator") or "2")
+        ua = str(config.get("user_agent") or DEFAULT_ACCOUNT["user_agent"])
+        # Keep Operator & Place inside User-Agent aligned if using default template
+        if "00000000-0000-0000-0000-000000000000" in ua:
+            ua = f"Samsung SMA528B | Android 15 | erth | 7.7.0 (7070001) | | {op} | 00000000-0000-0000-0000-000000000000 | {self.place_id or '0'}"
         self.session.headers.update(
             {
                 "Authorization": f"Bearer {config.get('token', '')}",
-                "Operator": str(config.get("operator", "2")),
-                "User-Agent": str(config.get("user_agent", DEFAULT_ACCOUNT["user_agent"])),
+                "Operator": op,
+                "User-Agent": ua,
             }
         )
 
@@ -322,71 +327,145 @@ class DomruAPI:
         except Exception as e:
             return False, f"Ошибка сети: {e}", None
 
-    def auto_discover(self) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
+    def _extract_camera_id(self, control: Dict[str, Any], place_id: str) -> str:
+        """Try every known Dom.ru field & fallback endpoint to find the camera ID."""
+        for key in ("externalCameraId", "cameraId", "forpostCameraId", "ID"):
+            val = control.get(key)
+            if val is not None and str(val).strip() and str(val).strip() != "0":
+                return str(val).strip()
+
+        for ent in (control.get("entrances") or []):
+            if isinstance(ent, dict):
+                for key in ("externalCameraId", "cameraId", "forpostCameraId"):
+                    val = ent.get(key)
+                    if val is not None and str(val).strip() and str(val).strip() != "0":
+                        return str(val).strip()
+
+        # Fallback 1: /rest/v1/forpost/cameras
+        for ep in (
+            "/rest/v1/forpost/cameras",
+            f"/rest/v1/places/{place_id}/cameras",
+            f"/rest/v2/places/{place_id}/public/cameras",
+        ):
+            try:
+                rc = self._get(ep, timeout=6.0)
+                if rc.status_code != 200:
+                    continue
+                cams = rc.json().get("data") or []
+                if isinstance(cams, dict):
+                    cams = [cams]
+                for cam in cams:
+                    if not isinstance(cam, dict):
+                        continue
+                    for k in ("ID", "id", "externalCameraId", "cameraId"):
+                        v = cam.get(k)
+                        if v is not None and str(v).strip() and str(v).strip() != "0":
+                            return str(v).strip()
+            except Exception:
+                pass
+        return ""
+
+    def auto_discover(self, preferred_place_id: Optional[str] = None) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
         """
-        Automatically discover place_id, door_id, camera_id, operator, and timezone_offset
-        using only the Bearer token via /rest/v1/subscriberplaces and /accesscontrols.
+        Resiliently discover place_id, door_id, camera_id, operator, and timezone_offset
+        across all subscriber places (v3/v2/v1), checking every place & camera fallback.
         """
         token = str(self.cfg.get("token") or "").strip()
         if not token or token.startswith("YOUR_"):
             return False, "Сначала вставьте Bearer Token", None
+
         try:
-            r = self._get("/rest/v1/subscriberplaces", timeout=8.0)
-            if r.status_code in (401, 403):
-                return False, f"Токен недействителен (HTTP {r.status_code})", None
-            if r.status_code != 200:
-                return False, f"Ошибка /subscriberplaces (HTTP {r.status_code})", None
+            # 1. Collect candidate places from v3 -> v2 -> v1 subscriberplaces endpoints
+            candidates: List[Tuple[str, str]] = []  # (place_id, operator_id)
+            default_op = str(self.cfg.get("operator") or "2")
+            pref_pid = str(preferred_place_id or self.cfg.get("place_id") or "").strip()
+            if pref_pid and not pref_pid.startswith("YOUR_"):
+                candidates.append((pref_pid, default_op))
 
-            places = r.json().get("data") or []
-            if not places:
-                return False, "На аккаунте не найдено ни одного адреса (place)", None
+            last_err_status = None
+            for ep in ("/rest/v3/subscriber-places", "/rest/v2/subscriberplaces", "/rest/v1/subscriberplaces"):
+                try:
+                    r = self._get(ep, timeout=8.0)
+                    if r.status_code in (401, 403):
+                        last_err_status = r.status_code
+                        continue
+                    if r.status_code != 200:
+                        last_err_status = r.status_code
+                        continue
+                    raw_places = r.json().get("data") or []
+                    for item in raw_places:
+                        if not isinstance(item, dict):
+                            continue
+                        p_obj = item.get("place") if isinstance(item.get("place"), dict) else item
+                        pid = str(p_obj.get("id") or item.get("placeId") or "").strip()
+                        op = str(p_obj.get("operatorId") or item.get("operatorId") or default_op).strip()
+                        if pid and all(x[0] != pid for x in candidates):
+                            candidates.append((pid, op))
+                    if candidates:
+                        break
+                except Exception:
+                    continue
 
-            # Pick first place with valid id
-            place_obj = places[0].get("place") or {}
-            place_id = str(place_obj.get("id") or "")
-            operator_id = str(place_obj.get("operatorId") or self.cfg.get("operator") or "2")
-            if not place_id:
-                return False, "Не удалось определить Place ID", None
+            if not candidates:
+                if last_err_status in (401, 403):
+                    return False, f"Токен отклонён сервером (HTTP {last_err_status}). Проверьте Operator или войдите заново.", None
+                return False, f"Не удалось найти адреса на аккаунте (HTTP {last_err_status or 'нет ответа'})", None
 
-            self.session.headers["Operator"] = operator_id
+            # 2. Check every candidate place for accesscontrols (doors) or cameras
+            diag_notes: List[str] = []
+            for pid, op in candidates:
+                self.session.headers["Operator"] = op
+                r2 = self._get(f"/rest/v1/places/{pid}/accesscontrols", timeout=8.0)
+                if r2.status_code != 200:
+                    diag_notes.append(f"place {pid}: HTTP {r2.status_code}")
+                    continue
 
-            r2 = self._get(f"/rest/v1/places/{place_id}/accesscontrols", timeout=8.0)
-            if r2.status_code != 200:
-                return False, f"Найден Place ID {place_id}, но ошибка /accesscontrols (HTTP {r2.status_code})", None
+                controls = r2.json().get("data") or []
+                if not controls:
+                    diag_notes.append(f"place {pid}: 0 домофонов")
+                    continue
 
-            controls = r2.json().get("data") or []
-            if not controls:
-                return False, f"По адресу {place_id} не найдено домофонов", None
+                # Prefer control with both allowOpen and video/camera
+                chosen = controls[0]
+                for c in controls:
+                    if c.get("allowOpen") and (c.get("externalCameraId") or c.get("allowVideo")):
+                        chosen = c
+                        break
 
-            # Prefer control with both video & open enabled
-            chosen = controls[0]
-            for c in controls:
-                if c.get("allowOpen") and c.get("externalCameraId"):
-                    chosen = c
-                    break
+                door_id = str(chosen.get("id") or "")
+                camera_id = self._extract_camera_id(chosen, pid)
+                tz_offset = int(chosen.get("timeZone") or 10800)
+                name = " ".join(str(chosen.get("name") or "Домофон").split())
 
-            door_id = str(chosen.get("id") or "")
-            camera_id = str(chosen.get("externalCameraId") or "")
-            tz_offset = int(chosen.get("timeZone") or 10800)
-            name = " ".join(str(chosen.get("name") or "Домофон").split())
+                discovered = {
+                    "label": name,
+                    "place_id": pid,
+                    "door_id": door_id,
+                    "camera_id": camera_id,
+                    "operator": op,
+                    "timezone_offset": tz_offset,
+                }
+                if not camera_id:
+                    return True, f"Найден домофон {name} (Place {pid}, Door {door_id}), но Camera ID не обнаружен (возможно без камеры)", discovered
+                return True, f"Найдено: {name} (Place {pid}, Door {door_id}, Cam {camera_id})", discovered
 
-            # Fallback: fetch camera from /rest/v1/forpost/cameras if externalCameraId was null
-            if not camera_id:
-                rc = self._get("/rest/v1/forpost/cameras", timeout=6.0)
-                if rc.status_code == 200:
-                    cams = rc.json().get("data") or []
-                    if cams:
-                        camera_id = str(cams[0].get("ID") or "")
+            # 3. Last resort: maybe account only has Forpost cameras without accesscontrols
+            pid, op = candidates[0]
+            self.session.headers["Operator"] = op
+            cam_only = self._extract_camera_id({}, pid)
+            if cam_only:
+                discovered = {
+                    "label": f"Камера {cam_only}",
+                    "place_id": pid,
+                    "door_id": "",
+                    "camera_id": cam_only,
+                    "operator": op,
+                    "timezone_offset": 10800,
+                }
+                return True, f"Найдена камера {cam_only} (Place {pid}), но дверь домофона не найдена", discovered
 
-            discovered = {
-                "label": name,
-                "place_id": place_id,
-                "door_id": door_id,
-                "camera_id": camera_id,
-                "operator": operator_id,
-                "timezone_offset": tz_offset,
-            }
-            return True, f"Найдено: {name} (Place {place_id}, Door {door_id}, Cam {camera_id})", discovered
+            details = "; ".join(diag_notes) if diag_notes else f"проверено адресов: {len(candidates)}"
+            return False, f"Домофон не найден ({details}). Возможно, умный домофон не подключён к этому договору.", None
         except Exception as e:
             return False, f"Ошибка сети: {e}", None
 
