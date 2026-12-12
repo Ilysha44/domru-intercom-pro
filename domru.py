@@ -14,7 +14,18 @@ import customtkinter as ctk
 import vlc
 from PIL import Image, ImageDraw, ImageOps, ImageTk
 
-from api import CallEvent, CameraEvent, DeviceInfo, DomruAPI, is_config_ready, load_config, save_config
+from api import (
+    CallEvent,
+    CameraEvent,
+    DeviceInfo,
+    DomruAPI,
+    get_active_account,
+    get_ready_accounts,
+    is_account_ready,
+    is_config_ready,
+    load_config,
+    save_config,
+)
 from icons import IconPack, make_placeholder_thumbnail, make_rounded_thumbnail
 from modals import (
     C_AMBER,
@@ -128,6 +139,154 @@ def send_windows_toast(title: str, body: str) -> None:
     threading.Thread(target=_run, daemon=True).start()
 
 
+class SecondaryCameraTile(ctk.CTkFrame):
+    """Independent live VLC camera tile for Multi-Camera Split/Grid view."""
+
+    def __init__(
+        self,
+        master,
+        account: Dict[str, Any],
+        api: DomruAPI,
+        vlc_instance: vlc.Instance,
+        icons: IconPack,
+        light_stream: bool,
+        on_focus: Callable[[str], None],
+        on_open_door: Callable[[str], None],
+    ):
+        super().__init__(master, fg_color="#050608", corner_radius=10, border_width=1, border_color=C_BORDER)
+        self.account = account
+        self.acc_id = str(account["id"])
+        self.api = api
+        self.vlc_instance = vlc_instance
+        self.icons = icons
+        self.light_stream = light_stream
+        self.on_focus = on_focus
+        self.on_open_door = on_open_door
+
+        self.is_muted = True  # Secondary cameras start muted so audio doesn't clash
+        self.running = True
+        self.player = self.vlc_instance.media_player_new()
+
+        # Compact sleek header strip above VLC HWND
+        self.hdr = ctk.CTkFrame(self, fg_color=C_SURFACE, corner_radius=0, height=34, cursor="hand2")
+        self.hdr.pack(side="top", fill="x", padx=1, pady=(1, 0))
+        self.hdr.pack_propagate(False)
+
+        self.dot = ctk.CTkLabel(self.hdr, text="●", font=(FONT_FAMILY, 10, "bold"), text_color=C_AMBER)
+        self.dot.pack(side="left", padx=(10, 5))
+
+        label_txt = str(account.get("label") or "Камера")
+        self.title_lbl = ctk.CTkLabel(
+            self.hdr, text=label_txt, font=(FONT_FAMILY, 11, "bold"), text_color=C_TEXT, anchor="w"
+        )
+        self.title_lbl.pack(side="left", fill="x", expand=True)
+
+        # Quick independent door open button
+        self.door_btn = ctk.CTkButton(
+            self.hdr,
+            text="Открыть",
+            image=self.icons.get("lock_closed", 12, "#ffffff"),
+            compound="left",
+            width=78,
+            height=24,
+            corner_radius=6,
+            fg_color=C_DOOR,
+            hover_color=C_DOOR_HOVER,
+            text_color="#ffffff",
+            font=(FONT_FAMILY, 10, "bold"),
+            command=self._handle_open,
+        )
+        self.door_btn.pack(side="right", padx=(4, 6), pady=5)
+
+        # Independent mute button
+        self.mute_btn = ctk.CTkButton(
+            self.hdr,
+            text="",
+            image=self.icons.get("volume_off", 13, C_TEXT_MUTED),
+            width=26,
+            height=24,
+            corner_radius=6,
+            fg_color=C_CARD,
+            hover_color=C_CARD_HOVER,
+            border_width=1,
+            border_color=C_BORDER,
+            command=self.toggle_mute,
+        )
+        self.mute_btn.pack(side="right", padx=2, pady=5)
+        HoverTooltip(self.mute_btn, "Звук этой камеры")
+
+        # Click header to focus this camera (switches archive timeline & sidebar to it!)
+        for w in (self.hdr, self.dot, self.title_lbl):
+            w.bind("<Button-1>", lambda _e: self.on_focus(self.acc_id))
+
+        # Native VLC video surface
+        self.surface = tk.Frame(self, bg="#050608", highlightthickness=0, bd=0)
+        self.surface.pack(side="top", fill="both", expand=True, padx=1, pady=1)
+
+        self.update_idletasks()
+        self.player.set_hwnd(self.surface.winfo_id())
+        self.start_live()
+
+    def start_live(self) -> None:
+        if not self.running:
+            return
+        self.dot.configure(text_color=C_AMBER)
+
+        def _worker():
+            url, _ = self.api.get_stream_url(timestamp=None, light_stream=self.light_stream, speed=-1.0)
+            if not self.running or not url:
+                if self.running:
+                    self.after(0, lambda: self.dot.configure(text_color=C_DOOR))
+                return
+            try:
+                media = self.vlc_instance.media_new(url)
+                self.player.set_media(media)
+                self.player.play()
+                self.player.audio_set_mute(self.is_muted)
+                self.player.audio_set_volume(80)
+                if self.running:
+                    self.after(0, lambda: self.dot.configure(text_color=C_LIVE))
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def toggle_mute(self) -> None:
+        self.is_muted = not self.is_muted
+        try:
+            self.player.audio_set_mute(self.is_muted)
+        except Exception:
+            pass
+        self.mute_btn.configure(
+            image=self.icons.get("volume_off" if self.is_muted else "volume_on", 13, C_TEXT_MUTED if self.is_muted else C_TEXT)
+        )
+
+    def _handle_open(self) -> None:
+        self.door_btn.configure(text="...", fg_color=C_SUCCESS)
+        self.on_open_door(self.acc_id)
+        self.after(2500, self._reset_door_btn)
+
+    def _reset_door_btn(self) -> None:
+        if self.running and self.door_btn.winfo_exists():
+            self.door_btn.configure(text="Открыть", fg_color=C_DOOR)
+
+    def set_ringing(self, ringing: bool) -> None:
+        if self.winfo_exists():
+            self.configure(border_color=C_DOOR if ringing else C_BORDER, border_width=2 if ringing else 1)
+
+    def stop_and_destroy(self) -> None:
+        self.running = False
+        try:
+            self.player.stop()
+            self.player.release()
+        except Exception:
+            pass
+        try:
+            self.destroy()
+        except Exception:
+            pass
+
+
 class ArchiveTimeline(tk.Canvas):
     """Interactive 72-hour archive scrubber with YouTube-style hover frame preview."""
 
@@ -139,13 +298,7 @@ class ArchiveTimeline(tk.Canvas):
         **kwargs,
     ):
         super().__init__(
-            master,
-            height=48,
-            bg=C_SURFACE,
-            highlightthickness=0,
-            bd=0,
-            cursor="hand2",
-            **kwargs,
+            master, height=48, bg=C_SURFACE, highlightthickness=0, bd=0, cursor="hand2", **kwargs
         )
         self.on_seek = on_seek
         self.on_request_preview = on_request_preview
@@ -161,7 +314,6 @@ class ArchiveTimeline(tk.Canvas):
         self._drag_ts: Optional[int] = None
         self._pad_x = 14
 
-        # YouTube-style floating preview popup state
         self._preview_win: Optional[tk.Toplevel] = None
         self._preview_img_lbl: Optional[tk.Label] = None
         self._preview_ts_lbl: Optional[tk.Label] = None
@@ -177,6 +329,10 @@ class ArchiveTimeline(tk.Canvas):
         self.bind("<Button-1>", self._on_press)
         self.bind("<B1-Motion>", self._on_drag)
         self.bind("<ButtonRelease-1>", self._on_release)
+
+    def clear_preview_cache(self) -> None:
+        self._preview_cache.clear()
+        self._preview_req_bucket = None
 
     def _make_preview_placeholder(self) -> ImageTk.PhotoImage:
         img = Image.new("RGB", (176, 100), (14, 18, 28))
@@ -227,9 +383,7 @@ class ArchiveTimeline(tk.Canvas):
         img_lbl = tk.Label(inner, image=self._preview_placeholder, bg="#050608", bd=0)
         img_lbl.pack()
 
-        ts_lbl = tk.Label(
-            inner, text="", bg="#0d111a", fg=C_TEXT, font=(FONT_FAMILY, 9, "bold"), pady=3
-        )
+        ts_lbl = tk.Label(inner, text="", bg="#0d111a", fg=C_TEXT, font=(FONT_FAMILY, 9, "bold"), pady=3)
         ts_lbl.pack(fill="x")
 
         self._preview_win = win
@@ -254,7 +408,6 @@ class ArchiveTimeline(tk.Canvas):
         self._preview_win.wm_geometry(f"+{root_x}+{root_y}")
         self._preview_win.deiconify()
 
-        # Quantize timestamp to 20s buckets for smooth caching
         bucket = (ts // 20) * 20
         if bucket in self._preview_cache:
             self._preview_cache.move_to_end(bucket)
@@ -417,9 +570,13 @@ class IntercomProApp:
         self.root = root
         self.script_path = os.path.abspath(__file__)
         self.cfg = load_config()
-        self.api = DomruAPI(self.cfg)
         self.icons = IconPack()
-        self.device_info = DeviceInfo(timezone_offset=int(self.cfg.get("timezone_offset", 10800)))
+
+        # Multi-account API registry
+        self.account_apis: Dict[str, DomruAPI] = {}
+        self.active_account: Dict[str, Any] = get_active_account(self.cfg)
+        self._rebuild_api_registry()
+        self.device_info = DeviceInfo(timezone_offset=int(self.active_account.get("timezone_offset", 10800)))
 
         # Directories
         self.base_dir = os.path.dirname(self.script_path)
@@ -433,10 +590,11 @@ class IntercomProApp:
         # App state
         self.running = True
         self.is_sleeping = False
+        self.view_mode = str(self.cfg.get("view_mode") or "single")  # single | grid
         self.is_live = True
         self.archive_ts = int(time.time())
         self.archive_speed = 1.0
-        self.video_zoom = 1.0  # 1.0 | 1.5 | 2.0
+        self.video_zoom = 1.0
         self.light_stream = bool(self.cfg.get("light_stream", False))
         self.is_muted = False
         self.volume = int(self.cfg.get("default_volume", 85))
@@ -445,15 +603,20 @@ class IntercomProApp:
         self.is_topmost = False
         self.is_pip = False
         self.sidebar_visible = True
-        self.saved_geometry = "1260x740"
+        self.saved_geometry = "1280x750"
         self._tray_toast_shown = False
 
-        # Door safety confirm & Courier Mode
+        # Multi-camera tiles
+        self.extra_tiles: List[SecondaryCameraTile] = []
+        self._add_slot_card: Optional[ctk.CTkFrame] = None
+
+        # Door safety, ringing & Courier Mode
         self.door_busy = False
         self._confirm_until: Optional[float] = None
         self.courier_until: Optional[float] = None
+        self.ringing_account_id: Optional[str] = None
 
-        # Recording & background clip export
+        # Recording & clip export
         self.rec_process: Optional[subprocess.Popen] = None
         self.rec_start_time: Optional[float] = None
         self.rec_output_path: Optional[str] = None
@@ -468,9 +631,9 @@ class IntercomProApp:
         # Events & thumbnails
         self.call_events: List[CallEvent] = []
         self.cam_events: List[CameraEvent] = []
-        self.active_filter = "all"  # all | missed | camera | gallery
+        self.active_filter = "all"
         self.visible_limit = 20
-        self.last_seen_event_id: Optional[str] = None
+        self.last_seen_by_account: Dict[str, str] = {}
         self.thumb_executor = ThreadPoolExecutor(max_workers=4)
         self.preview_executor = ThreadPoolExecutor(max_workers=2)
         self._thumb_refs: List[ctk.CTkImage] = []
@@ -483,7 +646,7 @@ class IntercomProApp:
         self.root.title("Дом.ру Интерком • Pro")
         self.root.configure(fg_color=C_VOID)
         self.root.geometry(self.saved_geometry)
-        self.root.minsize(680, 460)
+        self.root.minsize(700, 470)
         try:
             self._app_icon = create_app_icon_photo()
             self.root.iconphoto(True, self._app_icon)
@@ -491,9 +654,9 @@ class IntercomProApp:
             pass
         self.root.after(20, lambda: apply_windows_dark_chrome(self.root))
 
-        # VLC Engine
+        # VLC Engine (shared instance spawns independent players per tile!)
         self.vlc_instance = vlc.Instance(
-            "--network-caching=300", "--rtsp-tcp", "--quiet", "--no-video-title-show"
+            "--network-caching=320", "--rtsp-tcp", "--quiet", "--no-video-title-show"
         )
         self.player = self.vlc_instance.media_player_new()
 
@@ -504,7 +667,7 @@ class IntercomProApp:
         self.root.update_idletasks()
         self.player.set_hwnd(self.video_surface.winfo_id())
 
-        # Start native Windows System Tray icon
+        # Start Windows System Tray
         ico_path = os.path.join(self.captures_dir, ".app_icon.ico")
         ensure_ico_file(ico_path)
         self.tray = SystemTrayController(
@@ -526,11 +689,31 @@ class IntercomProApp:
             self._set_status_pill("error", "ТРЕБУЕТСЯ НАСТРОЙКА")
             self.root.after(300, self.open_settings)
         else:
-            threading.Thread(target=self._bootstrap_data, daemon=True).start()
+            self._refresh_account_switcher_ui()
+            threading.Thread(target=self._bootstrap_active_account, daemon=True).start()
             if start_in_tray:
                 self.root.after(100, lambda: self.minimize_to_tray(silent=True))
             else:
+                self._apply_view_mode_layout()
                 self.switch_to_live()
+
+    @property
+    def api(self) -> DomruAPI:
+        acc_id = str(self.active_account.get("id") or "acc_1")
+        if acc_id not in self.account_apis:
+            self.account_apis[acc_id] = DomruAPI(self.active_account)
+        return self.account_apis[acc_id]
+
+    def _rebuild_api_registry(self) -> None:
+        self.account_apis.clear()
+        for acc in self.cfg.get("accounts") or []:
+            self.account_apis[str(acc["id"])] = DomruAPI(acc)
+        self.active_account = get_active_account(self.cfg)
+        if not is_account_ready(self.active_account):
+            ready = get_ready_accounts(self.cfg)
+            if ready:
+                self.active_account = ready[0]
+                self.cfg["active_account_id"] = self.active_account["id"]
 
     # ------------------------------------------------------------------ UI BUILD
     def _build_ui(self) -> None:
@@ -559,10 +742,27 @@ class IntercomProApp:
         )
         self.subtitle_label.pack(anchor="w")
 
+        # Account Switcher Dropdown (shown cleanly when 2+ accounts exist)
+        self.acc_switcher = ctk.CTkOptionMenu(
+            hdr_left,
+            values=["Камера 1"],
+            width=150,
+            height=28,
+            corner_radius=8,
+            fg_color=C_CARD,
+            button_color=C_CARD_HOVER,
+            button_hover_color="#2a344c",
+            dropdown_fg_color=C_SURFACE,
+            text_color=C_TEXT,
+            font=(FONT_FAMILY, 11, "bold"),
+            command=self._on_header_account_select,
+        )
+
+        # Status badge pill
         self.status_pill = ctk.CTkFrame(
             hdr_left, fg_color=C_AMBER_BG, corner_radius=999, border_width=1, border_color="#4a3512", height=26
         )
-        self.status_pill.pack(side="left", padx=(16, 0))
+        self.status_pill.pack(side="left", padx=(14, 0))
 
         self.status_dot = ctk.CTkLabel(
             self.status_pill, text="●", font=(FONT_FAMILY, 10, "bold"), text_color=C_AMBER
@@ -596,7 +796,7 @@ class IntercomProApp:
         )
         self.sidebar_btn.pack(side="right", padx=(6, 0), pady=11)
 
-        self.settings_btn = self._icon_btn(hdr_right, "settings", "Настройки (Ctrl+,)", self.open_settings)
+        self.settings_btn = self._icon_btn(hdr_right, "settings", "Настройки и аккаунты (Ctrl+,)", self.open_settings)
         self.settings_btn.pack(side="right", padx=3, pady=11)
 
         self.help_btn = self._icon_btn(hdr_right, "help", "Горячие клавиши (?)", self.show_shortcuts)
@@ -614,12 +814,32 @@ class IntercomProApp:
         self.pin_btn = self._icon_btn(hdr_right, "pin", "Поверх всех окон (T)", self.toggle_topmost)
         self.pin_btn.pack(side="right", padx=3, pady=11)
 
+        # Multi-Camera Split/Grid View toggle button
+        self.grid_btn = ctk.CTkButton(
+            hdr_right,
+            text="Мульти",
+            image=self.icons.get("grid", 14, C_TEXT_SUB),
+            compound="left",
+            width=84,
+            height=32,
+            corner_radius=8,
+            fg_color=C_CARD,
+            hover_color=C_CARD_HOVER,
+            border_width=1,
+            border_color=C_BORDER,
+            text_color=C_TEXT_SUB,
+            font=(FONT_FAMILY, 11, "bold"),
+            command=self.toggle_view_mode,
+        )
+        self.grid_btn.pack(side="right", padx=(0, 6), pady=11)
+        HoverTooltip(self.grid_btn, "Смотреть 2+ камеры одновременно (G)")
+
         self.courier_btn = ctk.CTkButton(
             hdr_right,
             text="Курьер",
             image=self.icons.get("courier", 15, C_TEXT_SUB),
             compound="left",
-            width=90,
+            width=86,
             height=32,
             corner_radius=8,
             fg_color=C_CARD,
@@ -630,13 +850,13 @@ class IntercomProApp:
             font=(FONT_FAMILY, 11, "bold"),
             command=self.toggle_courier_mode,
         )
-        self.courier_btn.pack(side="right", padx=(0, 8), pady=11)
+        self.courier_btn.pack(side="right", padx=(0, 6), pady=11)
         HoverTooltip(self.courier_btn, "Авто-открытие двери на следующий звонок")
 
         self.quality_btn = ctk.CTkButton(
             hdr_right,
             text="SD" if self.light_stream else "HD",
-            width=44,
+            width=42,
             height=32,
             corner_radius=8,
             fg_color=C_ARCHIVE_BG if not self.light_stream else C_CARD,
@@ -690,7 +910,7 @@ class IntercomProApp:
         ctk.CTkButton(
             self.call_banner, text="Открыть дверь", width=126, height=30, corner_radius=7,
             fg_color=C_SUCCESS, hover_color=C_SUCCESS_HOVER, text_color="#ffffff",
-            font=(FONT_FAMILY, 12, "bold"), command=self.on_open_door,
+            font=(FONT_FAMILY, 12, "bold"), command=self._open_ringing_door,
         ).pack(side="right", padx=4)
 
         # Bottom Control Dock
@@ -723,14 +943,50 @@ class IntercomProApp:
             command=self._open_gallery_tab,
         )
 
-        # Video Viewport
-        self.video_outer = ctk.CTkFrame(
-            self.stage, fg_color="#050608", corner_radius=12, border_width=1, border_color="#1a2030"
-        )
-        self.video_outer.pack(side="top", fill="both", expand=True, padx=12, pady=10)
+        # Video Stage Grid Container (hosts Single OR 2..4 Multi-Camera Tiles cleanly!)
+        self.video_outer = ctk.CTkFrame(self.stage, fg_color=C_VOID, corner_radius=0)
+        self.video_outer.pack(side="top", fill="both", expand=True, padx=10, pady=8)
 
-        self.video_surface = tk.Frame(self.video_outer, bg="#050608", highlightthickness=0, bd=0)
-        self.video_surface.pack(fill="both", expand=True, padx=2, pady=2)
+        # Primary Camera Tile (always holds self.video_surface so VLC HWND never breaks!)
+        self.primary_tile = ctk.CTkFrame(
+            self.video_outer, fg_color="#050608", corner_radius=10, border_width=1, border_color="#1a2030"
+        )
+        # Mini header on primary tile (only shown in Grid/Multi mode!)
+        self.primary_tile_hdr = ctk.CTkFrame(self.primary_tile, fg_color=C_SURFACE, corner_radius=0, height=34)
+        self.primary_tile_hdr.pack_propagate(False)
+        self.primary_tile_dot = ctk.CTkLabel(
+            self.primary_tile_hdr, text="●", font=(FONT_FAMILY, 10, "bold"), text_color=C_ARCHIVE
+        )
+        self.primary_tile_dot.pack(side="left", padx=(10, 5))
+        self.primary_tile_title = ctk.CTkLabel(
+            self.primary_tile_hdr, text="Активная камера", font=(FONT_FAMILY, 11, "bold"), text_color=C_TEXT, anchor="w"
+        )
+        self.primary_tile_title.pack(side="left", fill="x", expand=True)
+        ctk.CTkLabel(
+            self.primary_tile_hdr, text="АКТИВНАЯ", fg_color=C_ARCHIVE_BG, text_color="#93c5fd",
+            corner_radius=5, font=(FONT_FAMILY, 9, "bold"), padx=6, pady=1,
+        ).pack(side="right", padx=(4, 6))
+        ctk.CTkButton(
+            self.primary_tile_hdr,
+            text="Открыть",
+            image=self.icons.get("lock_closed", 12, "#ffffff"),
+            compound="left",
+            width=78,
+            height=24,
+            corner_radius=6,
+            fg_color=C_DOOR,
+            hover_color=C_DOOR_HOVER,
+            text_color="#ffffff",
+            font=(FONT_FAMILY, 10, "bold"),
+            command=self.on_open_door,
+        ).pack(side="right", padx=2, pady=5)
+
+        self.video_surface = tk.Frame(self.primary_tile, bg="#050608", highlightthickness=0, bd=0)
+        self.video_surface.pack(side="top", fill="both", expand=True, padx=1, pady=1)
+
+        self.primary_tile.grid(row=0, column=0, sticky="nsew")
+        self.video_outer.grid_rowconfigure(0, weight=1)
+        self.video_outer.grid_columnconfigure(0, weight=1)
 
     def _icon_btn(
         self, parent, icon_name: str, tooltip: str, command: Callable, size: int = 32, icon_size: int = 16
@@ -757,18 +1013,9 @@ class IntercomProApp:
         tl_right.pack(side="right", padx=(4, 12), fill="y")
 
         self.live_return_btn = ctk.CTkButton(
-            tl_right,
-            text="● LIVE",
-            width=72,
-            height=28,
-            corner_radius=7,
-            fg_color=C_LIVE_BG,
-            hover_color="#451923",
-            border_width=1,
-            border_color=C_LIVE,
-            text_color="#fca5a5",
-            font=(FONT_FAMILY, 11, "bold"),
-            command=self.switch_to_live,
+            tl_right, text="● LIVE", width=72, height=28, corner_radius=7,
+            fg_color=C_LIVE_BG, hover_color="#451923", border_width=1, border_color=C_LIVE,
+            text_color="#fca5a5", font=(FONT_FAMILY, 11, "bold"), command=self.switch_to_live,
         )
         self.live_return_btn.pack(side="right", padx=(8, 0), pady=15)
 
@@ -778,15 +1025,9 @@ class IntercomProApp:
 
         for hrs, lbl in [(1, "1ч"), (6, "6ч"), (24, "24ч"), (72, "72ч")]:
             b = ctk.CTkButton(
-                zoom_wrap,
-                text=lbl,
-                width=34,
-                height=24,
-                corner_radius=5,
-                fg_color=C_ARCHIVE if hrs == 6 else "transparent",
-                hover_color=C_CARD_HOVER,
-                text_color=C_TEXT if hrs == 6 else C_TEXT_SUB,
-                font=(FONT_FAMILY, 10, "bold"),
+                zoom_wrap, text=lbl, width=34, height=24, corner_radius=5,
+                fg_color=C_ARCHIVE if hrs == 6 else "transparent", hover_color=C_CARD_HOVER,
+                text_color=C_TEXT if hrs == 6 else C_TEXT_SUB, font=(FONT_FAMILY, 10, "bold"),
                 command=lambda h=hrs: self._set_timeline_zoom(h),
             )
             b.pack(side="left", padx=2, pady=2)
@@ -800,73 +1041,37 @@ class IntercomProApp:
         self.timeline.pack(side="left", fill="both", expand=True, padx=(10, 6), pady=5)
 
     def _build_dock(self) -> None:
-        # Left: playback & clock
         self.dock_left = ctk.CTkFrame(self.dock, fg_color="transparent")
         self.dock_left.pack(side="left", padx=(14, 6), fill="y")
 
         self.play_btn = ctk.CTkButton(
-            self.dock_left,
-            text="",
-            image=self.icons.get("pause", 16, C_TEXT),
-            width=36,
-            height=36,
-            corner_radius=10,
-            fg_color=C_CARD,
-            hover_color=C_CARD_HOVER,
-            border_width=1,
-            border_color=C_BORDER,
-            command=self.toggle_pause,
+            self.dock_left, text="", image=self.icons.get("pause", 16, C_TEXT),
+            width=36, height=36, corner_radius=10, fg_color=C_CARD, hover_color=C_CARD_HOVER,
+            border_width=1, border_color=C_BORDER, command=self.toggle_pause,
         )
         self.play_btn.pack(side="left", pady=17, padx=(0, 6))
         HoverTooltip(self.play_btn, "Пауза / Продолжить (Space)")
 
         for label, delta in [("-1м", -60), ("-15с", -15), ("+15с", 15)]:
             ctk.CTkButton(
-                self.dock_left,
-                text=label,
-                width=40,
-                height=32,
-                corner_radius=8,
-                fg_color=C_CARD,
-                hover_color=C_CARD_HOVER,
-                border_width=1,
-                border_color=C_BORDER,
-                text_color=C_TEXT_SUB,
-                font=(FONT_FAMILY, 11, "bold"),
+                self.dock_left, text=label, width=40, height=32, corner_radius=8,
+                fg_color=C_CARD, hover_color=C_CARD_HOVER, border_width=1, border_color=C_BORDER,
+                text_color=C_TEXT_SUB, font=(FONT_FAMILY, 11, "bold"),
                 command=lambda d=delta: self.jump_relative(d),
             ).pack(side="left", padx=2, pady=19)
 
         self.speed_btn = ctk.CTkButton(
-            self.dock_left,
-            text="1x",
-            width=36,
-            height=32,
-            corner_radius=8,
-            fg_color=C_CARD,
-            hover_color=C_CARD_HOVER,
-            border_width=1,
-            border_color=C_BORDER,
-            text_color=C_TEXT_SUB,
-            font=(FONT_FAMILY, 11, "bold"),
-            command=self.cycle_speed,
+            self.dock_left, text="1x", width=36, height=32, corner_radius=8,
+            fg_color=C_CARD, hover_color=C_CARD_HOVER, border_width=1, border_color=C_BORDER,
+            text_color=C_TEXT_SUB, font=(FONT_FAMILY, 11, "bold"), command=self.cycle_speed,
         )
         self.speed_btn.pack(side="left", padx=(5, 4), pady=19)
         HoverTooltip(self.speed_btn, "Скорость архива (1x / 2x / 4x)")
 
         self.vzoom_btn = ctk.CTkButton(
-            self.dock_left,
-            text="1x",
-            image=self.icons.get("zoom", 13, C_TEXT_SUB),
-            compound="left",
-            width=52,
-            height=32,
-            corner_radius=8,
-            fg_color=C_CARD,
-            hover_color=C_CARD_HOVER,
-            border_width=1,
-            border_color=C_BORDER,
-            text_color=C_TEXT_SUB,
-            font=(FONT_FAMILY, 11, "bold"),
+            self.dock_left, text="1x", image=self.icons.get("zoom", 13, C_TEXT_SUB), compound="left",
+            width=52, height=32, corner_radius=8, fg_color=C_CARD, hover_color=C_CARD_HOVER,
+            border_width=1, border_color=C_BORDER, text_color=C_TEXT_SUB, font=(FONT_FAMILY, 11, "bold"),
             command=self.cycle_video_zoom,
         )
         self.vzoom_btn.pack(side="left", padx=(0, 8), pady=19)
@@ -883,27 +1088,16 @@ class IntercomProApp:
         )
         self.date_label.pack(anchor="w")
 
-        # Right hero action: OPEN DOOR
         dock_right = ctk.CTkFrame(self.dock, fg_color="transparent")
         dock_right.pack(side="right", padx=(6, 14), fill="y")
 
         self.door_btn = ctk.CTkButton(
-            dock_right,
-            text="Открыть дверь",
-            image=self.icons.get("lock_closed", 18, "#ffffff"),
-            compound="left",
-            width=162,
-            height=42,
-            corner_radius=12,
-            fg_color=C_DOOR,
-            hover_color=C_DOOR_HOVER,
-            text_color="#ffffff",
-            font=(FONT_FAMILY, 13, "bold"),
-            command=self.on_open_door,
+            dock_right, text="Открыть дверь", image=self.icons.get("lock_closed", 18, "#ffffff"), compound="left",
+            width=162, height=42, corner_radius=12, fg_color=C_DOOR, hover_color=C_DOOR_HOVER,
+            text_color="#ffffff", font=(FONT_FAMILY, 13, "bold"), command=self.on_open_door,
         )
         self.door_btn.pack(side="right", pady=14)
 
-        # Center-right: Audio + Snapshot + Record + Folder
         self.dock_mid = ctk.CTkFrame(self.dock, fg_color="transparent")
         self.dock_mid.pack(side="right", padx=6, fill="y")
 
@@ -913,19 +1107,9 @@ class IntercomProApp:
         self.folder_btn.pack(side="right", padx=2, pady=17)
 
         self.rec_btn = ctk.CTkButton(
-            self.dock_mid,
-            text="Запись",
-            image=self.icons.get("record", 15, C_LIVE),
-            compound="left",
-            width=84,
-            height=36,
-            corner_radius=10,
-            fg_color=C_CARD,
-            hover_color=C_CARD_HOVER,
-            border_width=1,
-            border_color=C_BORDER,
-            text_color=C_TEXT,
-            font=(FONT_FAMILY, 11, "bold"),
+            self.dock_mid, text="Запись", image=self.icons.get("record", 15, C_LIVE), compound="left",
+            width=84, height=36, corner_radius=10, fg_color=C_CARD, hover_color=C_CARD_HOVER,
+            border_width=1, border_color=C_BORDER, text_color=C_TEXT, font=(FONT_FAMILY, 11, "bold"),
             command=self.toggle_recording,
         )
         self.rec_btn.pack(side="right", padx=3, pady=17)
@@ -943,29 +1127,15 @@ class IntercomProApp:
         self.vol_wrap.pack_propagate(False)
 
         self.mute_btn = ctk.CTkButton(
-            self.vol_wrap,
-            text="",
-            image=self.icons.get("volume_on", 16, C_TEXT),
-            width=32,
-            height=30,
-            corner_radius=7,
-            fg_color="transparent",
-            hover_color=C_CARD_HOVER,
+            self.vol_wrap, text="", image=self.icons.get("volume_on", 16, C_TEXT),
+            width=32, height=30, corner_radius=7, fg_color="transparent", hover_color=C_CARD_HOVER,
             command=self.toggle_mute,
         )
         self.mute_btn.pack(side="left", padx=(3, 0), pady=2)
 
         self.vol_slider = ctk.CTkSlider(
-            self.vol_wrap,
-            from_=0,
-            to=100,
-            width=74,
-            height=14,
-            button_length=4,
-            fg_color="#252d40",
-            progress_color=C_ARCHIVE,
-            button_color=C_TEXT,
-            button_hover_color="#ffffff",
+            self.vol_wrap, from_=0, to=100, width=74, height=14, button_length=4,
+            fg_color="#252d40", progress_color=C_ARCHIVE, button_color=C_TEXT, button_hover_color="#ffffff",
             command=self._on_volume_change,
         )
         self.vol_slider.set(self.volume)
@@ -989,31 +1159,22 @@ class IntercomProApp:
         )
         self.events_count_label.pack(side="right", padx=10)
 
-        # 4-Tab Segmented Bar: Звонки | Пропущ. | Камера | Галерея
         tabs_wrap = ctk.CTkFrame(self.sidebar, fg_color=C_CARD, corner_radius=9, border_width=1, border_color=C_BORDER)
         tabs_wrap.pack(fill="x", padx=12, pady=(4, 10))
 
         self.filter_buttons = {}
         for key, title in [("all", "Звонки"), ("missed", "Пропущ."), ("camera", "Камера"), ("gallery", "Галерея")]:
             b = ctk.CTkButton(
-                tabs_wrap,
-                text=title,
-                height=28,
-                corner_radius=7,
-                fg_color=C_ARCHIVE if key == "all" else "transparent",
-                hover_color=C_CARD_HOVER,
-                text_color=C_TEXT if key == "all" else C_TEXT_SUB,
-                font=(FONT_FAMILY, 10, "bold"),
+                tabs_wrap, text=title, height=28, corner_radius=7,
+                fg_color=C_ARCHIVE if key == "all" else "transparent", hover_color=C_CARD_HOVER,
+                text_color=C_TEXT if key == "all" else C_TEXT_SUB, font=(FONT_FAMILY, 10, "bold"),
                 command=lambda k=key: self.set_event_filter(k),
             )
             b.pack(side="left", fill="x", expand=True, padx=2, pady=2)
             self.filter_buttons[key] = b
 
         self.events_scroll = ctk.CTkScrollableFrame(
-            self.sidebar,
-            fg_color="transparent",
-            scrollbar_button_color="#232c40",
-            scrollbar_button_hover_color="#33405c",
+            self.sidebar, fg_color="transparent", scrollbar_button_color="#232c40", scrollbar_button_hover_color="#33405c"
         )
         self.events_scroll.pack(fill="both", expand=True, padx=8, pady=(0, 6))
 
@@ -1026,6 +1187,180 @@ class IntercomProApp:
             sb_footer, text="● Мониторинг звонков активен", font=(FONT_FAMILY, 10), text_color=C_SUCCESS
         )
         self.monitor_status_label.pack(side="left", padx=12)
+
+    # ------------------------------------------------------------------ MULTI-CAMERA & ACCOUNTS
+    def _refresh_account_switcher_ui(self) -> None:
+        ready = get_ready_accounts(self.cfg)
+        if len(ready) >= 2:
+            labels = [f"{i + 1}. {a.get('label') or 'Камера'}" for i, a in enumerate(ready)]
+            self.acc_switcher.configure(values=labels)
+            cur_idx = 0
+            for i, a in enumerate(ready):
+                if a["id"] == self.active_account.get("id"):
+                    cur_idx = i
+                    break
+            self.acc_switcher.set(labels[cur_idx])
+            if not self.acc_switcher.winfo_ismapped():
+                self.acc_switcher.pack(side="left", padx=(14, 0), before=self.status_pill)
+        else:
+            if self.acc_switcher.winfo_ismapped():
+                self.acc_switcher.pack_forget()
+
+        is_grid = self.view_mode == "grid"
+        count_txt = f"Мульти ({len(ready)})" if len(ready) >= 2 else "Мульти"
+        self.grid_btn.configure(
+            text=count_txt if not is_grid else "1 камера",
+            image=self.icons.get("grid", 14, "#93c5fd" if is_grid else C_TEXT_SUB),
+            fg_color=C_ARCHIVE_BG if is_grid else C_CARD,
+            border_color=C_ARCHIVE if is_grid else C_BORDER,
+            text_color="#93c5fd" if is_grid else C_TEXT_SUB,
+        )
+
+    def _on_header_account_select(self, choice: str) -> None:
+        ready = get_ready_accounts(self.cfg)
+        try:
+            idx = int(choice.split(".")[0]) - 1
+            if 0 <= idx < len(ready):
+                self.switch_active_account(str(ready[idx]["id"]))
+        except Exception:
+            pass
+
+    def switch_active_account(self, acc_id: str) -> None:
+        if acc_id == self.active_account.get("id"):
+            return
+        target = None
+        for a in self.cfg.get("accounts") or []:
+            if a.get("id") == acc_id and is_account_ready(a):
+                target = a
+                break
+        if not target:
+            return
+
+        self.active_account = target
+        self.cfg["active_account_id"] = acc_id
+        try:
+            save_config(self.cfg)
+        except Exception:
+            pass
+
+        self.timeline.clear_preview_cache()
+        self._refresh_account_switcher_ui()
+        if self.view_mode == "grid":
+            self._apply_view_mode_layout()
+        threading.Thread(target=self._bootstrap_active_account, daemon=True).start()
+        self.switch_to_live()
+        self.show_toast(f"Активная камера: {target.get('label')}", accent=C_ARCHIVE)
+
+    def toggle_view_mode(self) -> None:
+        if self.is_pip:
+            self.toggle_pip()
+        self.view_mode = "grid" if self.view_mode == "single" else "single"
+        self.cfg["view_mode"] = self.view_mode
+        try:
+            save_config(self.cfg)
+        except Exception:
+            pass
+        self._refresh_account_switcher_ui()
+        self._apply_view_mode_layout()
+
+    def _clear_extra_tiles(self) -> None:
+        for tile in self.extra_tiles:
+            tile.stop_and_destroy()
+        self.extra_tiles.clear()
+        if self._add_slot_card and self._add_slot_card.winfo_exists():
+            self._add_slot_card.destroy()
+        self._add_slot_card = None
+
+    def _apply_view_mode_layout(self) -> None:
+        self._clear_extra_tiles()
+        self.primary_tile.grid_forget()
+
+        # Reset grid weights
+        for r in range(2):
+            self.video_outer.grid_rowconfigure(r, weight=0)
+        for c in range(2):
+            self.video_outer.grid_columnconfigure(c, weight=0)
+
+        if self.view_mode == "single" or self.is_pip:
+            if self.primary_tile_hdr.winfo_ismapped():
+                self.primary_tile_hdr.pack_forget()
+            self.primary_tile.configure(border_color="#1a2030", border_width=1)
+            self.primary_tile.grid(row=0, column=0, sticky="nsew")
+            self.video_outer.grid_rowconfigure(0, weight=1)
+            self.video_outer.grid_columnconfigure(0, weight=1)
+            return
+
+        # --- GRID / MULTI-CAMERA MODE ---
+        ready = get_ready_accounts(self.cfg)
+        others = [a for a in ready if a["id"] != self.active_account.get("id")][:3]
+
+        self.primary_tile_title.configure(text=str(self.active_account.get("label") or self.device_info.name))
+        if not self.primary_tile_hdr.winfo_ismapped():
+            self.primary_tile_hdr.pack(side="top", fill="x", padx=1, pady=(1, 0), before=self.video_surface)
+        self.primary_tile.configure(border_color=C_ARCHIVE, border_width=2)
+
+        total_slots = max(2, 1 + len(others))
+        cols = 2
+        rows = 1 if total_slots <= 2 else 2
+
+        for r in range(rows):
+            self.video_outer.grid_rowconfigure(r, weight=1, uniform="cam_row")
+        for c in range(cols):
+            self.video_outer.grid_columnconfigure(c, weight=1, uniform="cam_col")
+
+        self.primary_tile.grid(row=0, column=0, sticky="nsew", padx=(0, 4), pady=(0, 4 if rows > 1 else 0))
+
+        if not others:
+            # Show sleek "+ Add 2nd Account" card in slot 2!
+            add_card = ctk.CTkFrame(
+                self.video_outer, fg_color=C_SURFACE, corner_radius=10, border_width=1, border_color=C_BORDER
+            )
+            add_card.grid(row=0, column=1, sticky="nsew", padx=(4, 0))
+            box = ctk.CTkFrame(add_card, fg_color="transparent")
+            box.place(relx=0.5, rely=0.5, anchor="center")
+            ctk.CTkLabel(box, text="", image=self.icons.get("grid", 36, C_TEXT_MUTED)).pack(pady=(0, 10))
+            ctk.CTkLabel(
+                box, text="Вторая камера не добавлена", font=(FONT_FAMILY, 14, "bold"), text_color=C_TEXT
+            ).pack()
+            ctk.CTkLabel(
+                box,
+                text="Добавьте второй аккаунт Дом.ру\nпо номеру телефона или токену,\nчтобы смотреть 2+ камеры одновременно",
+                font=(FONT_FAMILY, 11), text_color=C_TEXT_MUTED, justify="center",
+            ).pack(pady=(6, 14))
+            ctk.CTkButton(
+                box,
+                text="+ Добавить 2-й аккаунт",
+                width=185,
+                height=36,
+                corner_radius=9,
+                fg_color=C_ARCHIVE,
+                hover_color="#2563eb",
+                text_color="#ffffff",
+                font=(FONT_FAMILY, 12, "bold"),
+                command=lambda: self.open_settings(add_new_account=True),
+            ).pack()
+            self._add_slot_card = add_card
+            return
+
+        positions = [(0, 1), (1, 0), (1, 1)]
+        for idx, acc in enumerate(others):
+            r, c = positions[idx]
+            api = self.account_apis.get(str(acc["id"])) or DomruAPI(acc)
+            self.account_apis[str(acc["id"])] = api
+            tile = SecondaryCameraTile(
+                self.video_outer,
+                account=acc,
+                api=api,
+                vlc_instance=self.vlc_instance,
+                icons=self.icons,
+                light_stream=self.light_stream,
+                on_focus=self.switch_active_account,
+                on_open_door=self.open_door_for_account,
+            )
+            px = (4, 0) if c == 1 else (0, 4)
+            py = (4, 0) if r == 1 else (0, 4 if rows > 1 else 0)
+            tile.grid(row=r, column=c, sticky="nsew", padx=px, pady=py)
+            self.extra_tiles.append(tile)
 
     # ------------------------------------------------------------------ HOTKEYS
     def _bind_hotkeys(self) -> None:
@@ -1048,6 +1383,8 @@ class IntercomProApp:
         self.root.bind("<T>", lambda e: self.toggle_topmost())
         self.root.bind("<e>", lambda e: self.toggle_sidebar())
         self.root.bind("<E>", lambda e: self.toggle_sidebar())
+        self.root.bind("<g>", lambda e: self.toggle_view_mode())
+        self.root.bind("<G>", lambda e: self.toggle_view_mode())
         self.root.bind("<f>", lambda e: self.toggle_fullscreen())
         self.root.bind("<F>", lambda e: self.toggle_fullscreen())
         self.root.bind("<Left>", lambda e: self.jump_relative(-15))
@@ -1065,32 +1402,49 @@ class IntercomProApp:
             self.toggle_pip()
 
     # ------------------------------------------------------------------ DATA & STREAM
-    def _bootstrap_data(self) -> None:
-        info = self.api.get_device_info()
+    def _bootstrap_active_account(self) -> None:
+        acc_id = str(self.active_account.get("id") or "")
+        api = self.api
+        info = api.get_device_info()
+        if str(self.active_account.get("id") or "") != acc_id:
+            return
         self.device_info = info
         quota_h = max(1, info.quota_seconds // 3600)
+        display_name = str(self.active_account.get("label") or info.name)
+        if display_name.startswith(("Основной", "Домофон ")) and info.name and info.name != "Домофон Дом.ру":
+            self.active_account["label"] = info.name
+            display_name = info.name
+            try:
+                save_config(self.cfg)
+            except Exception:
+                pass
 
         def _apply_info():
-            self.title_label.configure(text=info.name)
+            self.title_label.configure(text=display_name)
+            self.primary_tile_title.configure(text=display_name)
             self.subtitle_label.configure(
                 text=f"Дом.ру • Архив {quota_h}ч • {'HD' if not self.light_stream else 'SD'}"
             )
-            self.root.title(f"{info.name} — Дом.ру Интерком Pro")
+            self.root.title(f"{display_name} — Дом.ру Интерком Pro")
             self.timeline.max_quota = info.quota_seconds
+            self._refresh_account_switcher_ui()
 
         self.root.after(0, _apply_info)
         self._fetch_and_render_events(initial=True)
 
     def _fetch_timeline_preview_async(self, bucket_ts: int, callback: Callable[[int, Optional[bytes]], None]) -> None:
+        acc_id = str(self.active_account.get("id") or "")
+        api = self.api
+
         def _worker():
-            data = self._get_cached_or_fetch_snapshot(bucket_ts, save_disk=False)
-            if self.running:
+            data = self._get_cached_or_fetch_snapshot(bucket_ts, save_disk=False, api_override=api, cache_prefix=acc_id)
+            if self.running and str(self.active_account.get("id") or "") == acc_id:
                 self.root.after(0, lambda: callback(bucket_ts, data))
 
         self.preview_executor.submit(_worker)
 
     def switch_to_live(self) -> None:
-        if self.is_sleeping or not is_config_ready(self.cfg):
+        if self.is_sleeping or not is_account_ready(self.active_account):
             return
         self.is_live = True
         self.is_paused = False
@@ -1100,7 +1454,7 @@ class IntercomProApp:
         self._start_stream_async(timestamp=None, speed=-1.0)
 
     def seek_archive(self, ts: int) -> None:
-        if not is_config_ready(self.cfg):
+        if not is_account_ready(self.active_account):
             return
         now = int(time.time())
         min_ts = now - self.device_info.quota_seconds + 60
@@ -1128,10 +1482,11 @@ class IntercomProApp:
     def _start_stream_async(self, timestamp: Optional[int], speed: float) -> None:
         self.stream_gen += 1
         my_gen = self.stream_gen
+        api = self.api
         self._set_status_pill("connecting", "ПОДКЛЮЧЕНИЕ...")
 
         def _worker():
-            url, err = self.api.get_stream_url(
+            url, err = api.get_stream_url(
                 timestamp=timestamp, light_stream=self.light_stream, speed=speed
             )
             if not self.running or self.is_sleeping or my_gen != self.stream_gen:
@@ -1159,35 +1514,46 @@ class IntercomProApp:
 
     def _stream_watchdog_loop(self) -> None:
         while self.running:
-            time.sleep(4.0)
-            if not self.running or self.is_sleeping or self.is_paused or not self.is_live:
+            time.sleep(4.5)
+            if not self.running or self.is_sleeping:
                 continue
-            if not is_config_ready(self.cfg):
-                continue
-            try:
-                state = self.player.get_state()
-                if state in (vlc.State.Ended, vlc.State.Error, vlc.State.Stopped) and self.last_stream_connected:
-                    self.last_stream_connected = False
-                    self.root.after(0, lambda: self._start_stream_async(timestamp=None, speed=-1.0))
-            except Exception:
-                pass
+            # Primary live stream watchdog
+            if not self.is_paused and self.is_live and is_account_ready(self.active_account):
+                try:
+                    state = self.player.get_state()
+                    if state in (vlc.State.Ended, vlc.State.Error, vlc.State.Stopped) and self.last_stream_connected:
+                        self.last_stream_connected = False
+                        self.root.after(0, lambda: self._start_stream_async(timestamp=None, speed=-1.0))
+                except Exception:
+                    pass
+            # Secondary tiles live watchdog
+            for tile in list(self.extra_tiles):
+                try:
+                    if tile.running and tile.player.get_state() in (vlc.State.Ended, vlc.State.Error):
+                        self.root.after(0, tile.start_live)
+                except Exception:
+                    pass
 
-    # ------------------------------------------------------------------ EVENTS, GALLERY & CLIPS
+    # ------------------------------------------------------------------ MULTI-ACCOUNT CALL MONITOR
     def refresh_events_async(self) -> None:
         if self.active_filter == "gallery":
             self._render_events_list()
             return
-        if not is_config_ready(self.cfg):
+        if not is_account_ready(self.active_account):
             return
         threading.Thread(target=lambda: self._fetch_and_render_events(initial=False), daemon=True).start()
 
     def _fetch_and_render_events(self, initial: bool = False) -> None:
-        calls = self.api.get_call_events(include_notifications=False)
-        cams = self.api.get_camera_events()
+        acc_id = str(self.active_account.get("id") or "")
+        api = self.api
+        calls = api.get_call_events(include_notifications=False)
+        cams = api.get_camera_events()
+        if str(self.active_account.get("id") or "") != acc_id:
+            return
         self.call_events = calls
         self.cam_events = cams
-        if calls and self.last_seen_event_id is None:
-            self.last_seen_event_id = calls[0].id
+        if calls and acc_id not in self.last_seen_by_account:
+            self.last_seen_by_account[acc_id] = calls[0].id
         self.root.after(0, self._render_events_list)
         self.root.after(0, lambda: self.timeline.set_events(calls, cams))
 
@@ -1202,31 +1568,51 @@ class IntercomProApp:
         return hour >= start or hour < end
 
     def _event_monitor_loop(self) -> None:
+        """Monitors incoming calls across ALL configured accounts simultaneously."""
         while self.running:
             interval = max(3, int(self.cfg.get("poll_interval_sec", 5)))
             time.sleep(interval)
-            if not self.running or not is_config_ready(self.cfg):
+            if not self.running:
                 continue
-            try:
-                calls = self.api.get_call_events(include_notifications=False)
-                if not calls:
+            for acc in list(get_ready_accounts(self.cfg)):
+                if not self.running:
+                    break
+                acc_id = str(acc["id"])
+                api = self.account_apis.get(acc_id)
+                if not api:
                     continue
-                newest = calls[0]
-                if self.last_seen_event_id is None:
-                    self.last_seen_event_id = newest.id
-                    continue
-                if newest.id != self.last_seen_event_id:
-                    self.last_seen_event_id = newest.id
-                    self.call_events = calls
-                    self.root.after(0, lambda ev=newest: self._on_new_incoming_call(ev))
-            except Exception:
-                pass
+                try:
+                    calls = api.get_call_events(include_notifications=False)
+                    if not calls:
+                        continue
+                    newest = calls[0]
+                    if acc_id not in self.last_seen_by_account:
+                        self.last_seen_by_account[acc_id] = newest.id
+                        continue
+                    if newest.id != self.last_seen_by_account[acc_id]:
+                        self.last_seen_by_account[acc_id] = newest.id
+                        if acc_id == str(self.active_account.get("id")):
+                            self.call_events = calls
+                        self.root.after(0, lambda a=acc, ev=newest: self._on_new_incoming_call(a, ev))
+                except Exception:
+                    pass
 
-    def _on_new_incoming_call(self, ev: CallEvent) -> None:
-        self._render_events_list()
-        self.timeline.set_events(self.call_events, self.cam_events)
+    def _on_new_incoming_call(self, acc: Dict[str, Any], ev: CallEvent) -> None:
+        acc_id = str(acc["id"])
+        acc_label = str(acc.get("label") or self.device_info.name)
+        self.ringing_account_id = acc_id
+
+        if acc_id == str(self.active_account.get("id")):
+            self._render_events_list()
+            self.timeline.set_events(self.call_events, self.cam_events)
+        else:
+            # Highlight ringing tile in Grid mode, or switch to it in Single mode
+            for tile in self.extra_tiles:
+                if tile.acc_id == acc_id:
+                    tile.set_ringing(True)
+                    self.root.after(15000, lambda t=tile: t.set_ringing(False))
+
         dnd = self._is_dnd_now()
-
         if not dnd:
             if self.cfg.get("sound_on_call", True) and winsound:
                 try:
@@ -1235,10 +1621,9 @@ class IntercomProApp:
                     pass
             if self.cfg.get("toast_on_call", True):
                 send_windows_toast(
-                    f"Звонок в домофон • {self.device_info.name}",
+                    f"Звонок в домофон • {acc_label}",
                     f"{fmt_human_time(ev.timestamp)} — открываю видео",
                 )
-            # Wake up from tray smart sleep automatically!
             if self.is_sleeping:
                 self.restore_from_tray()
             else:
@@ -1247,17 +1632,26 @@ class IntercomProApp:
                     self.root.lift()
                 except Exception:
                     pass
+            if self.view_mode == "single" and acc_id != str(self.active_account.get("id")):
+                self.switch_active_account(acc_id)
 
-        self.call_banner_text.configure(text=f"Звонок в домофон! ({fmt_short_time(ev.timestamp)})")
+        self.call_banner_text.configure(text=f"Звонок: {acc_label} ({fmt_short_time(ev.timestamp)})")
         if not self.call_banner.winfo_ismapped() and not self.is_pip:
             self.call_banner.pack(side="top", fill="x", padx=12, pady=(10, 0), before=self.video_outer)
 
-        # Courier mode auto-open (works even in tray!)
         if self.courier_until and time.time() < self.courier_until:
             self.courier_until = None
             self._update_courier_ui()
-            self.show_toast("Режим курьера: автоматически открываю дверь!", accent=C_AMBER)
+            self.show_toast(f"Режим курьера: открываю {acc_label}!", accent=C_AMBER)
+            self.open_door_for_account(acc_id)
+
+    def _open_ringing_door(self) -> None:
+        target_id = self.ringing_account_id or str(self.active_account.get("id") or "")
+        self._hide_call_banner()
+        if target_id == str(self.active_account.get("id")):
             self._execute_open_door()
+        else:
+            self.open_door_for_account(target_id)
 
     def _hide_call_banner(self) -> None:
         if self.call_banner.winfo_ismapped():
@@ -1315,15 +1709,9 @@ class IntercomProApp:
             ctk.CTkButton(
                 self.events_scroll,
                 text=f"Показать ещё ({len(items) - self.visible_limit})",
-                height=32,
-                corner_radius=8,
-                fg_color=C_CARD,
-                hover_color=C_CARD_HOVER,
-                border_width=1,
-                border_color=C_BORDER,
-                text_color=C_TEXT_SUB,
-                font=(FONT_FAMILY, 11, "bold"),
-                command=self._load_more_events,
+                height=32, corner_radius=8, fg_color=C_CARD, hover_color=C_CARD_HOVER,
+                border_width=1, border_color=C_BORDER, text_color=C_TEXT_SUB,
+                font=(FONT_FAMILY, 11, "bold"), command=self._load_more_events,
             ).pack(fill="x", padx=6, pady=8)
 
     def _load_more_events(self) -> None:
@@ -1332,6 +1720,8 @@ class IntercomProApp:
 
     def _create_call_event_card(self, ev: CallEvent) -> None:
         in_archive = (int(time.time()) - ev.timestamp) <= self.device_info.quota_seconds
+        acc_id = str(self.active_account.get("id") or "")
+        api = self.api
 
         card = ctk.CTkFrame(
             self.events_scroll, fg_color=C_CARD, corner_radius=12, border_width=1, border_color=C_BORDER
@@ -1367,24 +1757,13 @@ class IntercomProApp:
             info, text=fmt_human_time(ev.timestamp), font=(FONT_FAMILY, 11, "bold"), text_color=C_TEXT, anchor="w"
         ).pack(fill="x", pady=(3, 5))
 
-        # Separated explicit buttons: [Фото] | [Видео] | [MP4]
         actions_row = ctk.CTkFrame(info, fg_color="transparent")
         actions_row.pack(fill="x")
 
         photo_btn = ctk.CTkButton(
-            actions_row,
-            text="Фото",
-            image=self.icons.get("camera", 12, C_TEXT),
-            compound="left",
-            width=66,
-            height=25,
-            corner_radius=7,
-            fg_color=C_CARD_HOVER,
-            hover_color="#2a344d",
-            border_width=1,
-            border_color=C_BORDER,
-            text_color=C_TEXT,
-            font=(FONT_FAMILY, 10, "bold"),
+            actions_row, text="Фото", image=self.icons.get("camera", 12, C_TEXT), compound="left",
+            width=66, height=25, corner_radius=7, fg_color=C_CARD_HOVER, hover_color="#2a344d",
+            border_width=1, border_color=C_BORDER, text_color=C_TEXT, font=(FONT_FAMILY, 10, "bold"),
             command=lambda: self._open_event_snapshot_modal(ev),
         )
         photo_btn.pack(side="left", padx=(0, 4))
@@ -1396,19 +1775,9 @@ class IntercomProApp:
                 self.show_toast(f"Видео звонка ({fmt_human_time(ev.timestamp)})", accent=C_ARCHIVE)
 
             video_btn = ctk.CTkButton(
-                actions_row,
-                text="Видео",
-                image=self.icons.get("play", 10, "#93c5fd"),
-                compound="left",
-                width=68,
-                height=25,
-                corner_radius=7,
-                fg_color=C_ARCHIVE_BG,
-                hover_color="#1b3566",
-                border_width=1,
-                border_color=C_ARCHIVE,
-                text_color="#93c5fd",
-                font=(FONT_FAMILY, 10, "bold"),
+                actions_row, text="Видео", image=self.icons.get("play", 10, "#93c5fd"), compound="left",
+                width=68, height=25, corner_radius=7, fg_color=C_ARCHIVE_BG, hover_color="#1b3566",
+                border_width=1, border_color=C_ARCHIVE, text_color="#93c5fd", font=(FONT_FAMILY, 10, "bold"),
                 command=_play_video,
             )
             video_btn.pack(side="left", padx=(0, 4))
@@ -1416,45 +1785,28 @@ class IntercomProApp:
 
             is_exp = ev.timestamp in self._exporting_clips
             dl_btn = ctk.CTkButton(
-                actions_row,
-                text="..." if is_exp else "MP4",
-                image=self.icons.get("download", 12, C_TEXT_SUB),
-                compound="left",
-                width=58,
-                height=25,
-                corner_radius=7,
-                fg_color=C_CARD_HOVER,
-                hover_color="#2a344d",
-                border_width=1,
-                border_color=C_BORDER,
-                text_color=C_TEXT_SUB,
+                actions_row, text="..." if is_exp else "MP4", image=self.icons.get("download", 12, C_TEXT_SUB),
+                compound="left", width=58, height=25, corner_radius=7, fg_color=C_CARD_HOVER,
+                hover_color="#2a344d", border_width=1, border_color=C_BORDER, text_color=C_TEXT_SUB,
                 font=(FONT_FAMILY, 10, "bold"),
             )
-            dl_btn.configure(command=lambda ts=ev.timestamp, b=dl_btn: self._export_event_clip(ts - 10, 60, b))
+            dl_btn.configure(command=lambda ts=ev.timestamp, b=dl_btn, a=api: self._export_event_clip(ts - 10, 60, b, a))
             dl_btn.pack(side="left")
             HoverTooltip(dl_btn, "Скачать 1-минутный MP4 клип в Галерею")
         else:
             no_vid = ctk.CTkButton(
-                actions_row,
-                text="Нет видео",
-                width=82,
-                height=25,
-                corner_radius=7,
-                fg_color=C_TRACK,
-                hover_color=C_TRACK,
-                border_width=1,
-                border_color="#1d2333",
-                text_color=C_TEXT_MUTED,
-                font=(FONT_FAMILY, 10),
-                state="disabled",
+                actions_row, text="Нет видео", width=82, height=25, corner_radius=7,
+                fg_color=C_TRACK, hover_color=C_TRACK, border_width=1, border_color="#1d2333",
+                text_color=C_TEXT_MUTED, font=(FONT_FAMILY, 10), state="disabled",
             )
             no_vid.pack(side="left")
             HoverTooltip(no_vid, "Видеоархив хранится 72 часа (доступно только фото)")
 
-        self.thumb_executor.submit(self._load_thumbnail_worker, ev.timestamp, thumb_lbl, (90, 56))
+        self.thumb_executor.submit(self._load_thumbnail_worker, ev.timestamp, thumb_lbl, (90, 56), api, acc_id)
 
     def _create_cam_event_card(self, ce: CameraEvent) -> None:
         in_archive = (int(time.time()) - ce.timestamp) <= self.device_info.quota_seconds
+        api = self.api
         card = ctk.CTkFrame(
             self.events_scroll, fg_color=C_CARD, corner_radius=10, border_width=1, border_color=C_BORDER
         )
@@ -1476,56 +1828,26 @@ class IntercomProApp:
         actions_row.pack(fill="x", padx=10, pady=(2, 8))
 
         ctk.CTkButton(
-            actions_row,
-            text="Фото",
-            image=self.icons.get("camera", 12, C_TEXT),
-            compound="left",
-            width=72,
-            height=26,
-            corner_radius=7,
-            fg_color=C_CARD_HOVER,
-            hover_color="#2a344d",
-            border_width=1,
-            border_color=C_BORDER,
-            text_color=C_TEXT,
-            font=(FONT_FAMILY, 10, "bold"),
+            actions_row, text="Фото", image=self.icons.get("camera", 12, C_TEXT), compound="left",
+            width=72, height=26, corner_radius=7, fg_color=C_CARD_HOVER, hover_color="#2a344d",
+            border_width=1, border_color=C_BORDER, text_color=C_TEXT, font=(FONT_FAMILY, 10, "bold"),
             command=lambda: self._open_timestamp_snapshot_modal(ce.timestamp, "Событие камеры"),
         ).pack(side="left", padx=(0, 6))
 
         if in_archive:
             ctk.CTkButton(
-                actions_row,
-                text="Видео",
-                image=self.icons.get("play", 10, "#93c5fd"),
-                compound="left",
-                width=76,
-                height=26,
-                corner_radius=7,
-                fg_color=C_ARCHIVE_BG,
-                hover_color="#1b3566",
-                border_width=1,
-                border_color=C_ARCHIVE,
-                text_color="#93c5fd",
-                font=(FONT_FAMILY, 10, "bold"),
+                actions_row, text="Видео", image=self.icons.get("play", 10, "#93c5fd"), compound="left",
+                width=76, height=26, corner_radius=7, fg_color=C_ARCHIVE_BG, hover_color="#1b3566",
+                border_width=1, border_color=C_ARCHIVE, text_color="#93c5fd", font=(FONT_FAMILY, 10, "bold"),
                 command=lambda: self.seek_archive(ce.timestamp),
             ).pack(side="left", padx=(0, 6))
 
             dl_btn = ctk.CTkButton(
-                actions_row,
-                text="Скачать MP4",
-                image=self.icons.get("download", 12, C_TEXT_SUB),
-                compound="left",
-                width=102,
-                height=26,
-                corner_radius=7,
-                fg_color=C_CARD_HOVER,
-                hover_color="#2a344d",
-                border_width=1,
-                border_color=C_BORDER,
-                text_color=C_TEXT_SUB,
-                font=(FONT_FAMILY, 10, "bold"),
+                actions_row, text="Скачать MP4", image=self.icons.get("download", 12, C_TEXT_SUB), compound="left",
+                width=102, height=26, corner_radius=7, fg_color=C_CARD_HOVER, hover_color="#2a344d",
+                border_width=1, border_color=C_BORDER, text_color=C_TEXT_SUB, font=(FONT_FAMILY, 10, "bold"),
             )
-            dl_btn.configure(command=lambda ts=ce.timestamp, b=dl_btn: self._export_event_clip(ts, 60, b))
+            dl_btn.configure(command=lambda ts=ce.timestamp, b=dl_btn, a=api: self._export_event_clip(ts, 60, b, a))
             dl_btn.pack(side="left")
         else:
             no_vid = ctk.CTkButton(
@@ -1535,10 +1857,13 @@ class IntercomProApp:
             )
             no_vid.pack(side="left")
 
-    def _export_event_clip(self, start_ts: int, duration_sec: int, btn_widget: ctk.CTkButton) -> None:
+    def _export_event_clip(
+        self, start_ts: int, duration_sec: int, btn_widget: ctk.CTkButton, api_override: Optional[DomruAPI] = None
+    ) -> None:
         if start_ts in self._exporting_clips:
             return
         self._exporting_clips.add(start_ts)
+        api = api_override or self.api
         try:
             btn_widget.configure(text="⏳...", state="disabled")
         except Exception:
@@ -1549,7 +1874,7 @@ class IntercomProApp:
             ok = False
             out_path = ""
             try:
-                url, err = self.api.get_stream_url(timestamp=start_ts, light_stream=False, speed=1.0)
+                url, err = api.get_stream_url(timestamp=start_ts, light_stream=False, speed=1.0)
                 if not url:
                     self.root.after(0, lambda: self.show_toast(f"Ошибка потока: {err}", accent=C_DOOR))
                     return
@@ -1557,13 +1882,8 @@ class IntercomProApp:
                 fname = f"clip_{dt.strftime('%Y%m%d_%H%M%S')}.mp4"
                 out_path = os.path.join(self.videos_dir, fname)
                 cmd = [
-                    "ffmpeg", "-y",
-                    "-rtsp_transport", "tcp",
-                    "-i", url,
-                    "-t", str(duration_sec),
-                    "-c", "copy",
-                    "-movflags", "+faststart",
-                    out_path,
+                    "ffmpeg", "-y", "-rtsp_transport", "tcp", "-i", url,
+                    "-t", str(duration_sec), "-c", "copy", "-movflags", "+faststart", out_path,
                 ]
                 creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
                 proc = subprocess.run(
@@ -1599,7 +1919,7 @@ class IntercomProApp:
 
     # ------------------------------------------------------------------ BUILT-IN GALLERY
     def _render_gallery_list(self) -> None:
-        files: List[Tuple[float, str, str]] = []  # (mtime, kind, full_path)
+        files: List[Tuple[float, str, str]] = []
         for kind, folder, exts in [
             ("photo", self.shots_dir, (".jpg", ".jpeg", ".png")),
             ("video", self.videos_dir, (".mp4", ".mkv", ".avi")),
@@ -1621,9 +1941,7 @@ class IntercomProApp:
             ctk.CTkLabel(
                 self.events_scroll,
                 text="Галерея пуста.\nДелайте скриншоты (S), записывайте (R)\nили скачивайте клипы из событий!",
-                text_color=C_TEXT_MUTED,
-                font=(FONT_FAMILY, 11),
-                justify="center",
+                text_color=C_TEXT_MUTED, font=(FONT_FAMILY, 11), justify="center",
             ).pack(pady=32)
             return
 
@@ -1666,8 +1984,10 @@ class IntercomProApp:
             )
             badge.pack(side="left", padx=(0, 8))
             badge.pack_propagate(False)
-            fl = ctk.CTkLabel(badge, text=" MP4", image=self.icons.get("film", 16, "#93c5fd"), compound="left",
-                              font=(FONT_FAMILY, 11, "bold"), text_color="#93c5fd")
+            fl = ctk.CTkLabel(
+                badge, text=" MP4", image=self.icons.get("film", 16, "#93c5fd"), compound="left",
+                font=(FONT_FAMILY, 11, "bold"), text_color="#93c5fd",
+            )
             fl.pack(expand=True)
             badge.bind("<Button-1>", lambda _e, p=full_path: self._open_gallery_file(kind, p))
             fl.bind("<Button-1>", lambda _e, p=full_path: self._open_gallery_file(kind, p))
@@ -1718,12 +2038,9 @@ class IntercomProApp:
                 with open(full_path, "rb") as f:
                     data = f.read()
                 SnapshotModal(
-                    self.root,
-                    jpeg_bytes=data,
-                    title_text=os.path.basename(full_path),
+                    self.root, jpeg_bytes=data, title_text=os.path.basename(full_path),
                     subtitle_text=fmt_human_time(int(os.path.getmtime(full_path))),
-                    on_save=None,
-                    on_jump_archive=None,
+                    on_save=None, on_jump_archive=None,
                 )
             except Exception as e:
                 self.show_toast(f"Не удалось открыть фото: {e}", accent=C_DOOR)
@@ -1748,8 +2065,15 @@ class IntercomProApp:
         self._render_events_list()
 
     # ------------------------------------------------------------------ SNAPSHOTS
-    def _get_cached_or_fetch_snapshot(self, ts: int, save_disk: bool = True) -> Optional[bytes]:
-        cache_path = os.path.join(self.thumb_cache_dir, f"{ts}.jpg")
+    def _get_cached_or_fetch_snapshot(
+        self,
+        ts: int,
+        save_disk: bool = True,
+        api_override: Optional[DomruAPI] = None,
+        cache_prefix: Optional[str] = None,
+    ) -> Optional[bytes]:
+        prefix = cache_prefix or str(self.active_account.get("id") or "acc_1")
+        cache_path = os.path.join(self.thumb_cache_dir, f"{prefix}_{ts}.jpg")
         if os.path.exists(cache_path):
             try:
                 with open(cache_path, "rb") as f:
@@ -1758,7 +2082,8 @@ class IntercomProApp:
                     return data
             except Exception:
                 pass
-        data = self.api.get_snapshot(timestamp=ts)
+        api = api_override or self.api
+        data = api.get_snapshot(timestamp=ts)
         if data and save_disk:
             try:
                 with open(cache_path, "wb") as f:
@@ -1767,8 +2092,15 @@ class IntercomProApp:
                 pass
         return data
 
-    def _load_thumbnail_worker(self, ts: int, label_widget: ctk.CTkLabel, size: Tuple[int, int] = (90, 56)) -> None:
-        data = self._get_cached_or_fetch_snapshot(ts)
+    def _load_thumbnail_worker(
+        self,
+        ts: int,
+        label_widget: ctk.CTkLabel,
+        size: Tuple[int, int] = (90, 56),
+        api_override: Optional[DomruAPI] = None,
+        cache_prefix: Optional[str] = None,
+    ) -> None:
+        data = self._get_cached_or_fetch_snapshot(ts, api_override=api_override, cache_prefix=cache_prefix)
         if not data or not self.running:
             return
         try:
@@ -1792,9 +2124,11 @@ class IntercomProApp:
 
     def _open_timestamp_snapshot_modal(self, ts: int, title: str, jump_offset: int = 0) -> None:
         self.show_toast("Загружаю снимок...", accent=C_ARCHIVE)
+        api = self.api
+        acc_id = str(self.active_account.get("id") or "")
 
         def _worker():
-            data = self._get_cached_or_fetch_snapshot(ts)
+            data = self._get_cached_or_fetch_snapshot(ts, api_override=api, cache_prefix=acc_id)
             if not data:
                 self.root.after(0, lambda: self.show_toast("Снимок недоступен для этого события", accent=C_AMBER))
                 return
@@ -1803,12 +2137,8 @@ class IntercomProApp:
 
             def _open():
                 SnapshotModal(
-                    self.root,
-                    jpeg_bytes=data,
-                    title_text=title,
-                    subtitle_text=fmt_human_time(ts),
-                    on_save=lambda b: self._save_jpeg_bytes(b, prefix=f"snap_{ts}"),
-                    on_jump_archive=jump_cb,
+                    self.root, jpeg_bytes=data, title_text=title, subtitle_text=fmt_human_time(ts),
+                    on_save=lambda b: self._save_jpeg_bytes(b, prefix=f"snap_{ts}"), on_jump_archive=jump_cb,
                 )
 
             self.root.after(0, _open)
@@ -1816,20 +2146,35 @@ class IntercomProApp:
         threading.Thread(target=_worker, daemon=True).start()
 
     # ------------------------------------------------------------------ CONTROLS & DOOR
+    def open_door_for_account(self, acc_id: str) -> None:
+        api = self.account_apis.get(acc_id)
+        if not api:
+            return
+        label = acc_id
+        for a in self.cfg.get("accounts") or []:
+            if a.get("id") == acc_id:
+                label = str(a.get("label") or label)
+                break
+
+        def _worker():
+            ok, msg = api.open_door()
+            if ok:
+                self.root.after(0, lambda: self.show_toast(f"Дверь открыта: {label}", accent=C_SUCCESS))
+            else:
+                self.root.after(0, lambda: self.show_toast(f"{label}: {msg}", accent=C_DOOR))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def on_open_door(self) -> None:
-        if self.door_busy or not is_config_ready(self.cfg):
+        if self.door_busy or not is_account_ready(self.active_account):
             return
 
-        # Optional 2-click safety confirmation
         if self.cfg.get("confirm_open", False):
             now = time.time()
             if self._confirm_until is None or now > self._confirm_until:
                 self._confirm_until = now + 3.0
                 self.door_btn.configure(
-                    text="Точно открыть?",
-                    fg_color=C_AMBER,
-                    hover_color="#d97706",
-                    text_color="#090b10",
+                    text="Точно открыть?", fg_color=C_AMBER, hover_color="#d97706", text_color="#090b10"
                 )
                 self.root.after(3100, self._expire_confirm_door)
                 return
@@ -1842,26 +2187,23 @@ class IntercomProApp:
             self._confirm_until = None
             self.door_btn.configure(
                 text="Открыть" if self.is_pip else "Открыть дверь",
-                fg_color=C_DOOR,
-                hover_color=C_DOOR_HOVER,
-                text_color="#ffffff",
+                fg_color=C_DOOR, hover_color=C_DOOR_HOVER, text_color="#ffffff",
             )
 
     def _execute_open_door(self) -> None:
         self.door_busy = True
         self._hide_call_banner()
+        api = self.api
+        label = str(self.active_account.get("label") or self.device_info.name)
         self.door_btn.configure(
-            text="Открываю...",
-            image=self.icons.get("lock_open", 18, "#ffffff"),
-            fg_color=C_SUCCESS,
-            hover_color=C_SUCCESS_HOVER,
-            text_color="#ffffff",
+            text="Открываю...", image=self.icons.get("lock_open", 18, "#ffffff"),
+            fg_color=C_SUCCESS, hover_color=C_SUCCESS_HOVER, text_color="#ffffff",
         )
 
         def _worker():
-            ok, msg = self.api.open_door()
+            ok, msg = api.open_door()
             if ok:
-                self.root.after(0, lambda: self.show_toast("Дверь подъезда открыта!", accent=C_SUCCESS))
+                self.root.after(0, lambda: self.show_toast(f"Дверь открыта: {label}", accent=C_SUCCESS))
                 for sec in (3, 2, 1):
                     if not self.running:
                         return
@@ -1876,9 +2218,7 @@ class IntercomProApp:
                 self.door_btn.configure(
                     text="Открыть" if self.is_pip else "Открыть дверь",
                     image=self.icons.get("lock_closed", 18, "#ffffff"),
-                    fg_color=C_DOOR,
-                    hover_color=C_DOOR_HOVER,
-                    text_color="#ffffff",
+                    fg_color=C_DOOR, hover_color=C_DOOR_HOVER, text_color="#ffffff",
                 )
 
             if self.running:
@@ -1973,6 +2313,9 @@ class IntercomProApp:
             self._start_stream_async(timestamp=None, speed=-1.0)
         else:
             self._start_stream_async(timestamp=self.archive_ts, speed=self.archive_speed)
+        for tile in self.extra_tiles:
+            tile.light_stream = self.light_stream
+            tile.start_live()
 
     def toggle_courier_mode(self) -> None:
         if self.courier_until and time.time() < self.courier_until:
@@ -1995,18 +2338,14 @@ class IntercomProApp:
             self.courier_btn.configure(
                 text=f"{mm:02d}:{ss:02d}",
                 image=self.icons.get("courier", 15, C_AMBER),
-                fg_color=C_AMBER_BG,
-                border_color=C_AMBER,
-                text_color=C_AMBER,
+                fg_color=C_AMBER_BG, border_color=C_AMBER, text_color=C_AMBER,
             )
         else:
             self.courier_until = None
             self.courier_btn.configure(
                 text="Курьер",
                 image=self.icons.get("courier", 15, C_TEXT_SUB),
-                fg_color=C_CARD,
-                border_color=C_BORDER,
-                text_color=C_TEXT_SUB,
+                fg_color=C_CARD, border_color=C_BORDER, text_color=C_TEXT_SUB,
             )
 
     def _set_timeline_zoom(self, hours: int) -> None:
@@ -2030,9 +2369,11 @@ class IntercomProApp:
                 self.root.after(200, self._render_events_list)
             return
 
+        api = self.api
+
         def _worker():
             ts = None if self.is_live else self.archive_ts
-            data = self.api.get_snapshot(timestamp=ts)
+            data = api.get_snapshot(timestamp=ts)
             if data:
                 self.root.after(0, lambda: self._save_jpeg_bytes(data, prefix=mode_tag))
             else:
@@ -2060,11 +2401,12 @@ class IntercomProApp:
 
     def _start_recording(self) -> None:
         self.show_toast("Запуск записи MP4...", accent=C_ARCHIVE)
+        api = self.api
 
         def _worker():
             ts = None if self.is_live else self.archive_ts
             spd = -1.0 if self.is_live else self.archive_speed
-            url, err = self.api.get_stream_url(timestamp=ts, light_stream=False, speed=spd)
+            url, err = api.get_stream_url(timestamp=ts, light_stream=False, speed=spd)
             if not url:
                 url = self.current_rtsp_url
             if not url:
@@ -2134,19 +2476,13 @@ class IntercomProApp:
             self.rec_btn.configure(
                 text=f"{mm:02d}:{ss:02d}",
                 image=self.icons.get("stop_rec", 15, "#ffffff"),
-                fg_color=C_LIVE,
-                hover_color="#dc2626",
-                border_color=C_LIVE,
-                text_color="#ffffff",
+                fg_color=C_LIVE, hover_color="#dc2626", border_color=C_LIVE, text_color="#ffffff",
             )
         else:
             self.rec_btn.configure(
                 text="Запись",
                 image=self.icons.get("record", 15, C_LIVE),
-                fg_color=C_CARD,
-                hover_color=C_CARD_HOVER,
-                border_color=C_BORDER,
-                text_color=C_TEXT,
+                fg_color=C_CARD, hover_color=C_CARD_HOVER, border_color=C_BORDER, text_color=C_TEXT,
             )
 
     def open_captures_folder(self) -> None:
@@ -2156,33 +2492,42 @@ class IntercomProApp:
             pass
 
     # ------------------------------------------------------------------ SETTINGS, TRAY & MODES
-    def open_settings(self) -> None:
-        SettingsModal(self.root, self.cfg, self.script_path, on_save=self._apply_settings)
+    def open_settings(self, add_new_account: bool = False) -> None:
+        SettingsModal(
+            self.root, self.cfg, self.script_path,
+            on_save=self._apply_settings, add_new_account=add_new_account,
+        )
 
     def _apply_settings(self, new_cfg: Dict[str, Any], creds_changed: bool) -> None:
         self.cfg = new_cfg
         save_config(self.cfg)
-        self.api.update_config(self.cfg)
-        self.show_toast("Настройки сохранены", accent=C_SUCCESS)
+        self._rebuild_api_registry()
+        self._refresh_account_switcher_ui()
+        self.show_toast("Настройки и аккаунты сохранены", accent=C_SUCCESS)
         if creds_changed and is_config_ready(self.cfg):
-            self.last_seen_event_id = None
-            threading.Thread(target=self._bootstrap_data, daemon=True).start()
+            self.timeline.clear_preview_cache()
+            self._apply_view_mode_layout()
+            threading.Thread(target=self._bootstrap_active_account, daemon=True).start()
             self.switch_to_live()
 
     def minimize_to_tray(self, silent: bool = False) -> None:
-        """Smart Sleep: hide window and stop VLC stream (0% CPU/network) while keeping call monitor alive."""
         self.timeline.hide_preview()
         self.is_sleeping = True
         try:
             self.player.stop()
         except Exception:
             pass
+        for tile in self.extra_tiles:
+            try:
+                tile.player.stop()
+            except Exception:
+                pass
         self.root.withdraw()
         if not silent and not self._tray_toast_shown:
             self._tray_toast_shown = True
             send_windows_toast(
                 "Дом.ру Интерком свернут в трей",
-                "Видео на паузе (0% CPU). При звонке окно откроется автоматически.",
+                "Видео на паузе (0% CPU). Мониторинг звонков по всем аккаунтам активен.",
             )
 
     def restore_from_tray(self) -> None:
@@ -2195,6 +2540,8 @@ class IntercomProApp:
             pass
         if is_config_ready(self.cfg):
             self.switch_to_live()
+            for tile in self.extra_tiles:
+                tile.start_live()
 
     def toggle_sidebar(self) -> None:
         if self.is_pip:
@@ -2227,6 +2574,7 @@ class IntercomProApp:
             if self.is_fullscreen:
                 self.toggle_fullscreen()
             self._hide_toast()
+            self._apply_view_mode_layout()  # Collapses grid to single active tile during PiP
             self.saved_geometry = self.root.geometry()
             self.header.pack_forget()
             self.header_divider.pack_forget()
@@ -2255,7 +2603,7 @@ class IntercomProApp:
         else:
             if hasattr(self, "_pip_exit_btn") and self._pip_exit_btn.winfo_exists():
                 self._pip_exit_btn.destroy()
-            self.root.minsize(680, 460)
+            self.root.minsize(700, 470)
             self.root.geometry(self.saved_geometry)
             self.root.attributes("-topmost", self.is_topmost)
 
@@ -2273,6 +2621,7 @@ class IntercomProApp:
             if self.sidebar_visible:
                 self.sidebar.pack(side="right", fill="y", before=self.stage)
                 self.sidebar_divider.pack(side="right", fill="y", before=self.stage)
+            self._apply_view_mode_layout()
 
     def toggle_fullscreen(self) -> None:
         if self.is_pip:
@@ -2360,7 +2709,7 @@ class IntercomProApp:
                 dt = datetime.datetime.fromtimestamp(now_ts)
                 self.clock_label.configure(text=dt.strftime("%H:%M:%S"))
                 self.date_label.configure(text=f"Прямой эфир • {dt.day} {RU_MONTHS[dt.month]}")
-                if is_config_ready(self.cfg):
+                if is_account_ready(self.active_account):
                     self.status_dot.configure(text_color=C_LIVE if self._pulse_phase else "#7f1d1d")
             else:
                 if not self.is_paused:
@@ -2388,11 +2737,12 @@ class IntercomProApp:
         if self.courier_until is not None:
             self._update_courier_ui()
 
-        # Update footer DND/Monitor text
+        n_ready = len(get_ready_accounts(self.cfg))
         if self._is_dnd_now():
             self.monitor_status_label.configure(text="☾ Тихий режим (Не беспокоить)", text_color=C_AMBER)
         else:
-            self.monitor_status_label.configure(text="● Мониторинг звонков активен", text_color=C_SUCCESS)
+            suffix = f" ({n_ready} кам.)" if n_ready > 1 else ""
+            self.monitor_status_label.configure(text=f"● Мониторинг звонков активен{suffix}", text_color=C_SUCCESS)
 
         self.root.after(1000, self._tick_ui)
 
@@ -2406,6 +2756,7 @@ class IntercomProApp:
     def quit_app(self) -> None:
         self.running = False
         self.timeline.hide_preview()
+        self._clear_extra_tiles()
         try:
             self.tray.stop()
         except Exception:

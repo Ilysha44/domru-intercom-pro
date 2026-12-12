@@ -1,12 +1,21 @@
 {
-  "token": "YOUR_BEARER_TOKEN",
-  "place_id": "YOUR_PLACE_ID",
-  "door_id": "YOUR_DOOR_ID",
-  "camera_id": "YOUR_CAMERA_ID",
-  "operator": "2",
-  "base_url": "https://myhome.proptech.ru",
-  "user_agent": "Samsung SMA528B | Android 15 | erth | 7.7.0 (7070001) | | 2 | 00000000-0000-0000-0000-000000000000 | 0",
-  "timezone_offset": 10800,
+  "active_account_id": "acc_1",
+  "view_mode": "single",
+  "accounts": [
+    {
+      "id": "acc_1",
+      "label": "Основной домофон",
+      "token": "YOUR_BEARER_TOKEN",
+      "refresh_token": "",
+      "place_id": "YOUR_PLACE_ID",
+      "door_id": "YOUR_DOOR_ID",
+      "camera_id": "YOUR_CAMERA_ID",
+      "operator": "2",
+      "base_url": "https://myhome.proptech.ru",
+      "user_agent": "Samsung SMA528B | Android 15 | erth | 7.7.0 (7070001) | | 2 | 00000000-0000-0000-0000-000000000000 | 0",
+      "timezone_offset": 10800
+    }
+  ],
   "default_volume": 85,
   "light_stream": false,
   "confirm_open": false,

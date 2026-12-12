@@ -1,14 +1,15 @@
+import copy
 import ctypes
 import io
 import sys
 import threading
 import tkinter as tk
-from typing import Any, Callable, Dict, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 import customtkinter as ctk
 from PIL import Image, ImageTk
 
-from api import DomruAPI
+from api import DomruAPI, get_active_account, make_account
 from tray import is_windows_autostart_enabled, set_windows_autostart
 
 C_VOID = "#090b10"
@@ -309,7 +310,7 @@ class SnapshotModal(ctk.CTkToplevel):
 
 
 class SettingsModal(ctk.CTkToplevel):
-    """Full in-app settings & connection wizard (no manual JSON editing needed)."""
+    """Full in-app multi-account settings & SMS login wizard."""
 
     def __init__(
         self,
@@ -317,29 +318,47 @@ class SettingsModal(ctk.CTkToplevel):
         cfg: Dict[str, Any],
         script_path: str,
         on_save: Callable[[Dict[str, Any], bool], None],
+        add_new_account: bool = False,
     ):
         super().__init__(master)
-        self.title("Настройки — Дом.ру Интерком Pro")
+        self.title("Настройки и аккаунты — Дом.ру Интерком Pro")
         self.configure(fg_color=C_VOID)
-        self.geometry("560x660")
-        self.minsize(500, 560)
+        self.geometry("600x720")
+        self.minsize(520, 580)
         self.after(20, lambda: apply_windows_dark_chrome(self))
         self.grab_set()
         self.focus_force()
 
-        self._orig_cfg = dict(cfg)
+        self._orig_cfg = copy.deepcopy(cfg)
+        self._accounts: List[Dict[str, Any]] = copy.deepcopy(cfg.get("accounts") or [make_account("Основной домофон", acc_id="acc_1")])
         self._script_path = script_path
         self._on_save = on_save
         self._token_visible = False
         self._found_contracts: list = []
+
+        # Pick initial account index
+        active_id = cfg.get("active_account_id")
+        self._cur_idx = 0
+        for idx, a in enumerate(self._accounts):
+            if a.get("id") == active_id:
+                self._cur_idx = idx
+                break
+
+        if add_new_account:
+            new_acc = make_account(f"Домофон {len(self._accounts) + 1}")
+            self._accounts.append(new_acc)
+            self._cur_idx = len(self._accounts) - 1
 
         # Header
         top = ctk.CTkFrame(self, fg_color=C_SURFACE, corner_radius=0, height=54)
         top.pack(fill="x", side="top")
         top.pack_propagate(False)
         ctk.CTkLabel(
-            top, text="Настройки приложения", font=(FONT_FAMILY, 15, "bold"), text_color=C_TEXT
+            top, text="Настройки и аккаунты", font=(FONT_FAMILY, 15, "bold"), text_color=C_TEXT
         ).pack(side="left", padx=18)
+        ctk.CTkLabel(
+            top, text="Поддержка нескольких камер", font=(FONT_FAMILY, 11), text_color=C_TEXT_MUTED
+        ).pack(side="right", padx=18)
 
         # Bottom Save/Cancel bar
         bar = ctk.CTkFrame(self, fg_color=C_SURFACE, corner_radius=0, height=58)
@@ -347,7 +366,7 @@ class SettingsModal(ctk.CTkToplevel):
         bar.pack_propagate(False)
 
         ctk.CTkButton(
-            bar, text="Сохранить", width=128, height=34, corner_radius=8,
+            bar, text="Сохранить всё", width=136, height=34, corner_radius=8,
             fg_color=C_ARCHIVE, hover_color="#2563eb", text_color="#ffffff",
             font=(FONT_FAMILY, 12, "bold"), command=self._handle_save,
         ).pack(side="right", padx=16, pady=12)
@@ -364,8 +383,51 @@ class SettingsModal(ctk.CTkToplevel):
         )
         body.pack(fill="both", expand=True, padx=14, pady=10)
 
+        # --- SECTION -1: ACCOUNT SWITCHER & MANAGER ---
+        self._section_label(body, "Аккаунты и камеры (можно добавить 2 и более)")
+        acc_card = ctk.CTkFrame(body, fg_color=C_SURFACE, corner_radius=12, border_width=1, border_color=C_ARCHIVE)
+        acc_card.pack(fill="x", pady=(4, 14))
+
+        acc_row1 = ctk.CTkFrame(acc_card, fg_color="transparent")
+        acc_row1.pack(fill="x", padx=14, pady=(12, 6))
+
+        self.acc_menu = ctk.CTkOptionMenu(
+            acc_row1,
+            values=self._account_menu_labels(),
+            height=32,
+            fg_color=C_CARD,
+            button_color=C_ARCHIVE,
+            button_hover_color="#2563eb",
+            dropdown_fg_color=C_SURFACE,
+            font=(FONT_FAMILY, 12, "bold"),
+            command=self._on_select_account,
+        )
+        self.acc_menu.pack(side="left", fill="x", expand=True, padx=(0, 8))
+
+        ctk.CTkButton(
+            acc_row1, text="+ Добавить", width=98, height=32, corner_radius=8,
+            fg_color=C_SUCCESS_BG, hover_color="#124234", border_width=1, border_color=C_SUCCESS,
+            text_color="#34d399", font=(FONT_FAMILY, 11, "bold"), command=self._add_account,
+        ).pack(side="left", padx=(0, 6))
+
+        self.del_acc_btn = ctk.CTkButton(
+            acc_row1, text="Удалить", width=78, height=32, corner_radius=8,
+            fg_color="#2a141c", hover_color="#451926", border_width=1, border_color="#5c1d2d",
+            text_color="#fb7185", font=(FONT_FAMILY, 11, "bold"), command=self._delete_account,
+        )
+        self.del_acc_btn.pack(side="left")
+
+        acc_row2 = ctk.CTkFrame(acc_card, fg_color="transparent")
+        acc_row2.pack(fill="x", padx=14, pady=(2, 12))
+        ctk.CTkLabel(acc_row2, text="Название", width=74, anchor="w", font=(FONT_FAMILY, 12), text_color=C_TEXT_SUB).pack(side="left")
+        self.e_label = ctk.CTkEntry(
+            acc_row2, placeholder_text="Например: Дом / Офис / Родители",
+            fg_color=C_CARD, border_color=C_BORDER, text_color=C_TEXT, height=30,
+        )
+        self.e_label.pack(side="left", fill="x", expand=True, padx=(4, 0))
+
         # --- SECTION 0: QUICK SMS LOGIN (AUTO-GET BEARER TOKEN + ALL IDS) ---
-        self._section_label(body, "Быстрый вход по SMS (автополучение токена и всех ID)")
+        self._section_label(body, "Быстрый вход по SMS для выбранного аккаунта")
         sms_card = ctk.CTkFrame(body, fg_color=C_SURFACE, corner_radius=12, border_width=1, border_color=C_BORDER)
         sms_card.pack(fill="x", pady=(4, 14))
 
@@ -415,23 +477,21 @@ class SettingsModal(ctk.CTkToplevel):
         self.sms_status = ctk.CTkLabel(
             sms_card,
             text="Получите Bearer Token и все ID автоматически без снифферов трафика",
-            font=(FONT_FAMILY, 10), text_color=C_TEXT_MUTED, anchor="w", wraplength=480, justify="left",
+            font=(FONT_FAMILY, 10), text_color=C_TEXT_MUTED, anchor="w", wraplength=510, justify="left",
         )
         self.sms_status.pack(fill="x", padx=14, pady=(2, 10))
 
-        # --- SECTION 1: API CONNECTION ---
-        self._section_label(body, "Подключение Дом.ру (myhome.proptech.ru)")
+        # --- SECTION 1: API CONNECTION (SELECTED ACCOUNT) ---
+        self._section_label(body, "Параметры подключения выбранного аккаунта")
         conn_card = ctk.CTkFrame(body, fg_color=C_SURFACE, corner_radius=12, border_width=1, border_color=C_BORDER)
         conn_card.pack(fill="x", pady=(4, 14))
 
-        # Token with show/hide
         tk_row = ctk.CTkFrame(conn_card, fg_color="transparent")
         tk_row.pack(fill="x", padx=14, pady=(12, 6))
-        ctk.CTkLabel(tk_row, text="Bearer Token", width=110, anchor="w", font=(FONT_FAMILY, 12), text_color=C_TEXT_SUB).pack(side="left")
+        ctk.CTkLabel(tk_row, text="Bearer Token", width=106, anchor="w", font=(FONT_FAMILY, 12), text_color=C_TEXT_SUB).pack(side="left")
         self.e_token = ctk.CTkEntry(
             tk_row, show="•", fg_color=C_CARD, border_color=C_BORDER, text_color=C_TEXT, height=32
         )
-        self.e_token.insert(0, str(cfg.get("token") or ""))
         self.e_token.pack(side="left", fill="x", expand=True, padx=(4, 6))
         self.eye_btn = ctk.CTkButton(
             tk_row, text="Показать", width=76, height=32, corner_radius=7,
@@ -440,18 +500,16 @@ class SettingsModal(ctk.CTkToplevel):
         )
         self.eye_btn.pack(side="right")
 
-        # IDs grid (2x2)
         grid = ctk.CTkFrame(conn_card, fg_color="transparent")
         grid.pack(fill="x", padx=14, pady=4)
         grid.grid_columnconfigure(1, weight=1)
         grid.grid_columnconfigure(3, weight=1)
 
-        self.e_place = self._grid_field(grid, 0, 0, "Place ID", str(cfg.get("place_id") or ""))
-        self.e_door = self._grid_field(grid, 0, 2, "Door ID", str(cfg.get("door_id") or ""))
-        self.e_camera = self._grid_field(grid, 1, 0, "Camera ID", str(cfg.get("camera_id") or ""))
-        self.e_operator = self._grid_field(grid, 1, 2, "Operator", str(cfg.get("operator") or "2"))
+        self.e_place = self._grid_field(grid, 0, 0, "Place ID", "")
+        self.e_door = self._grid_field(grid, 0, 2, "Door ID", "")
+        self.e_camera = self._grid_field(grid, 1, 0, "Camera ID", "")
+        self.e_operator = self._grid_field(grid, 1, 2, "Operator", "2")
 
-        # Auto-discover & Test connection buttons + status
         test_row = ctk.CTkFrame(conn_card, fg_color="transparent")
         test_row.pack(fill="x", padx=14, pady=(8, 4))
 
@@ -471,9 +529,12 @@ class SettingsModal(ctk.CTkToplevel):
 
         self.test_status = ctk.CTkLabel(
             conn_card, text="Вставьте Bearer Token и нажмите «Автоопределить ID»",
-            font=(FONT_FAMILY, 11), text_color=C_TEXT_MUTED, anchor="w", wraplength=480, justify="left",
+            font=(FONT_FAMILY, 11), text_color=C_TEXT_MUTED, anchor="w", wraplength=510, justify="left",
         )
         self.test_status.pack(fill="x", padx=14, pady=(2, 12))
+
+        # Populate selected account fields
+        self._load_account_into_form(self._cur_idx)
 
         # --- SECTION 2: BEHAVIOR & SAFETY ---
         self._section_label(body, "Поведение и безопасность")
@@ -583,18 +644,88 @@ class SettingsModal(ctk.CTkToplevel):
         sw.pack(side="right")
         return sw
 
+    def _account_menu_labels(self) -> List[str]:
+        return [f"{i + 1}. {a.get('label') or f'Домофон {i + 1}'}" for i, a in enumerate(self._accounts)]
+
+    def _save_form_into_current_account(self) -> None:
+        if not (0 <= self._cur_idx < len(self._accounts)):
+            return
+        acc = self._accounts[self._cur_idx]
+        lbl = self.e_label.get().strip()
+        if lbl:
+            acc["label"] = lbl
+        acc["token"] = self.e_token.get().strip()
+        acc["place_id"] = self.e_place.get().strip()
+        acc["door_id"] = self.e_door.get().strip()
+        acc["camera_id"] = self.e_camera.get().strip()
+        acc["operator"] = self.e_operator.get().strip() or "2"
+
+    def _load_account_into_form(self, idx: int) -> None:
+        self._cur_idx = max(0, min(len(self._accounts) - 1, idx))
+        acc = self._accounts[self._cur_idx]
+        labels = self._account_menu_labels()
+        self.acc_menu.configure(values=labels)
+        self.acc_menu.set(labels[self._cur_idx])
+        self.del_acc_btn.configure(state="normal" if len(self._accounts) > 1 else "disabled")
+
+        for entry, val in [
+            (self.e_label, acc.get("label") or ""),
+            (self.e_token, acc.get("token") or ""),
+            (self.e_place, acc.get("place_id") or ""),
+            (self.e_door, acc.get("door_id") or ""),
+            (self.e_camera, acc.get("camera_id") or ""),
+            (self.e_operator, acc.get("operator") or "2"),
+        ]:
+            entry.delete(0, "end")
+            entry.insert(0, str(val))
+
+        # Reset SMS wizard UI for this account
+        self._found_contracts = []
+        self.e_phone.delete(0, "end")
+        self.e_sms.delete(0, "end")
+        self.addr_menu.configure(values=["Сначала найдите аккаунт"], state="disabled")
+        self.addr_menu.set("Сначала найдите аккаунт")
+        self.sms_send_btn.configure(state="disabled")
+        self.sms_confirm_btn.configure(state="disabled")
+        self.test_status.configure(text="Вставьте Bearer Token и нажмите «Автоопределить ID»", text_color=C_TEXT_MUTED)
+
+    def _on_select_account(self, choice: str) -> None:
+        self._save_form_into_current_account()
+        try:
+            idx = int(choice.split(".")[0]) - 1
+        except Exception:
+            idx = 0
+        self._load_account_into_form(idx)
+
+    def _add_account(self) -> None:
+        self._save_form_into_current_account()
+        new_acc = make_account(f"Домофон {len(self._accounts) + 1}")
+        self._accounts.append(new_acc)
+        self._load_account_into_form(len(self._accounts) - 1)
+        self.sms_status.configure(text="Добавлен новый слот! Войдите по SMS или вставьте Bearer Token.", text_color=C_ARCHIVE)
+
+    def _delete_account(self) -> None:
+        if len(self._accounts) <= 1:
+            return
+        self._accounts.pop(self._cur_idx)
+        self._load_account_into_form(max(0, self._cur_idx - 1))
+
     def _toggle_token_vis(self) -> None:
         self._token_visible = not self._token_visible
         self.e_token.configure(show="" if self._token_visible else "•")
         self.eye_btn.configure(text="Скрыть" if self._token_visible else "Показать")
 
+    def _build_current_account_candidate(self) -> Dict[str, Any]:
+        self._save_form_into_current_account()
+        return copy.deepcopy(self._accounts[self._cur_idx])
+
     def _build_candidate_cfg(self) -> Dict[str, Any]:
-        cfg = dict(self._orig_cfg)
-        cfg["token"] = self.e_token.get().strip()
-        cfg["place_id"] = self.e_place.get().strip()
-        cfg["door_id"] = self.e_door.get().strip()
-        cfg["camera_id"] = self.e_camera.get().strip()
-        cfg["operator"] = self.e_operator.get().strip() or "2"
+        self._save_form_into_current_account()
+        cfg = copy.deepcopy(self._orig_cfg)
+        cfg["accounts"] = copy.deepcopy(self._accounts)
+        ids = [a["id"] for a in self._accounts]
+        if cfg.get("active_account_id") not in ids:
+            cfg["active_account_id"] = self._accounts[self._cur_idx]["id"]
         cfg["minimize_to_tray"] = bool(self.sw_tray.get())
         cfg["confirm_open"] = bool(self.sw_confirm.get())
         cfg["sound_on_call"] = bool(self.sw_sound.get())
@@ -620,7 +751,7 @@ class SettingsModal(ctk.CTkToplevel):
         self.sms_status.configure(text="Ищу аккаунт Дом.ру...", text_color=C_AMBER)
 
         def _worker():
-            ok, msg, items = DomruAPI(self._orig_cfg).auth_lookup_phone(phone)
+            ok, msg, items = DomruAPI(self._build_current_account_candidate()).auth_lookup_phone(phone)
 
             def _apply():
                 if ok and items:
@@ -646,7 +777,7 @@ class SettingsModal(ctk.CTkToplevel):
         self.sms_status.configure(text="Отправляю SMS...", text_color=C_AMBER)
 
         def _worker():
-            ok, msg = DomruAPI(self._orig_cfg).auth_send_sms(phone, contract)
+            ok, msg = DomruAPI(self._build_current_account_candidate()).auth_send_sms(phone, contract)
 
             def _apply():
                 if ok:
@@ -669,13 +800,13 @@ class SettingsModal(ctk.CTkToplevel):
         self.sms_status.configure(text="Подтверждаю код и получаю токен...", text_color=C_AMBER)
 
         def _worker():
-            ok, msg, auth = DomruAPI(self._orig_cfg).auth_confirm_sms(phone, contract, code)
+            ok, msg, auth = DomruAPI(self._build_current_account_candidate()).auth_confirm_sms(phone, contract, code)
 
             def _apply():
                 if ok and auth:
                     self.e_token.delete(0, "end")
                     self.e_token.insert(0, auth["token"])
-                    self._orig_cfg["refresh_token"] = auth.get("refresh_token", "")
+                    self._accounts[self._cur_idx]["refresh_token"] = auth.get("refresh_token", "")
                     if auth.get("operator"):
                         self.e_operator.delete(0, "end")
                         self.e_operator.insert(0, auth["operator"])
@@ -689,7 +820,7 @@ class SettingsModal(ctk.CTkToplevel):
         threading.Thread(target=_worker, daemon=True).start()
 
     def _run_auto_discover(self) -> None:
-        cand = self._build_candidate_cfg()
+        cand = self._build_current_account_candidate()
         self.test_status.configure(text="Ищу адреса, двери и камеры по токену...", text_color=C_AMBER)
 
         def _worker():
@@ -705,8 +836,17 @@ class SettingsModal(ctk.CTkToplevel):
                     ]:
                         entry.delete(0, "end")
                         entry.insert(0, str(found.get(key) or ""))
+                    if found.get("label") and (
+                        not self.e_label.get().strip() or self.e_label.get().strip().startswith(("Основной", "Домофон "))
+                    ):
+                        self.e_label.delete(0, "end")
+                        self.e_label.insert(0, str(found["label"]))
                     if "timezone_offset" in found:
-                        self._orig_cfg["timezone_offset"] = found["timezone_offset"]
+                        self._accounts[self._cur_idx]["timezone_offset"] = found["timezone_offset"]
+                    self._save_form_into_current_account()
+                    labels = self._account_menu_labels()
+                    self.acc_menu.configure(values=labels)
+                    self.acc_menu.set(labels[self._cur_idx])
                     self.test_status.configure(text="✓ " + msg, text_color=C_SUCCESS)
                 else:
                     self.test_status.configure(text="✕ " + msg, text_color=C_DOOR)
@@ -716,7 +856,7 @@ class SettingsModal(ctk.CTkToplevel):
         threading.Thread(target=_worker, daemon=True).start()
 
     def _run_test(self) -> None:
-        cand = self._build_candidate_cfg()
+        cand = self._build_current_account_candidate()
         self.test_status.configure(text="Проверяю...", text_color=C_AMBER)
 
         def _worker():
@@ -730,10 +870,7 @@ class SettingsModal(ctk.CTkToplevel):
     def _handle_save(self) -> None:
         new_cfg = self._build_candidate_cfg()
         set_windows_autostart(bool(self.sw_autostart.get()), self._script_path)
-        creds_changed = any(
-            new_cfg.get(k) != self._orig_cfg.get(k)
-            for k in ("token", "place_id", "door_id", "camera_id", "operator")
-        )
+        creds_changed = new_cfg.get("accounts") != self._orig_cfg.get("accounts")
         self.destroy()
         self._on_save(new_cfg, creds_changed)
 
@@ -766,6 +903,7 @@ class ShortcutsModal(ctk.CTkToplevel):
             ("P", "Мини-режим (PiP) в углу экрана"),
             ("T", "Закрепить поверх всех окон"),
             ("E", "Показать / Скрыть боковую панель"),
+            ("G", "Режим Мультикамера (2+ камеры сразу / 1x)"),
             ("F / Esc", "Полноэкранный режим / Выход"),
             ("Ctrl+,", "Открыть настройки"),
             ("Ctrl+Q", "Полный выход из приложения и трея"),

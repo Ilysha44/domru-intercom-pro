@@ -217,6 +217,13 @@ def make_icon(name: str, size: int = 18, color: str = "#f1f5f9") -> ctk.CTkImage
         d.line([s * 0.50, s * 0.30, s * 0.50, s * 0.66], fill=color, width=w)
         d.line([s * 0.34, s * 0.52, s * 0.50, s * 0.68, s * 0.66, s * 0.52], fill=color, width=w)
 
+    elif name == "grid":
+        g = s * 0.08
+        d.rounded_rectangle([s * 0.14, s * 0.14, s * 0.50 - g / 2, s * 0.50 - g / 2], radius=s * 0.07, outline=color, width=w)
+        d.rounded_rectangle([s * 0.50 + g / 2, s * 0.14, s * 0.86, s * 0.50 - g / 2], radius=s * 0.07, outline=color, width=w)
+        d.rounded_rectangle([s * 0.14, s * 0.50 + g / 2, s * 0.50 - g / 2, s * 0.86], radius=s * 0.07, outline=color, width=w)
+        d.rounded_rectangle([s * 0.50 + g / 2, s * 0.50 + g / 2, s * 0.86, s * 0.86], radius=s * 0.07, outline=color, width=w)
+
     return _finalize(img, size)
 
 

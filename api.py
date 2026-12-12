@@ -1,6 +1,8 @@
+import copy
 import json
 import os
 import time
+import uuid
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -12,7 +14,9 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 DEFAULT_CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
 EXAMPLE_CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.example.json")
 
-DEFAULT_CONFIG: Dict[str, Any] = {
+DEFAULT_ACCOUNT: Dict[str, Any] = {
+    "id": "acc_1",
+    "label": "Основной домофон",
     "token": "",
     "refresh_token": "",
     "place_id": "",
@@ -22,6 +26,12 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "base_url": "https://myhome.proptech.ru",
     "user_agent": "Samsung SMA528B | Android 15 | erth | 7.7.0 (7070001) | | 2 | 00000000-0000-0000-0000-000000000000 | 0",
     "timezone_offset": 10800,
+}
+
+DEFAULT_CONFIG: Dict[str, Any] = {
+    "active_account_id": "acc_1",
+    "view_mode": "single",  # single | grid
+    "accounts": [],
     "default_volume": 85,
     "light_stream": False,
     "confirm_open": False,
@@ -36,29 +46,88 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 }
 
 
-def load_config(path: str = DEFAULT_CONFIG_PATH) -> Dict[str, Any]:
-    cfg = dict(DEFAULT_CONFIG)
-    if os.path.exists(path):
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                cfg.update(json.load(f))
-            return cfg
-        except Exception:
-            pass
-    if os.path.exists(EXAMPLE_CONFIG_PATH):
-        try:
-            with open(EXAMPLE_CONFIG_PATH, "r", encoding="utf-8") as f:
-                cfg.update(json.load(f))
-        except Exception:
-            pass
-    save_config(cfg, path)
+def make_account(label: str = "Новый домофон", acc_id: Optional[str] = None, **overrides: Any) -> Dict[str, Any]:
+    acc = copy.deepcopy(DEFAULT_ACCOUNT)
+    acc["id"] = acc_id or f"acc_{uuid.uuid4().hex[:6]}"
+    acc["label"] = label
+    for k, v in overrides.items():
+        if k in acc and v is not None:
+            acc[k] = v
+    return acc
+
+
+def _migrate_config_if_needed(raw: Dict[str, Any]) -> Dict[str, Any]:
+    """Seamlessly migrate legacy single-account config.json to multi-account format."""
+    cfg = copy.deepcopy(DEFAULT_CONFIG)
+    for k in DEFAULT_CONFIG:
+        if k in raw and k != "accounts":
+            cfg[k] = raw[k]
+
+    raw_accounts = raw.get("accounts")
+    if isinstance(raw_accounts, list) and len(raw_accounts) > 0:
+        accounts = []
+        for idx, item in enumerate(raw_accounts):
+            if not isinstance(item, dict):
+                continue
+            acc = copy.deepcopy(DEFAULT_ACCOUNT)
+            acc.update(item)
+            if not acc.get("id"):
+                acc["id"] = f"acc_{idx + 1}"
+            if not acc.get("label"):
+                acc["label"] = f"Домофон {idx + 1}"
+            accounts.append(acc)
+        cfg["accounts"] = accounts
+    else:
+        # Migrate legacy top-level fields into accounts[0]
+        acc = copy.deepcopy(DEFAULT_ACCOUNT)
+        acc["id"] = "acc_1"
+        acc["label"] = str(raw.get("label") or "Основной домофон")
+        for field in (
+            "token", "refresh_token", "place_id", "door_id",
+            "camera_id", "operator", "base_url", "user_agent", "timezone_offset",
+        ):
+            if field in raw and raw[field] is not None:
+                acc[field] = raw[field]
+        cfg["accounts"] = [acc]
+        cfg["active_account_id"] = "acc_1"
+
+    # Ensure active_account_id points to an existing account
+    ids = [a["id"] for a in cfg["accounts"]]
+    if cfg.get("active_account_id") not in ids and ids:
+        cfg["active_account_id"] = ids[0]
+    if cfg.get("view_mode") not in ("single", "grid"):
+        cfg["view_mode"] = "single"
     return cfg
 
 
-def is_config_ready(cfg: Dict[str, Any]) -> bool:
-    token = str(cfg.get("token") or "").strip()
-    place_id = str(cfg.get("place_id") or "").strip()
-    camera_id = str(cfg.get("camera_id") or "").strip()
+def load_config(path: str = DEFAULT_CONFIG_PATH) -> Dict[str, Any]:
+    raw: Dict[str, Any] = {}
+    existed = os.path.exists(path)
+    if existed:
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+        except Exception:
+            raw = {}
+    elif os.path.exists(EXAMPLE_CONFIG_PATH):
+        try:
+            with open(EXAMPLE_CONFIG_PATH, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+        except Exception:
+            raw = {}
+
+    cfg = _migrate_config_if_needed(raw)
+    if not existed or "accounts" not in raw:
+        save_config(cfg, path)
+    return cfg
+
+
+def is_account_ready(acc: Optional[Dict[str, Any]]) -> bool:
+    if not acc:
+        return False
+    token = str(acc.get("token") or "").strip()
+    place_id = str(acc.get("place_id") or "").strip()
+    camera_id = str(acc.get("camera_id") or "").strip()
     if not token or token.startswith("YOUR_"):
         return False
     if not place_id or place_id.startswith("YOUR_"):
@@ -66,6 +135,27 @@ def is_config_ready(cfg: Dict[str, Any]) -> bool:
     if not camera_id or camera_id.startswith("YOUR_"):
         return False
     return True
+
+
+def get_active_account(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    accounts = cfg.get("accounts") or []
+    active_id = cfg.get("active_account_id")
+    for acc in accounts:
+        if acc.get("id") == active_id:
+            return acc
+    if accounts:
+        return accounts[0]
+    return copy.deepcopy(DEFAULT_ACCOUNT)
+
+
+def get_ready_accounts(cfg: Dict[str, Any]) -> List[Dict[str, Any]]:
+    return [a for a in (cfg.get("accounts") or []) if is_account_ready(a)]
+
+
+def is_config_ready(cfg: Dict[str, Any]) -> bool:
+    if "accounts" in cfg:
+        return len(get_ready_accounts(cfg)) > 0
+    return is_account_ready(cfg)
 
 
 def save_config(cfg: Dict[str, Any], path: str = DEFAULT_CONFIG_PATH) -> None:
@@ -122,7 +212,7 @@ class DomruAPI:
             {
                 "Authorization": f"Bearer {config.get('token', '')}",
                 "Operator": str(config.get("operator", "2")),
-                "User-Agent": str(config.get("user_agent", DEFAULT_CONFIG["user_agent"])),
+                "User-Agent": str(config.get("user_agent", DEFAULT_ACCOUNT["user_agent"])),
             }
         )
 
@@ -286,6 +376,7 @@ class DomruAPI:
                         camera_id = str(cams[0].get("ID") or "")
 
             discovered = {
+                "label": name,
                 "place_id": place_id,
                 "door_id": door_id,
                 "camera_id": camera_id,
