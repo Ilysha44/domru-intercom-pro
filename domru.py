@@ -2608,7 +2608,7 @@ class IntercomProApp:
         )
 
     def restart_app(self) -> None:
-        """Cleanly relaunch the app after installing an update."""
+        """Cleanly release single-instance mutex and relaunch the updated app."""
         exe_path = os.path.join(self.base_dir, "DomruIntercom.exe")
         if os.path.exists(exe_path):
             cmd = [exe_path]
@@ -2616,11 +2616,20 @@ class IntercomProApp:
             pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
             runner = pyw if os.path.exists(pyw) else sys.executable
             cmd = [runner, self.script_path]
-        self.quit_app()
+
+        # Release mutex BEFORE spawning child so SingleInstanceGuard won't block relaunch!
         try:
-            subprocess.Popen(cmd, cwd=self.base_dir)
+            if self.instance_guard:
+                self.instance_guard.release()
+                self.instance_guard = None
         except Exception:
             pass
+        try:
+            creationflags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            subprocess.Popen(cmd, cwd=self.base_dir, creationflags=creationflags)
+        except Exception:
+            pass
+        self.quit_app()
 
     def _apply_settings(self, new_cfg: Dict[str, Any], creds_changed: bool) -> None:
         self.cfg = new_cfg

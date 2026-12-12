@@ -5,7 +5,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
-APP_VERSION = "2.2.0"
+APP_VERSION = "2.2.1"
 GITHUB_REPO = "Ilysha44/domru-intercom-pro"
 GITHUB_BRANCH = "main"
 GITHUB_REPO_URL = f"https://github.com/{GITHUB_REPO}"
@@ -27,6 +27,7 @@ class UpdateInfo:
     local_ref: str = ""
     remote_ref: str = ""
     remote_sha: str = ""
+    remote_full_sha: str = ""
     summary: str = ""
     date_str: str = ""
     url: str = GITHUB_REPO_URL
@@ -34,8 +35,10 @@ class UpdateInfo:
 
 
 def get_local_commit(app_dir: str, cfg: Optional[Dict[str, Any]] = None) -> str:
-    """Return local 7-char commit SHA from .git if available, else from config.json."""
+    """Return local 7-char commit SHA from config.json or .git."""
+    saved = str((cfg or {}).get("installed_commit") or "").strip()
     git_dir = os.path.join(app_dir, ".git")
+    git_sha = ""
     if os.path.isdir(git_dir):
         try:
             creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -45,20 +48,15 @@ def get_local_commit(app_dir: str, cfg: Optional[Dict[str, Any]] = None) -> str:
                 timeout=3,
                 creationflags=creationflags,
             )
-            sha = out.decode("utf-8", "ignore").strip()
-            if sha:
-                return sha
+            git_sha = out.decode("utf-8", "ignore").strip()
         except Exception:
             pass
-    if cfg:
-        saved = str(cfg.get("installed_commit") or "").strip()
-        if saved:
-            return saved[:7]
-    return ""
+    # Prefer saved SHA if app updated itself via raw download, otherwise git HEAD
+    return (saved[:7] or git_sha[:7])
 
 
 def check_for_updates(app_dir: str, cfg: Optional[Dict[str, Any]] = None) -> UpdateInfo:
-    """Check GitHub repository for newer releases or commits on main."""
+    """Check GitHub repository for newer commits/releases on main."""
     local_sha = get_local_commit(app_dir, cfg)
     headers = {
         "Accept": "application/vnd.github+json",
@@ -66,11 +64,10 @@ def check_for_updates(app_dir: str, cfg: Optional[Dict[str, Any]] = None) -> Upd
     }
 
     try:
-        # 1. Check latest commit on main branch
         r = requests.get(
             f"https://api.github.com/repos/{GITHUB_REPO}/commits/{GITHUB_BRANCH}",
             headers=headers,
-            timeout=8.0,
+            timeout=10.0,
         )
         if r.status_code != 200:
             return UpdateInfo(
@@ -88,7 +85,6 @@ def check_for_updates(app_dir: str, cfg: Optional[Dict[str, Any]] = None) -> Upd
         date_clean = raw_date.replace("T", " ").replace("Z", " UTC")[:16] if raw_date else ""
         html_url = str(data.get("html_url") or GITHUB_REPO_URL)
 
-        # Optional: check if there's also a tagged release
         remote_label = f"{GITHUB_BRANCH}@{short_sha}"
         try:
             rr = requests.get(
@@ -106,9 +102,9 @@ def check_for_updates(app_dir: str, cfg: Optional[Dict[str, Any]] = None) -> Upd
             pass
 
         if not local_sha:
-            # First time checking without recorded commit: show remote info & allow syncing
-            has_update = False
-            local_label = f"v{APP_VERSION} (локальная)"
+            # Downloaded as ZIP without .git or first check: allow one-click update!
+            has_update = True
+            local_label = f"v{APP_VERSION} (ZIP)"
         else:
             has_update = short_sha.lower() != local_sha.lower()
             local_label = f"v{APP_VERSION} ({local_sha})"
@@ -119,6 +115,7 @@ def check_for_updates(app_dir: str, cfg: Optional[Dict[str, Any]] = None) -> Upd
             local_ref=local_label,
             remote_ref=remote_label,
             remote_sha=short_sha,
+            remote_full_sha=full_sha or short_sha,
             summary=raw_msg or "Обновление кода",
             date_str=date_clean,
             url=html_url,
@@ -127,26 +124,65 @@ def check_for_updates(app_dir: str, cfg: Optional[Dict[str, Any]] = None) -> Upd
         return UpdateInfo(ok=False, local_ref=local_sha or APP_VERSION, error=f"Нет связи с GitHub: {e}")
 
 
+def _fetch_file_bytes(ref: str, fname: str) -> Tuple[Optional[bytes], str]:
+    """Fetch exact file at commit ref from raw.githubusercontent.com with api.github.com fallback."""
+    ua = f"DomruIntercomPro/{APP_VERSION}"
+    attempts = [
+        (
+            f"https://raw.githubusercontent.com/{GITHUB_REPO}/{ref}/{fname}",
+            {"User-Agent": ua, "Cache-Control": "no-cache"},
+        ),
+        (
+            f"https://api.github.com/repos/{GITHUB_REPO}/contents/{fname}?ref={ref}",
+            {"User-Agent": ua, "Accept": "application/vnd.github.raw"},
+        ),
+    ]
+    last_err = ""
+    for url, hdrs in attempts:
+        try:
+            r = requests.get(url, headers=hdrs, timeout=14.0)
+            if r.status_code == 200 and r.content:
+                return r.content, ""
+            last_err = f"HTTP {r.status_code}"
+        except Exception as e:
+            last_err = str(e)
+    return None, last_err
+
+
 def download_and_apply_update(app_dir: str, remote_sha: str) -> Tuple[bool, str, List[str]]:
     """
-    Safely download latest Python modules from GitHub main branch, syntax-check all of them
-    before writing to disk, and never touch config.json or captures/.
+    Download latest Python modules pinned to exact commit SHA (zero CDN caching!),
+    syntax-check every file before touching disk, and never touch config.json or captures/.
     """
-    staged: Dict[str, bytes] = {}
-    headers = {"User-Agent": f"DomruIntercomPro/{APP_VERSION}"}
+    ref = (remote_sha or GITHUB_BRANCH).strip()
 
+    # If local folder is a clean git checkout, try fast-forward pull first
+    if os.path.isdir(os.path.join(app_dir, ".git")):
+        try:
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            p = subprocess.run(
+                ["git", "-C", app_dir, "pull", "--ff-only", "origin", GITHUB_BRANCH],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=15,
+                creationflags=creationflags,
+            )
+            if p.returncode == 0:
+                return True, f"Обновлено через git pull до {ref[:7]}. Нажмите «Перезапустить».", list(UPDATABLE_FILES)
+        except Exception:
+            pass
+
+    staged: Dict[str, bytes] = {}
     try:
         for fname in UPDATABLE_FILES:
-            url = f"https://raw.githubusercontent.com/{GITHUB_REPO}/{GITHUB_BRANCH}/{fname}"
-            r = requests.get(url, headers=headers, timeout=12.0)
-            if r.status_code != 200 or not r.content:
-                return False, f"Не удалось скачать {fname} (HTTP {r.status_code})", []
-            # Validate Python syntax before touching local files!
+            content, err = _fetch_file_bytes(ref, fname)
+            if not content:
+                return False, f"Не удалось скачать {fname} ({err})", []
             try:
-                compile(r.content.decode("utf-8"), fname, "exec")
+                compile(content.decode("utf-8"), fname, "exec")
             except Exception as syn_err:
                 return False, f"Ошибка синтаксиса в {fname}: {syn_err}", []
-            staged[fname] = r.content
+            staged[fname] = content
 
         written: List[str] = []
         for fname, content in staged.items():
@@ -155,6 +191,6 @@ def download_and_apply_update(app_dir: str, remote_sha: str) -> Tuple[bool, str,
                 f.write(content)
             written.append(fname)
 
-        return True, f"Обновлено {len(written)} файлов до {remote_sha}. Перезапустите приложение.", written
+        return True, f"Обновлено {len(written)} файлов до {ref[:7]}. Нажмите «Перезапустить».", written
     except Exception as e:
         return False, f"Ошибка загрузки обновления: {e}", []

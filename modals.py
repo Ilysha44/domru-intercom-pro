@@ -903,20 +903,18 @@ class SettingsModal(ctk.CTkToplevel):
                     self.upd_status.configure(text=f"✕ {info.error}", text_color=C_DOOR)
                     return
                 self._last_update_info = info
-                if not self._orig_cfg.get("installed_commit") and info.remote_sha:
-                    self._orig_cfg["installed_commit"] = info.remote_sha
                 if info.has_update:
                     self.upd_status.configure(
                         text=f"★ Доступно обновление: {info.remote_ref} ({info.date_str})\nИзменения: {info.summary}",
                         text_color="#93c5fd",
                     )
+                    self.apply_upd_btn.configure(text="⬇ Обновить сейчас")
                     self.apply_upd_btn.pack(side="left", padx=(0, 8))
                 else:
                     self.upd_status.configure(
                         text=f"✓ Установлена актуальная версия ({info.remote_ref}, {info.date_str})\nПоследний коммит: {info.summary}",
                         text_color=C_SUCCESS,
                     )
-                    # Also allow manual force re-sync if desired
                     self.apply_upd_btn.configure(text="⬇ Синхронизировать")
                     self.apply_upd_btn.pack(side="left", padx=(0, 8))
 
@@ -926,13 +924,14 @@ class SettingsModal(ctk.CTkToplevel):
 
     def _apply_update_now(self) -> None:
         info = self._last_update_info
-        if not info or not info.remote_sha:
+        if not info or not (info.remote_full_sha or info.remote_sha):
             return
         self.apply_upd_btn.configure(state="disabled", text="Загрузка...")
         self.upd_status.configure(text="Скачиваю обновлённые модули с GitHub и проверяю синтаксис...", text_color=C_AMBER)
 
         def _worker():
-            ok, msg, _ = download_and_apply_update(self._app_dir, info.remote_sha)
+            ref = info.remote_full_sha or info.remote_sha
+            ok, msg, _ = download_and_apply_update(self._app_dir, ref)
 
             def _done():
                 self.apply_upd_btn.configure(state="normal")
