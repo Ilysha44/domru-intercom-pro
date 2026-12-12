@@ -1,0 +1,21 @@
+{
+  "token": "YOUR_BEARER_TOKEN",
+  "place_id": "YOUR_PLACE_ID",
+  "door_id": "YOUR_DOOR_ID",
+  "camera_id": "YOUR_CAMERA_ID",
+  "operator": "2",
+  "base_url": "https://myhome.proptech.ru",
+  "user_agent": "Samsung SMA528B | Android 15 | erth | 7.7.0 (7070001) | | 2 | 00000000-0000-0000-0000-000000000000 | 0",
+  "timezone_offset": 10800,
+  "default_volume": 85,
+  "light_stream": false,
+  "confirm_open": false,
+  "minimize_to_tray": true,
+  "poll_interval_sec": 5,
+  "sound_on_call": true,
+  "toast_on_call": true,
+  "courier_mode_minutes": 15,
+  "dnd_enabled": false,
+  "dnd_start_hour": 23,
+  "dnd_end_hour": 8
+}

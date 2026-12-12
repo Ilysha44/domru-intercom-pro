@@ -1,0 +1,2452 @@
+import datetime
+import io
+import os
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import customtkinter as ctk
+import vlc
+from PIL import Image, ImageDraw, ImageOps, ImageTk
+
+from api import CallEvent, CameraEvent, DeviceInfo, DomruAPI, is_config_ready, load_config, save_config
+from icons import IconPack, make_placeholder_thumbnail, make_rounded_thumbnail
+from modals import (
+    C_AMBER,
+    C_ARCHIVE,
+    C_ARCHIVE_BG,
+    C_BORDER,
+    C_CARD,
+    C_CARD_HOVER,
+    C_DOOR,
+    C_SUCCESS,
+    C_SUCCESS_BG,
+    C_SURFACE,
+    C_TEXT,
+    C_TEXT_MUTED,
+    C_TEXT_SUB,
+    C_TRACK,
+    C_VOID,
+    FONT_FAMILY,
+    HoverTooltip,
+    SettingsModal,
+    ShortcutsModal,
+    SnapshotModal,
+    apply_windows_dark_chrome,
+)
+from tray import SystemTrayController, ensure_ico_file
+
+try:
+    import winsound
+except ImportError:
+    winsound = None
+
+C_LIVE = "#ef4444"
+C_LIVE_BG = "#2b1218"
+C_SUCCESS_HOVER = "#059669"
+C_DOOR_HOVER = "#be123c"
+C_AMBER_BG = "#2c200b"
+
+RU_MONTHS = [
+    "", "янв", "фев", "мар", "апр", "мая", "июн",
+    "июл", "авг", "сен", "окт", "ноя", "дек",
+]
+
+
+def fmt_human_time(ts: int) -> str:
+    dt = datetime.datetime.fromtimestamp(ts)
+    now = datetime.datetime.now()
+    if dt.date() == now.date():
+        return f"Сегодня, {dt.strftime('%H:%M:%S')}"
+    if dt.date() == (now - datetime.timedelta(days=1)).date():
+        return f"Вчера, {dt.strftime('%H:%M:%S')}"
+    return f"{dt.day} {RU_MONTHS[dt.month]}, {dt.strftime('%H:%M')}"
+
+
+def fmt_short_time(ts: int, show_date: bool = False) -> str:
+    dt = datetime.datetime.fromtimestamp(ts)
+    if show_date:
+        return f"{dt.day} {RU_MONTHS[dt.month]} {dt.strftime('%H:%M')}"
+    return dt.strftime("%H:%M")
+
+
+def fmt_file_size(num_bytes: int) -> str:
+    if num_bytes < 1024 * 1024:
+        return f"{max(1, num_bytes // 1024)} КБ"
+    return f"{num_bytes / (1024 * 1024):.1f} МБ"
+
+
+def create_app_icon_photo() -> ImageTk.PhotoImage:
+    s = 128
+    img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    d.rounded_rectangle([6, 6, s - 6, s - 6], radius=28, fill=(225, 29, 72, 255))
+    d.rounded_rectangle([14, 14, s - 14, s - 14], radius=22, outline=(255, 255, 255, 55), width=3)
+    d.ellipse([34, 28, 94, 88], outline=(255, 255, 255, 255), width=8)
+    d.ellipse([52, 46, 76, 70], fill=(255, 255, 255, 255))
+    d.rounded_rectangle([42, 98, 86, 108], radius=5, fill=(255, 255, 255, 220))
+    return ImageTk.PhotoImage(img.resize((32, 32), Image.Resampling.LANCZOS))
+
+
+def send_windows_toast(title: str, body: str) -> None:
+    if sys.platform != "win32":
+        return
+
+    def _run():
+        try:
+            t_esc = title.replace("'", "''")
+            b_esc = body.replace("'", "''")
+            ps = (
+                "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, "
+                "ContentType = WindowsRuntime] | Out-Null; "
+                "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, "
+                "ContentType = WindowsRuntime] | Out-Null; "
+                f"$xml = '<toast><visual><binding template=\"ToastText02\">"
+                f"<text id=\"1\">{t_esc}</text><text id=\"2\">{b_esc}</text>"
+                f"</binding></visual></toast>'; "
+                "$doc = New-Object Windows.Data.Xml.Dom.XmlDocument; $doc.LoadXml($xml); "
+                "$toast = New-Object Windows.UI.Notifications.ToastNotification $doc; "
+                "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier("
+                "'{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\\WindowsPowerShell\\v1.0\\powershell.exe'"
+                ").Show($toast)"
+            )
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            subprocess.Popen(
+                ["powershell", "-NoProfile", "-WindowStyle", "Hidden", "-Command", ps],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=creationflags,
+            )
+        except Exception:
+            pass
+
+    threading.Thread(target=_run, daemon=True).start()
+
+
+class ArchiveTimeline(tk.Canvas):
+    """Interactive 72-hour archive scrubber with YouTube-style hover frame preview."""
+
+    def __init__(
+        self,
+        master,
+        on_seek: Callable[[Optional[int]], None],
+        on_request_preview: Callable[[int, Callable[[int, Optional[bytes]], None]], None],
+        **kwargs,
+    ):
+        super().__init__(
+            master,
+            height=48,
+            bg=C_SURFACE,
+            highlightthickness=0,
+            bd=0,
+            cursor="hand2",
+            **kwargs,
+        )
+        self.on_seek = on_seek
+        self.on_request_preview = on_request_preview
+        self.window_seconds = 6 * 3600
+        self.max_quota = 72 * 3600
+        self.is_live = True
+        self.playhead_ts = int(time.time())
+        self.call_events: List[CallEvent] = []
+        self.cam_events: List[CameraEvent] = []
+
+        self._hover_x: Optional[int] = None
+        self._dragging = False
+        self._drag_ts: Optional[int] = None
+        self._pad_x = 14
+
+        # YouTube-style floating preview popup state
+        self._preview_win: Optional[tk.Toplevel] = None
+        self._preview_img_lbl: Optional[tk.Label] = None
+        self._preview_ts_lbl: Optional[tk.Label] = None
+        self._preview_photo: Optional[ImageTk.PhotoImage] = None
+        self._preview_after_id: Optional[str] = None
+        self._preview_req_bucket: Optional[int] = None
+        self._preview_cache: OrderedDict[int, ImageTk.PhotoImage] = OrderedDict()
+        self._preview_placeholder = self._make_preview_placeholder()
+
+        self.bind("<Configure>", lambda e: self.redraw())
+        self.bind("<Motion>", self._on_motion)
+        self.bind("<Leave>", self._on_leave)
+        self.bind("<Button-1>", self._on_press)
+        self.bind("<B1-Motion>", self._on_drag)
+        self.bind("<ButtonRelease-1>", self._on_release)
+
+    def _make_preview_placeholder(self) -> ImageTk.PhotoImage:
+        img = Image.new("RGB", (176, 100), (14, 18, 28))
+        d = ImageDraw.Draw(img)
+        d.text((54, 43), "Загрузка...", fill=(100, 116, 139))
+        return ImageTk.PhotoImage(img)
+
+    def set_window_hours(self, hours: int) -> None:
+        self.window_seconds = min(hours * 3600, self.max_quota)
+        self.redraw()
+
+    def set_events(self, calls: List[CallEvent], cam_events: List[CameraEvent]) -> None:
+        self.call_events = calls
+        self.cam_events = cam_events
+        self.redraw()
+
+    def set_state(self, is_live: bool, playhead_ts: int) -> None:
+        self.is_live = is_live
+        self.playhead_ts = playhead_ts
+        if not self._dragging:
+            self.redraw()
+
+    def hide_preview(self) -> None:
+        if self._preview_after_id:
+            try:
+                self.after_cancel(self._preview_after_id)
+            except Exception:
+                pass
+            self._preview_after_id = None
+        self._preview_req_bucket = None
+        if self._preview_win:
+            try:
+                self._preview_win.withdraw()
+            except Exception:
+                pass
+
+    def _ensure_preview_win(self) -> None:
+        if self._preview_win and self._preview_win.winfo_exists():
+            return
+        win = tk.Toplevel(self)
+        win.wm_overrideredirect(True)
+        win.attributes("-topmost", True)
+        win.configure(bg=C_ARCHIVE)
+
+        inner = tk.Frame(win, bg="#0d111a", padx=4, pady=4)
+        inner.pack(padx=1, pady=1)
+
+        img_lbl = tk.Label(inner, image=self._preview_placeholder, bg="#050608", bd=0)
+        img_lbl.pack()
+
+        ts_lbl = tk.Label(
+            inner, text="", bg="#0d111a", fg=C_TEXT, font=(FONT_FAMILY, 9, "bold"), pady=3
+        )
+        ts_lbl.pack(fill="x")
+
+        self._preview_win = win
+        self._preview_img_lbl = img_lbl
+        self._preview_ts_lbl = ts_lbl
+
+    def _update_preview_popup(self, canvas_x: int, ts: int) -> None:
+        self._ensure_preview_win()
+        if not self._preview_win or not self._preview_ts_lbl or not self._preview_img_lbl:
+            return
+
+        dt = datetime.datetime.fromtimestamp(ts)
+        self._preview_ts_lbl.configure(text=f"{dt.day} {RU_MONTHS[dt.month]} • {dt.strftime('%H:%M:%S')}")
+
+        pw, ph = 186, 134
+        root_x = self.winfo_rootx() + canvas_x - pw // 2
+        root_y = self.winfo_rooty() - ph - 8
+        sw = self.winfo_screenwidth()
+        root_x = max(10, min(sw - pw - 10, root_x))
+        root_y = max(10, root_y)
+
+        self._preview_win.wm_geometry(f"+{root_x}+{root_y}")
+        self._preview_win.deiconify()
+
+        # Quantize timestamp to 20s buckets for smooth caching
+        bucket = (ts // 20) * 20
+        if bucket in self._preview_cache:
+            self._preview_cache.move_to_end(bucket)
+            self._preview_photo = self._preview_cache[bucket]
+            self._preview_img_lbl.configure(image=self._preview_photo)
+            return
+
+        if bucket == self._preview_req_bucket:
+            return
+        self._preview_req_bucket = bucket
+
+        if self._preview_after_id:
+            try:
+                self.after_cancel(self._preview_after_id)
+            except Exception:
+                pass
+        self._preview_after_id = self.after(150, lambda b=bucket: self._trigger_preview_fetch(b))
+
+    def _trigger_preview_fetch(self, bucket: int) -> None:
+        self._preview_after_id = None
+        if self._hover_x is None:
+            return
+        self.on_request_preview(bucket, self._on_preview_loaded)
+
+    def _on_preview_loaded(self, bucket: int, jpeg_bytes: Optional[bytes]) -> None:
+        if not jpeg_bytes:
+            return
+        try:
+            pil = Image.open(io.BytesIO(jpeg_bytes)).convert("RGB")
+            pil = ImageOps.fit(pil, (176, 100), method=Image.Resampling.LANCZOS)
+            photo = ImageTk.PhotoImage(pil)
+        except Exception:
+            return
+
+        self._preview_cache[bucket] = photo
+        while len(self._preview_cache) > 60:
+            self._preview_cache.popitem(last=False)
+
+        if self._hover_x is not None and self._preview_req_bucket == bucket and self._preview_img_lbl:
+            self._preview_photo = photo
+            self._preview_img_lbl.configure(image=photo)
+
+    def _bounds(self) -> Tuple[int, int, int, int]:
+        now = int(time.time())
+        w = max(self.winfo_width(), 200)
+        return now - self.window_seconds, now, self._pad_x, w - self._pad_x
+
+    def _x_to_ts(self, x: int) -> int:
+        start_ts, end_ts, x0, x1 = self._bounds()
+        frac = max(0.0, min(1.0, (x - x0) / max(1, (x1 - x0))))
+        return int(start_ts + frac * (end_ts - start_ts))
+
+    def _ts_to_x(self, ts: int) -> float:
+        start_ts, end_ts, x0, x1 = self._bounds()
+        frac = (ts - start_ts) / max(1, (end_ts - start_ts))
+        return x0 + frac * (x1 - x0)
+
+    def _on_motion(self, event) -> None:
+        self._hover_x = event.x
+        _, _, x0, x1 = self._bounds()
+        if x0 <= event.x <= x1:
+            self._update_preview_popup(event.x, self._x_to_ts(event.x))
+        else:
+            self.hide_preview()
+        self.redraw()
+
+    def _on_leave(self, _event) -> None:
+        self._hover_x = None
+        if not self._dragging:
+            self.hide_preview()
+            self.redraw()
+
+    def _on_press(self, event) -> None:
+        self._dragging = True
+        self._hover_x = event.x
+        self._drag_ts = self._x_to_ts(event.x)
+        self._update_preview_popup(event.x, self._drag_ts)
+        self.redraw()
+
+    def _on_drag(self, event) -> None:
+        if not self._dragging:
+            return
+        self._hover_x = event.x
+        self._drag_ts = self._x_to_ts(event.x)
+        self._update_preview_popup(event.x, self._drag_ts)
+        self.redraw()
+
+    def _on_release(self, event) -> None:
+        if not self._dragging:
+            return
+        self._dragging = False
+        ts = self._x_to_ts(event.x)
+        self._drag_ts = None
+        self.hide_preview()
+        now = int(time.time())
+        if now - ts <= 25:
+            self.on_seek(None)
+        else:
+            self.on_seek(ts)
+        self.redraw()
+
+    def redraw(self) -> None:
+        self.delete("all")
+        w = self.winfo_width()
+        h = self.winfo_height()
+        if w < 40 or h < 20:
+            return
+
+        start_ts, end_ts, x0, x1 = self._bounds()
+        track_y0 = 22
+        track_y1 = 36
+
+        self.create_rectangle(x0, track_y0, x1, track_y1, fill=C_TRACK, outline=C_BORDER, width=1)
+
+        for ce in self.cam_events:
+            ce_start = ce.timestamp
+            ce_end = ce.timestamp + max(ce.duration, 15)
+            if ce_end < start_ts or ce_start > end_ts:
+                continue
+            rx0 = max(x0 + 1, self._ts_to_x(ce_start))
+            rx1 = min(x1 - 1, self._ts_to_x(ce_end))
+            if rx1 - rx0 < 2:
+                rx1 = min(x1 - 1, rx0 + 2)
+            self.create_rectangle(rx0, track_y0 + 2, rx1, track_y1 - 2, fill="#1b355c", outline="")
+
+        num_ticks = max(4, min(10, (x1 - x0) // 95))
+        show_date = self.window_seconds > 24 * 3600
+        for i in range(num_ticks + 1):
+            frac = i / num_ticks
+            tx = x0 + frac * (x1 - x0)
+            tts = int(start_ts + frac * (end_ts - start_ts))
+            self.create_line(tx, track_y1, tx, track_y1 + 4, fill=C_BORDER, width=1)
+            label = "LIVE" if i == num_ticks else fmt_short_time(tts, show_date=show_date)
+            anchor = "w" if i == 0 else ("e" if i == num_ticks else "center")
+            color = C_LIVE if i == num_ticks else C_TEXT_MUTED
+            self.create_text(
+                tx, 10, text=label, fill=color, font=(FONT_FAMILY, 8, "bold" if i == num_ticks else "normal"), anchor=anchor
+            )
+
+        for ev in self.call_events:
+            if not ev.is_call or ev.timestamp < start_ts or ev.timestamp > end_ts:
+                continue
+            ex = self._ts_to_x(ev.timestamp)
+            col = C_DOOR if ev.is_missed else C_SUCCESS
+            self.create_rectangle(ex - 1.5, track_y0 - 2, ex + 1.5, track_y1 + 2, fill=col, outline="")
+
+        active_ts = self._drag_ts if self._dragging and self._drag_ts is not None else (end_ts if self.is_live else self.playhead_ts)
+        if start_ts <= active_ts <= end_ts + 5:
+            px = min(x1, max(x0, self._ts_to_x(active_ts)))
+            head_col = C_LIVE if (self.is_live and not self._dragging) else C_ARCHIVE
+            self.create_line(px, track_y0 - 4, px, track_y1 + 4, fill=head_col, width=2)
+            self.create_polygon(px - 5, track_y0 - 7, px + 5, track_y0 - 7, px, track_y0 - 1, fill=head_col, outline="")
+
+        if self._hover_x is not None and x0 <= self._hover_x <= x1:
+            self.create_line(self._hover_x, track_y0 - 3, self._hover_x, track_y1 + 3, fill="#e2e8f0", width=1, dash=(2, 2))
+
+
+class IntercomProApp:
+    def __init__(self, root: ctk.CTk, start_in_tray: bool = False):
+        self.root = root
+        self.script_path = os.path.abspath(__file__)
+        self.cfg = load_config()
+        self.api = DomruAPI(self.cfg)
+        self.icons = IconPack()
+        self.device_info = DeviceInfo(timezone_offset=int(self.cfg.get("timezone_offset", 10800)))
+
+        # Directories
+        self.base_dir = os.path.dirname(self.script_path)
+        self.captures_dir = os.path.join(self.base_dir, "captures")
+        self.shots_dir = os.path.join(self.captures_dir, "screenshots")
+        self.videos_dir = os.path.join(self.captures_dir, "videos")
+        self.thumb_cache_dir = os.path.join(self.captures_dir, ".thumb_cache")
+        for d in (self.shots_dir, self.videos_dir, self.thumb_cache_dir):
+            os.makedirs(d, exist_ok=True)
+
+        # App state
+        self.running = True
+        self.is_sleeping = False
+        self.is_live = True
+        self.archive_ts = int(time.time())
+        self.archive_speed = 1.0
+        self.video_zoom = 1.0  # 1.0 | 1.5 | 2.0
+        self.light_stream = bool(self.cfg.get("light_stream", False))
+        self.is_muted = False
+        self.volume = int(self.cfg.get("default_volume", 85))
+        self.is_paused = False
+        self.is_fullscreen = False
+        self.is_topmost = False
+        self.is_pip = False
+        self.sidebar_visible = True
+        self.saved_geometry = "1260x740"
+        self._tray_toast_shown = False
+
+        # Door safety confirm & Courier Mode
+        self.door_busy = False
+        self._confirm_until: Optional[float] = None
+        self.courier_until: Optional[float] = None
+
+        # Recording & background clip export
+        self.rec_process: Optional[subprocess.Popen] = None
+        self.rec_start_time: Optional[float] = None
+        self.rec_output_path: Optional[str] = None
+        self.current_rtsp_url: Optional[str] = None
+        self._exporting_clips: set[int] = set()
+
+        # Stream sync
+        self.stream_lock = threading.Lock()
+        self.stream_gen = 0
+        self.last_stream_connected = False
+
+        # Events & thumbnails
+        self.call_events: List[CallEvent] = []
+        self.cam_events: List[CameraEvent] = []
+        self.active_filter = "all"  # all | missed | camera | gallery
+        self.visible_limit = 20
+        self.last_seen_event_id: Optional[str] = None
+        self.thumb_executor = ThreadPoolExecutor(max_workers=4)
+        self.preview_executor = ThreadPoolExecutor(max_workers=2)
+        self._thumb_refs: List[ctk.CTkImage] = []
+        self._placeholder_thumb = make_placeholder_thumbnail()
+
+        self._toast_after_id: Optional[str] = None
+        self._pulse_phase = False
+
+        # Window setup
+        self.root.title("Дом.ру Интерком • Pro")
+        self.root.configure(fg_color=C_VOID)
+        self.root.geometry(self.saved_geometry)
+        self.root.minsize(680, 460)
+        try:
+            self._app_icon = create_app_icon_photo()
+            self.root.iconphoto(True, self._app_icon)
+        except Exception:
+            pass
+        self.root.after(20, lambda: apply_windows_dark_chrome(self.root))
+
+        # VLC Engine
+        self.vlc_instance = vlc.Instance(
+            "--network-caching=300", "--rtsp-tcp", "--quiet", "--no-video-title-show"
+        )
+        self.player = self.vlc_instance.media_player_new()
+
+        # Build UI & Hotkeys
+        self._build_ui()
+        self._bind_hotkeys()
+
+        self.root.update_idletasks()
+        self.player.set_hwnd(self.video_surface.winfo_id())
+
+        # Start native Windows System Tray icon
+        ico_path = os.path.join(self.captures_dir, ".app_icon.ico")
+        ensure_ico_file(ico_path)
+        self.tray = SystemTrayController(
+            ico_path=ico_path,
+            tooltip="Дом.ру Интерком Pro",
+            on_show=lambda: self.root.after(0, self.restore_from_tray),
+            on_open_door=lambda: self.root.after(0, self.on_open_door),
+            on_toggle_courier=lambda: self.root.after(0, self.toggle_courier_mode),
+            on_quit=lambda: self.root.after(0, self.quit_app),
+        )
+        self.tray.start()
+
+        # Background monitors
+        threading.Thread(target=self._stream_watchdog_loop, daemon=True).start()
+        threading.Thread(target=self._event_monitor_loop, daemon=True).start()
+        self._tick_ui()
+
+        if not is_config_ready(self.cfg):
+            self._set_status_pill("error", "ТРЕБУЕТСЯ НАСТРОЙКА")
+            self.root.after(300, self.open_settings)
+        else:
+            threading.Thread(target=self._bootstrap_data, daemon=True).start()
+            if start_in_tray:
+                self.root.after(100, lambda: self.minimize_to_tray(silent=True))
+            else:
+                self.switch_to_live()
+
+    # ------------------------------------------------------------------ UI BUILD
+    def _build_ui(self) -> None:
+        # 1. Top Header Bar
+        self.header = ctk.CTkFrame(self.root, fg_color=C_SURFACE, corner_radius=0, height=54)
+        self.header.pack(side="top", fill="x")
+        self.header.pack_propagate(False)
+
+        hdr_left = ctk.CTkFrame(self.header, fg_color="transparent")
+        hdr_left.pack(side="left", padx=14, fill="y")
+
+        ctk.CTkLabel(hdr_left, text="", image=self.icons.get("dot", 12, C_DOOR), width=14).pack(
+            side="left", padx=(0, 8)
+        )
+
+        title_box = ctk.CTkFrame(hdr_left, fg_color="transparent")
+        title_box.pack(side="left", pady=6)
+
+        self.title_label = ctk.CTkLabel(
+            title_box, text="Домофон Дом.ру", font=(FONT_FAMILY, 14, "bold"), text_color=C_TEXT, anchor="w"
+        )
+        self.title_label.pack(anchor="w")
+
+        self.subtitle_label = ctk.CTkLabel(
+            title_box, text="Умный подъезд • Архив 72ч", font=(FONT_FAMILY, 10), text_color=C_TEXT_MUTED, anchor="w"
+        )
+        self.subtitle_label.pack(anchor="w")
+
+        self.status_pill = ctk.CTkFrame(
+            hdr_left, fg_color=C_AMBER_BG, corner_radius=999, border_width=1, border_color="#4a3512", height=26
+        )
+        self.status_pill.pack(side="left", padx=(16, 0))
+
+        self.status_dot = ctk.CTkLabel(
+            self.status_pill, text="●", font=(FONT_FAMILY, 10, "bold"), text_color=C_AMBER
+        )
+        self.status_dot.pack(side="left", padx=(10, 4), pady=2)
+
+        self.status_pill_text = ctk.CTkLabel(
+            self.status_pill, text="ПОДКЛЮЧЕНИЕ...", font=(FONT_FAMILY, 11, "bold"), text_color=C_AMBER
+        )
+        self.status_pill_text.pack(side="left", padx=(0, 10), pady=2)
+
+        # Header Right Controls
+        hdr_right = ctk.CTkFrame(self.header, fg_color="transparent")
+        hdr_right.pack(side="right", padx=12, fill="y")
+
+        self.sidebar_btn = ctk.CTkButton(
+            hdr_right,
+            text="События",
+            image=self.icons.get("sidebar", 16, C_TEXT),
+            compound="left",
+            width=94,
+            height=32,
+            corner_radius=8,
+            fg_color=C_CARD_HOVER,
+            hover_color="#283147",
+            border_width=1,
+            border_color=C_ARCHIVE,
+            text_color=C_TEXT,
+            font=(FONT_FAMILY, 12, "bold"),
+            command=self.toggle_sidebar,
+        )
+        self.sidebar_btn.pack(side="right", padx=(6, 0), pady=11)
+
+        self.settings_btn = self._icon_btn(hdr_right, "settings", "Настройки (Ctrl+,)", self.open_settings)
+        self.settings_btn.pack(side="right", padx=3, pady=11)
+
+        self.help_btn = self._icon_btn(hdr_right, "help", "Горячие клавиши (?)", self.show_shortcuts)
+        self.help_btn.pack(side="right", padx=3, pady=11)
+
+        self.tray_btn = self._icon_btn(hdr_right, "tray", "Свернуть в трей (умный сон)", self.minimize_to_tray)
+        self.tray_btn.pack(side="right", padx=3, pady=11)
+
+        self.fs_btn = self._icon_btn(hdr_right, "fullscreen", "Полный экран (F)", self.toggle_fullscreen)
+        self.fs_btn.pack(side="right", padx=3, pady=11)
+
+        self.pip_btn = self._icon_btn(hdr_right, "pip", "Мини-режим PiP (P)", self.toggle_pip)
+        self.pip_btn.pack(side="right", padx=3, pady=11)
+
+        self.pin_btn = self._icon_btn(hdr_right, "pin", "Поверх всех окон (T)", self.toggle_topmost)
+        self.pin_btn.pack(side="right", padx=3, pady=11)
+
+        self.courier_btn = ctk.CTkButton(
+            hdr_right,
+            text="Курьер",
+            image=self.icons.get("courier", 15, C_TEXT_SUB),
+            compound="left",
+            width=90,
+            height=32,
+            corner_radius=8,
+            fg_color=C_CARD,
+            hover_color=C_CARD_HOVER,
+            border_width=1,
+            border_color=C_BORDER,
+            text_color=C_TEXT_SUB,
+            font=(FONT_FAMILY, 11, "bold"),
+            command=self.toggle_courier_mode,
+        )
+        self.courier_btn.pack(side="right", padx=(0, 8), pady=11)
+        HoverTooltip(self.courier_btn, "Авто-открытие двери на следующий звонок")
+
+        self.quality_btn = ctk.CTkButton(
+            hdr_right,
+            text="SD" if self.light_stream else "HD",
+            width=44,
+            height=32,
+            corner_radius=8,
+            fg_color=C_ARCHIVE_BG if not self.light_stream else C_CARD,
+            hover_color=C_CARD_HOVER,
+            border_width=1,
+            border_color=C_ARCHIVE if not self.light_stream else C_BORDER,
+            text_color="#93c5fd" if not self.light_stream else C_TEXT_SUB,
+            font=(FONT_FAMILY, 11, "bold"),
+            command=self.toggle_quality,
+        )
+        self.quality_btn.pack(side="right", padx=(0, 6), pady=11)
+        HoverTooltip(self.quality_btn, "Качество видеопотока: HD / SD")
+
+        self.header_divider = ctk.CTkFrame(self.root, fg_color=C_BORDER, height=1, corner_radius=0)
+        self.header_divider.pack(side="top", fill="x")
+
+        # 2. Main Split Workspace
+        self.workspace = ctk.CTkFrame(self.root, fg_color=C_VOID, corner_radius=0)
+        self.workspace.pack(side="top", fill="both", expand=True)
+
+        self.sidebar = ctk.CTkFrame(self.workspace, fg_color=C_SURFACE, corner_radius=0, width=364)
+        self.sidebar.pack(side="right", fill="y")
+        self.sidebar.pack_propagate(False)
+
+        self.sidebar_divider = ctk.CTkFrame(self.workspace, fg_color=C_BORDER, width=1, corner_radius=0)
+        self.sidebar_divider.pack(side="right", fill="y")
+
+        self._build_sidebar()
+
+        # Left/Center Stage
+        self.stage = ctk.CTkFrame(self.workspace, fg_color=C_VOID, corner_radius=0)
+        self.stage.pack(side="left", fill="both", expand=True)
+
+        # Incoming Call Banner
+        self.call_banner = ctk.CTkFrame(
+            self.stage, fg_color="#2c101b", corner_radius=10, border_width=1, border_color=C_DOOR, height=48
+        )
+        self.call_banner.pack_propagate(False)
+        ctk.CTkLabel(self.call_banner, text="", image=self.icons.get("bell", 18, "#fb7185")).pack(
+            side="left", padx=(14, 8)
+        )
+        self.call_banner_text = ctk.CTkLabel(
+            self.call_banner, text="Входящий звонок в домофон!", font=(FONT_FAMILY, 13, "bold"), text_color=C_TEXT
+        )
+        self.call_banner_text.pack(side="left")
+        ctk.CTkButton(
+            self.call_banner, text="Скрыть", width=72, height=30, corner_radius=7,
+            fg_color="transparent", hover_color="#3f1727", text_color=C_TEXT_SUB,
+            font=(FONT_FAMILY, 11), command=self._hide_call_banner,
+        ).pack(side="right", padx=(4, 10))
+        ctk.CTkButton(
+            self.call_banner, text="Открыть дверь", width=126, height=30, corner_radius=7,
+            fg_color=C_SUCCESS, hover_color=C_SUCCESS_HOVER, text_color="#ffffff",
+            font=(FONT_FAMILY, 12, "bold"), command=self.on_open_door,
+        ).pack(side="right", padx=4)
+
+        # Bottom Control Dock
+        self.dock = ctk.CTkFrame(self.stage, fg_color=C_SURFACE, corner_radius=0, height=70)
+        self.dock.pack(side="bottom", fill="x")
+        self.dock.pack_propagate(False)
+        ctk.CTkFrame(self.stage, fg_color=C_BORDER, height=1, corner_radius=0).pack(side="bottom", fill="x")
+
+        self._build_dock()
+
+        # Archive Timeline Bar
+        self.timeline_bar = ctk.CTkFrame(self.stage, fg_color=C_SURFACE, corner_radius=0, height=58)
+        self.timeline_bar.pack(side="bottom", fill="x")
+        self.timeline_bar.pack_propagate(False)
+        self.timeline_divider = ctk.CTkFrame(self.stage, fg_color=C_BORDER, height=1, corner_radius=0)
+        self.timeline_divider.pack(side="bottom", fill="x")
+
+        self._build_timeline_bar()
+
+        # Subtle Toast Bar
+        self.toast_bar = ctk.CTkFrame(
+            self.stage, fg_color=C_CARD, corner_radius=8, border_width=1, border_color=C_BORDER, height=34
+        )
+        self.toast_bar.pack_propagate(False)
+        self.toast_label = ctk.CTkLabel(self.toast_bar, text="", font=(FONT_FAMILY, 11, "bold"), text_color=C_TEXT)
+        self.toast_label.pack(side="left", padx=14)
+        self.toast_action_btn = ctk.CTkButton(
+            self.toast_bar, text="Открыть Галерею", width=120, height=24, corner_radius=6,
+            fg_color=C_CARD_HOVER, hover_color="#2a344c", font=(FONT_FAMILY, 11),
+            command=self._open_gallery_tab,
+        )
+
+        # Video Viewport
+        self.video_outer = ctk.CTkFrame(
+            self.stage, fg_color="#050608", corner_radius=12, border_width=1, border_color="#1a2030"
+        )
+        self.video_outer.pack(side="top", fill="both", expand=True, padx=12, pady=10)
+
+        self.video_surface = tk.Frame(self.video_outer, bg="#050608", highlightthickness=0, bd=0)
+        self.video_surface.pack(fill="both", expand=True, padx=2, pady=2)
+
+    def _icon_btn(
+        self, parent, icon_name: str, tooltip: str, command: Callable, size: int = 32, icon_size: int = 16
+    ) -> ctk.CTkButton:
+        btn = ctk.CTkButton(
+            parent,
+            text="",
+            image=self.icons.get(icon_name, icon_size, C_TEXT_SUB),
+            width=size,
+            height=size,
+            corner_radius=8,
+            fg_color=C_CARD,
+            hover_color=C_CARD_HOVER,
+            border_width=1,
+            border_color=C_BORDER,
+            command=command,
+        )
+        if tooltip:
+            HoverTooltip(btn, tooltip)
+        return btn
+
+    def _build_timeline_bar(self) -> None:
+        tl_right = ctk.CTkFrame(self.timeline_bar, fg_color="transparent")
+        tl_right.pack(side="right", padx=(4, 12), fill="y")
+
+        self.live_return_btn = ctk.CTkButton(
+            tl_right,
+            text="● LIVE",
+            width=72,
+            height=28,
+            corner_radius=7,
+            fg_color=C_LIVE_BG,
+            hover_color="#451923",
+            border_width=1,
+            border_color=C_LIVE,
+            text_color="#fca5a5",
+            font=(FONT_FAMILY, 11, "bold"),
+            command=self.switch_to_live,
+        )
+        self.live_return_btn.pack(side="right", padx=(8, 0), pady=15)
+
+        self.zoom_buttons = {}
+        zoom_wrap = ctk.CTkFrame(tl_right, fg_color=C_CARD, corner_radius=7, border_width=1, border_color=C_BORDER)
+        zoom_wrap.pack(side="right", pady=15)
+
+        for hrs, lbl in [(1, "1ч"), (6, "6ч"), (24, "24ч"), (72, "72ч")]:
+            b = ctk.CTkButton(
+                zoom_wrap,
+                text=lbl,
+                width=34,
+                height=24,
+                corner_radius=5,
+                fg_color=C_ARCHIVE if hrs == 6 else "transparent",
+                hover_color=C_CARD_HOVER,
+                text_color=C_TEXT if hrs == 6 else C_TEXT_SUB,
+                font=(FONT_FAMILY, 10, "bold"),
+                command=lambda h=hrs: self._set_timeline_zoom(h),
+            )
+            b.pack(side="left", padx=2, pady=2)
+            self.zoom_buttons[hrs] = b
+
+        self.timeline = ArchiveTimeline(
+            self.timeline_bar,
+            on_seek=self._on_timeline_seek,
+            on_request_preview=self._fetch_timeline_preview_async,
+        )
+        self.timeline.pack(side="left", fill="both", expand=True, padx=(10, 6), pady=5)
+
+    def _build_dock(self) -> None:
+        # Left: playback & clock
+        self.dock_left = ctk.CTkFrame(self.dock, fg_color="transparent")
+        self.dock_left.pack(side="left", padx=(14, 6), fill="y")
+
+        self.play_btn = ctk.CTkButton(
+            self.dock_left,
+            text="",
+            image=self.icons.get("pause", 16, C_TEXT),
+            width=36,
+            height=36,
+            corner_radius=10,
+            fg_color=C_CARD,
+            hover_color=C_CARD_HOVER,
+            border_width=1,
+            border_color=C_BORDER,
+            command=self.toggle_pause,
+        )
+        self.play_btn.pack(side="left", pady=17, padx=(0, 6))
+        HoverTooltip(self.play_btn, "Пауза / Продолжить (Space)")
+
+        for label, delta in [("-1м", -60), ("-15с", -15), ("+15с", 15)]:
+            ctk.CTkButton(
+                self.dock_left,
+                text=label,
+                width=40,
+                height=32,
+                corner_radius=8,
+                fg_color=C_CARD,
+                hover_color=C_CARD_HOVER,
+                border_width=1,
+                border_color=C_BORDER,
+                text_color=C_TEXT_SUB,
+                font=(FONT_FAMILY, 11, "bold"),
+                command=lambda d=delta: self.jump_relative(d),
+            ).pack(side="left", padx=2, pady=19)
+
+        self.speed_btn = ctk.CTkButton(
+            self.dock_left,
+            text="1x",
+            width=36,
+            height=32,
+            corner_radius=8,
+            fg_color=C_CARD,
+            hover_color=C_CARD_HOVER,
+            border_width=1,
+            border_color=C_BORDER,
+            text_color=C_TEXT_SUB,
+            font=(FONT_FAMILY, 11, "bold"),
+            command=self.cycle_speed,
+        )
+        self.speed_btn.pack(side="left", padx=(5, 4), pady=19)
+        HoverTooltip(self.speed_btn, "Скорость архива (1x / 2x / 4x)")
+
+        self.vzoom_btn = ctk.CTkButton(
+            self.dock_left,
+            text="1x",
+            image=self.icons.get("zoom", 13, C_TEXT_SUB),
+            compound="left",
+            width=52,
+            height=32,
+            corner_radius=8,
+            fg_color=C_CARD,
+            hover_color=C_CARD_HOVER,
+            border_width=1,
+            border_color=C_BORDER,
+            text_color=C_TEXT_SUB,
+            font=(FONT_FAMILY, 11, "bold"),
+            command=self.cycle_video_zoom,
+        )
+        self.vzoom_btn.pack(side="left", padx=(0, 8), pady=19)
+        HoverTooltip(self.vzoom_btn, "Цифровой зум видео (Z): 1x / 1.5x / 2x")
+
+        clock_box = ctk.CTkFrame(self.dock_left, fg_color="transparent")
+        clock_box.pack(side="left", pady=14)
+        self.clock_label = ctk.CTkLabel(
+            clock_box, text="--:--:--", font=("Consolas", 14, "bold"), text_color=C_TEXT, anchor="w"
+        )
+        self.clock_label.pack(anchor="w")
+        self.date_label = ctk.CTkLabel(
+            clock_box, text="Прямой эфир", font=(FONT_FAMILY, 10), text_color=C_TEXT_MUTED, anchor="w"
+        )
+        self.date_label.pack(anchor="w")
+
+        # Right hero action: OPEN DOOR
+        dock_right = ctk.CTkFrame(self.dock, fg_color="transparent")
+        dock_right.pack(side="right", padx=(6, 14), fill="y")
+
+        self.door_btn = ctk.CTkButton(
+            dock_right,
+            text="Открыть дверь",
+            image=self.icons.get("lock_closed", 18, "#ffffff"),
+            compound="left",
+            width=162,
+            height=42,
+            corner_radius=12,
+            fg_color=C_DOOR,
+            hover_color=C_DOOR_HOVER,
+            text_color="#ffffff",
+            font=(FONT_FAMILY, 13, "bold"),
+            command=self.on_open_door,
+        )
+        self.door_btn.pack(side="right", pady=14)
+
+        # Center-right: Audio + Snapshot + Record + Folder
+        self.dock_mid = ctk.CTkFrame(self.dock, fg_color="transparent")
+        self.dock_mid.pack(side="right", padx=6, fill="y")
+
+        self.folder_btn = self._icon_btn(
+            self.dock_mid, "folder", "Открыть папку captures/", self.open_captures_folder, size=36, icon_size=16
+        )
+        self.folder_btn.pack(side="right", padx=2, pady=17)
+
+        self.rec_btn = ctk.CTkButton(
+            self.dock_mid,
+            text="Запись",
+            image=self.icons.get("record", 15, C_LIVE),
+            compound="left",
+            width=84,
+            height=36,
+            corner_radius=10,
+            fg_color=C_CARD,
+            hover_color=C_CARD_HOVER,
+            border_width=1,
+            border_color=C_BORDER,
+            text_color=C_TEXT,
+            font=(FONT_FAMILY, 11, "bold"),
+            command=self.toggle_recording,
+        )
+        self.rec_btn.pack(side="right", padx=3, pady=17)
+        HoverTooltip(self.rec_btn, "Запись видео в MP4 (R)")
+
+        self.shot_btn = self._icon_btn(
+            self.dock_mid, "camera", "Скриншот (S)", self.take_screenshot, size=36, icon_size=17
+        )
+        self.shot_btn.pack(side="right", padx=3, pady=17)
+
+        self.vol_wrap = ctk.CTkFrame(
+            self.dock_mid, fg_color=C_CARD, corner_radius=10, border_width=1, border_color=C_BORDER, height=36
+        )
+        self.vol_wrap.pack(side="right", padx=(0, 4), pady=17)
+        self.vol_wrap.pack_propagate(False)
+
+        self.mute_btn = ctk.CTkButton(
+            self.vol_wrap,
+            text="",
+            image=self.icons.get("volume_on", 16, C_TEXT),
+            width=32,
+            height=30,
+            corner_radius=7,
+            fg_color="transparent",
+            hover_color=C_CARD_HOVER,
+            command=self.toggle_mute,
+        )
+        self.mute_btn.pack(side="left", padx=(3, 0), pady=2)
+
+        self.vol_slider = ctk.CTkSlider(
+            self.vol_wrap,
+            from_=0,
+            to=100,
+            width=74,
+            height=14,
+            button_length=4,
+            fg_color="#252d40",
+            progress_color=C_ARCHIVE,
+            button_color=C_TEXT,
+            button_hover_color="#ffffff",
+            command=self._on_volume_change,
+        )
+        self.vol_slider.set(self.volume)
+        self.vol_slider.pack(side="left", padx=(2, 10), pady=2)
+
+    def _build_sidebar(self) -> None:
+        sb_top = ctk.CTkFrame(self.sidebar, fg_color="transparent", height=52)
+        sb_top.pack(fill="x", padx=14, pady=(10, 4))
+
+        ctk.CTkLabel(sb_top, text="События и медиа", font=(FONT_FAMILY, 14, "bold"), text_color=C_TEXT).pack(
+            side="left"
+        )
+
+        self.refresh_btn = self._icon_btn(
+            sb_top, "refresh", "Обновить список", self.refresh_events_async, size=30, icon_size=14
+        )
+        self.refresh_btn.pack(side="right")
+
+        self.events_count_label = ctk.CTkLabel(
+            sb_top, text="...", font=(FONT_FAMILY, 11), text_color=C_TEXT_MUTED
+        )
+        self.events_count_label.pack(side="right", padx=10)
+
+        # 4-Tab Segmented Bar: Звонки | Пропущ. | Камера | Галерея
+        tabs_wrap = ctk.CTkFrame(self.sidebar, fg_color=C_CARD, corner_radius=9, border_width=1, border_color=C_BORDER)
+        tabs_wrap.pack(fill="x", padx=12, pady=(4, 10))
+
+        self.filter_buttons = {}
+        for key, title in [("all", "Звонки"), ("missed", "Пропущ."), ("camera", "Камера"), ("gallery", "Галерея")]:
+            b = ctk.CTkButton(
+                tabs_wrap,
+                text=title,
+                height=28,
+                corner_radius=7,
+                fg_color=C_ARCHIVE if key == "all" else "transparent",
+                hover_color=C_CARD_HOVER,
+                text_color=C_TEXT if key == "all" else C_TEXT_SUB,
+                font=(FONT_FAMILY, 10, "bold"),
+                command=lambda k=key: self.set_event_filter(k),
+            )
+            b.pack(side="left", fill="x", expand=True, padx=2, pady=2)
+            self.filter_buttons[key] = b
+
+        self.events_scroll = ctk.CTkScrollableFrame(
+            self.sidebar,
+            fg_color="transparent",
+            scrollbar_button_color="#232c40",
+            scrollbar_button_hover_color="#33405c",
+        )
+        self.events_scroll.pack(fill="both", expand=True, padx=8, pady=(0, 6))
+
+        sb_footer = ctk.CTkFrame(self.sidebar, fg_color=C_CARD, corner_radius=0, height=34)
+        sb_footer.pack(side="bottom", fill="x")
+        sb_footer.pack_propagate(False)
+        ctk.CTkFrame(self.sidebar, fg_color=C_BORDER, height=1, corner_radius=0).pack(side="bottom", fill="x")
+
+        self.monitor_status_label = ctk.CTkLabel(
+            sb_footer, text="● Мониторинг звонков активен", font=(FONT_FAMILY, 10), text_color=C_SUCCESS
+        )
+        self.monitor_status_label.pack(side="left", padx=12)
+
+    # ------------------------------------------------------------------ HOTKEYS
+    def _bind_hotkeys(self) -> None:
+        self.root.bind("<space>", lambda e: self.toggle_pause())
+        self.root.bind("<o>", lambda e: self.on_open_door())
+        self.root.bind("<O>", lambda e: self.on_open_door())
+        self.root.bind("<m>", lambda e: self.toggle_mute())
+        self.root.bind("<M>", lambda e: self.toggle_mute())
+        self.root.bind("<z>", lambda e: self.cycle_video_zoom())
+        self.root.bind("<Z>", lambda e: self.cycle_video_zoom())
+        self.root.bind("<s>", lambda e: self.take_screenshot())
+        self.root.bind("<S>", lambda e: self.take_screenshot())
+        self.root.bind("<r>", lambda e: self.toggle_recording())
+        self.root.bind("<R>", lambda e: self.toggle_recording())
+        self.root.bind("<l>", lambda e: self.switch_to_live())
+        self.root.bind("<L>", lambda e: self.switch_to_live())
+        self.root.bind("<p>", lambda e: self.toggle_pip())
+        self.root.bind("<P>", lambda e: self.toggle_pip())
+        self.root.bind("<t>", lambda e: self.toggle_topmost())
+        self.root.bind("<T>", lambda e: self.toggle_topmost())
+        self.root.bind("<e>", lambda e: self.toggle_sidebar())
+        self.root.bind("<E>", lambda e: self.toggle_sidebar())
+        self.root.bind("<f>", lambda e: self.toggle_fullscreen())
+        self.root.bind("<F>", lambda e: self.toggle_fullscreen())
+        self.root.bind("<Left>", lambda e: self.jump_relative(-15))
+        self.root.bind("<Right>", lambda e: self.jump_relative(15))
+        self.root.bind("<Escape>", self._on_escape)
+        self.root.bind("<question>", lambda e: self.show_shortcuts())
+        self.root.bind("<Control-comma>", lambda e: self.open_settings())
+        self.root.bind("<Control-q>", lambda e: self.quit_app())
+        self.root.bind("<Control-Q>", lambda e: self.quit_app())
+
+    def _on_escape(self, _event=None) -> None:
+        if self.is_fullscreen:
+            self.toggle_fullscreen()
+        elif self.is_pip:
+            self.toggle_pip()
+
+    # ------------------------------------------------------------------ DATA & STREAM
+    def _bootstrap_data(self) -> None:
+        info = self.api.get_device_info()
+        self.device_info = info
+        quota_h = max(1, info.quota_seconds // 3600)
+
+        def _apply_info():
+            self.title_label.configure(text=info.name)
+            self.subtitle_label.configure(
+                text=f"Дом.ру • Архив {quota_h}ч • {'HD' if not self.light_stream else 'SD'}"
+            )
+            self.root.title(f"{info.name} — Дом.ру Интерком Pro")
+            self.timeline.max_quota = info.quota_seconds
+
+        self.root.after(0, _apply_info)
+        self._fetch_and_render_events(initial=True)
+
+    def _fetch_timeline_preview_async(self, bucket_ts: int, callback: Callable[[int, Optional[bytes]], None]) -> None:
+        def _worker():
+            data = self._get_cached_or_fetch_snapshot(bucket_ts, save_disk=False)
+            if self.running:
+                self.root.after(0, lambda: callback(bucket_ts, data))
+
+        self.preview_executor.submit(_worker)
+
+    def switch_to_live(self) -> None:
+        if self.is_sleeping or not is_config_ready(self.cfg):
+            return
+        self.is_live = True
+        self.is_paused = False
+        self.archive_speed = 1.0
+        self.archive_ts = int(time.time())
+        self._update_mode_ui()
+        self._start_stream_async(timestamp=None, speed=-1.0)
+
+    def seek_archive(self, ts: int) -> None:
+        if not is_config_ready(self.cfg):
+            return
+        now = int(time.time())
+        min_ts = now - self.device_info.quota_seconds + 60
+        ts = max(min_ts, min(now - 5, int(ts)))
+        self.is_live = False
+        self.is_paused = False
+        self.archive_ts = ts
+        self._update_mode_ui()
+        self._start_stream_async(timestamp=ts, speed=self.archive_speed)
+
+    def _on_timeline_seek(self, ts: Optional[int]) -> None:
+        if ts is None:
+            self.switch_to_live()
+        else:
+            self.seek_archive(ts)
+
+    def jump_relative(self, delta_seconds: int) -> None:
+        base_ts = int(time.time()) if self.is_live else self.archive_ts
+        target = base_ts + delta_seconds
+        if target >= int(time.time()) - 10:
+            self.switch_to_live()
+        else:
+            self.seek_archive(target)
+
+    def _start_stream_async(self, timestamp: Optional[int], speed: float) -> None:
+        self.stream_gen += 1
+        my_gen = self.stream_gen
+        self._set_status_pill("connecting", "ПОДКЛЮЧЕНИЕ...")
+
+        def _worker():
+            url, err = self.api.get_stream_url(
+                timestamp=timestamp, light_stream=self.light_stream, speed=speed
+            )
+            if not self.running or self.is_sleeping or my_gen != self.stream_gen:
+                return
+            if not url:
+                self.root.after(0, lambda: self._set_status_pill("error", f"ОШИБКА: {err or 'поток'}"))
+                return
+
+            self.current_rtsp_url = url
+            with self.stream_lock:
+                if not self.running or self.is_sleeping or my_gen != self.stream_gen:
+                    return
+                media = self.vlc_instance.media_new(url)
+                self.player.set_media(media)
+                self.player.play()
+                self.player.audio_set_mute(self.is_muted)
+                self.player.audio_set_volume(self.volume)
+                self.last_stream_connected = True
+
+            self.root.after(0, self._update_mode_ui)
+            if self.video_zoom > 1.0:
+                self.root.after(900, self._apply_video_zoom)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _stream_watchdog_loop(self) -> None:
+        while self.running:
+            time.sleep(4.0)
+            if not self.running or self.is_sleeping or self.is_paused or not self.is_live:
+                continue
+            if not is_config_ready(self.cfg):
+                continue
+            try:
+                state = self.player.get_state()
+                if state in (vlc.State.Ended, vlc.State.Error, vlc.State.Stopped) and self.last_stream_connected:
+                    self.last_stream_connected = False
+                    self.root.after(0, lambda: self._start_stream_async(timestamp=None, speed=-1.0))
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------------ EVENTS, GALLERY & CLIPS
+    def refresh_events_async(self) -> None:
+        if self.active_filter == "gallery":
+            self._render_events_list()
+            return
+        if not is_config_ready(self.cfg):
+            return
+        threading.Thread(target=lambda: self._fetch_and_render_events(initial=False), daemon=True).start()
+
+    def _fetch_and_render_events(self, initial: bool = False) -> None:
+        calls = self.api.get_call_events(include_notifications=False)
+        cams = self.api.get_camera_events()
+        self.call_events = calls
+        self.cam_events = cams
+        if calls and self.last_seen_event_id is None:
+            self.last_seen_event_id = calls[0].id
+        self.root.after(0, self._render_events_list)
+        self.root.after(0, lambda: self.timeline.set_events(calls, cams))
+
+    def _is_dnd_now(self) -> bool:
+        if not self.cfg.get("dnd_enabled", False):
+            return False
+        hour = datetime.datetime.now().hour
+        start = int(self.cfg.get("dnd_start_hour", 23))
+        end = int(self.cfg.get("dnd_end_hour", 8))
+        if start <= end:
+            return start <= hour < end
+        return hour >= start or hour < end
+
+    def _event_monitor_loop(self) -> None:
+        while self.running:
+            interval = max(3, int(self.cfg.get("poll_interval_sec", 5)))
+            time.sleep(interval)
+            if not self.running or not is_config_ready(self.cfg):
+                continue
+            try:
+                calls = self.api.get_call_events(include_notifications=False)
+                if not calls:
+                    continue
+                newest = calls[0]
+                if self.last_seen_event_id is None:
+                    self.last_seen_event_id = newest.id
+                    continue
+                if newest.id != self.last_seen_event_id:
+                    self.last_seen_event_id = newest.id
+                    self.call_events = calls
+                    self.root.after(0, lambda ev=newest: self._on_new_incoming_call(ev))
+            except Exception:
+                pass
+
+    def _on_new_incoming_call(self, ev: CallEvent) -> None:
+        self._render_events_list()
+        self.timeline.set_events(self.call_events, self.cam_events)
+        dnd = self._is_dnd_now()
+
+        if not dnd:
+            if self.cfg.get("sound_on_call", True) and winsound:
+                try:
+                    winsound.MessageBeep(winsound.MB_ICONEXCLAMATION)
+                except Exception:
+                    pass
+            if self.cfg.get("toast_on_call", True):
+                send_windows_toast(
+                    f"Звонок в домофон • {self.device_info.name}",
+                    f"{fmt_human_time(ev.timestamp)} — открываю видео",
+                )
+            # Wake up from tray smart sleep automatically!
+            if self.is_sleeping:
+                self.restore_from_tray()
+            else:
+                try:
+                    self.root.deiconify()
+                    self.root.lift()
+                except Exception:
+                    pass
+
+        self.call_banner_text.configure(text=f"Звонок в домофон! ({fmt_short_time(ev.timestamp)})")
+        if not self.call_banner.winfo_ismapped() and not self.is_pip:
+            self.call_banner.pack(side="top", fill="x", padx=12, pady=(10, 0), before=self.video_outer)
+
+        # Courier mode auto-open (works even in tray!)
+        if self.courier_until and time.time() < self.courier_until:
+            self.courier_until = None
+            self._update_courier_ui()
+            self.show_toast("Режим курьера: автоматически открываю дверь!", accent=C_AMBER)
+            self._execute_open_door()
+
+    def _hide_call_banner(self) -> None:
+        if self.call_banner.winfo_ismapped():
+            self.call_banner.pack_forget()
+
+    def _open_gallery_tab(self) -> None:
+        if not self.sidebar_visible and not self.is_pip:
+            self.toggle_sidebar()
+        self.set_event_filter("gallery")
+
+    def set_event_filter(self, key: str) -> None:
+        self.active_filter = key
+        self.visible_limit = 20
+        for k, btn in self.filter_buttons.items():
+            btn.configure(
+                fg_color=C_ARCHIVE if k == key else "transparent",
+                text_color=C_TEXT if k == key else C_TEXT_SUB,
+            )
+        self._render_events_list()
+
+    def _render_events_list(self) -> None:
+        for child in self.events_scroll.winfo_children():
+            child.destroy()
+        self._thumb_refs.clear()
+
+        if self.active_filter == "gallery":
+            self._render_gallery_list()
+            return
+
+        if self.active_filter == "camera":
+            items = self.cam_events
+            self.events_count_label.configure(text=f"{len(items)} интерв.")
+            shown = items[: self.visible_limit]
+            if not shown:
+                ctk.CTkLabel(
+                    self.events_scroll, text="Нет событий камеры", text_color=C_TEXT_MUTED, font=(FONT_FAMILY, 12)
+                ).pack(pady=24)
+                return
+            for ce in shown:
+                self._create_cam_event_card(ce)
+        else:
+            items = [e for e in self.call_events if e.is_missed] if self.active_filter == "missed" else self.call_events
+            missed_total = sum(1 for e in self.call_events if e.is_missed)
+            self.events_count_label.configure(text=f"{len(self.call_events)} • проп: {missed_total}")
+            shown = items[: self.visible_limit]
+            if not shown:
+                ctk.CTkLabel(
+                    self.events_scroll, text="Событий пока нет", text_color=C_TEXT_MUTED, font=(FONT_FAMILY, 12)
+                ).pack(pady=24)
+                return
+            for ev in shown:
+                self._create_call_event_card(ev)
+
+        if len(items) > self.visible_limit:
+            ctk.CTkButton(
+                self.events_scroll,
+                text=f"Показать ещё ({len(items) - self.visible_limit})",
+                height=32,
+                corner_radius=8,
+                fg_color=C_CARD,
+                hover_color=C_CARD_HOVER,
+                border_width=1,
+                border_color=C_BORDER,
+                text_color=C_TEXT_SUB,
+                font=(FONT_FAMILY, 11, "bold"),
+                command=self._load_more_events,
+            ).pack(fill="x", padx=6, pady=8)
+
+    def _load_more_events(self) -> None:
+        self.visible_limit += 20
+        self._render_events_list()
+
+    def _create_call_event_card(self, ev: CallEvent) -> None:
+        in_archive = (int(time.time()) - ev.timestamp) <= self.device_info.quota_seconds
+
+        card = ctk.CTkFrame(
+            self.events_scroll, fg_color=C_CARD, corner_radius=12, border_width=1, border_color=C_BORDER
+        )
+        card.pack(fill="x", padx=3, pady=4)
+
+        inner = ctk.CTkFrame(card, fg_color="transparent")
+        inner.pack(fill="x", padx=8, pady=8)
+
+        thumb_lbl = ctk.CTkLabel(
+            inner, text="", image=self._placeholder_thumb, width=90, height=56, cursor="hand2"
+        )
+        thumb_lbl.pack(side="left", padx=(0, 8))
+        thumb_lbl.bind("<Button-1>", lambda _e: self._open_event_snapshot_modal(ev))
+        HoverTooltip(thumb_lbl, "Открыть фото с зумом")
+
+        info = ctk.CTkFrame(inner, fg_color="transparent")
+        info.pack(side="left", fill="both", expand=True)
+
+        top_row = ctk.CTkFrame(info, fg_color="transparent")
+        top_row.pack(fill="x")
+
+        badge_bg = "#35131f" if ev.is_missed else C_SUCCESS_BG
+        badge_fg = "#fb7185" if ev.is_missed else "#34d399"
+        badge_txt = "Пропущен" if ev.is_missed else "Принят"
+
+        ctk.CTkLabel(
+            top_row, text=badge_txt, fg_color=badge_bg, text_color=badge_fg,
+            corner_radius=6, font=(FONT_FAMILY, 10, "bold"), padx=7, pady=1,
+        ).pack(side="left")
+
+        ctk.CTkLabel(
+            info, text=fmt_human_time(ev.timestamp), font=(FONT_FAMILY, 11, "bold"), text_color=C_TEXT, anchor="w"
+        ).pack(fill="x", pady=(3, 5))
+
+        # Separated explicit buttons: [Фото] | [Видео] | [MP4]
+        actions_row = ctk.CTkFrame(info, fg_color="transparent")
+        actions_row.pack(fill="x")
+
+        photo_btn = ctk.CTkButton(
+            actions_row,
+            text="Фото",
+            image=self.icons.get("camera", 12, C_TEXT),
+            compound="left",
+            width=66,
+            height=25,
+            corner_radius=7,
+            fg_color=C_CARD_HOVER,
+            hover_color="#2a344d",
+            border_width=1,
+            border_color=C_BORDER,
+            text_color=C_TEXT,
+            font=(FONT_FAMILY, 10, "bold"),
+            command=lambda: self._open_event_snapshot_modal(ev),
+        )
+        photo_btn.pack(side="left", padx=(0, 4))
+        HoverTooltip(photo_btn, "Открыть снимок звонящего")
+
+        if in_archive:
+            def _play_video():
+                self.seek_archive(ev.timestamp - 5)
+                self.show_toast(f"Видео звонка ({fmt_human_time(ev.timestamp)})", accent=C_ARCHIVE)
+
+            video_btn = ctk.CTkButton(
+                actions_row,
+                text="Видео",
+                image=self.icons.get("play", 10, "#93c5fd"),
+                compound="left",
+                width=68,
+                height=25,
+                corner_radius=7,
+                fg_color=C_ARCHIVE_BG,
+                hover_color="#1b3566",
+                border_width=1,
+                border_color=C_ARCHIVE,
+                text_color="#93c5fd",
+                font=(FONT_FAMILY, 10, "bold"),
+                command=_play_video,
+            )
+            video_btn.pack(side="left", padx=(0, 4))
+            HoverTooltip(video_btn, "Смотреть запись в архиве (-5 сек)")
+
+            is_exp = ev.timestamp in self._exporting_clips
+            dl_btn = ctk.CTkButton(
+                actions_row,
+                text="..." if is_exp else "MP4",
+                image=self.icons.get("download", 12, C_TEXT_SUB),
+                compound="left",
+                width=58,
+                height=25,
+                corner_radius=7,
+                fg_color=C_CARD_HOVER,
+                hover_color="#2a344d",
+                border_width=1,
+                border_color=C_BORDER,
+                text_color=C_TEXT_SUB,
+                font=(FONT_FAMILY, 10, "bold"),
+            )
+            dl_btn.configure(command=lambda ts=ev.timestamp, b=dl_btn: self._export_event_clip(ts - 10, 60, b))
+            dl_btn.pack(side="left")
+            HoverTooltip(dl_btn, "Скачать 1-минутный MP4 клип в Галерею")
+        else:
+            no_vid = ctk.CTkButton(
+                actions_row,
+                text="Нет видео",
+                width=82,
+                height=25,
+                corner_radius=7,
+                fg_color=C_TRACK,
+                hover_color=C_TRACK,
+                border_width=1,
+                border_color="#1d2333",
+                text_color=C_TEXT_MUTED,
+                font=(FONT_FAMILY, 10),
+                state="disabled",
+            )
+            no_vid.pack(side="left")
+            HoverTooltip(no_vid, "Видеоархив хранится 72 часа (доступно только фото)")
+
+        self.thumb_executor.submit(self._load_thumbnail_worker, ev.timestamp, thumb_lbl, (90, 56))
+
+    def _create_cam_event_card(self, ce: CameraEvent) -> None:
+        in_archive = (int(time.time()) - ce.timestamp) <= self.device_info.quota_seconds
+        card = ctk.CTkFrame(
+            self.events_scroll, fg_color=C_CARD, corner_radius=10, border_width=1, border_color=C_BORDER
+        )
+        card.pack(fill="x", padx=3, pady=3)
+
+        top = ctk.CTkFrame(card, fg_color="transparent")
+        top.pack(fill="x", padx=10, pady=(8, 4))
+
+        mins = max(1, ce.duration // 60)
+        ctk.CTkLabel(
+            top, text=fmt_human_time(ce.timestamp), font=(FONT_FAMILY, 12, "bold"), text_color=C_TEXT, anchor="w"
+        ).pack(side="left")
+        ctk.CTkLabel(
+            top, text=f"{mins} мин" if ce.duration >= 60 else f"{ce.duration} сек",
+            fg_color=C_TRACK, text_color=C_TEXT_SUB, corner_radius=6, font=(FONT_FAMILY, 10, "bold"), padx=7, pady=1,
+        ).pack(side="right")
+
+        actions_row = ctk.CTkFrame(card, fg_color="transparent")
+        actions_row.pack(fill="x", padx=10, pady=(2, 8))
+
+        ctk.CTkButton(
+            actions_row,
+            text="Фото",
+            image=self.icons.get("camera", 12, C_TEXT),
+            compound="left",
+            width=72,
+            height=26,
+            corner_radius=7,
+            fg_color=C_CARD_HOVER,
+            hover_color="#2a344d",
+            border_width=1,
+            border_color=C_BORDER,
+            text_color=C_TEXT,
+            font=(FONT_FAMILY, 10, "bold"),
+            command=lambda: self._open_timestamp_snapshot_modal(ce.timestamp, "Событие камеры"),
+        ).pack(side="left", padx=(0, 6))
+
+        if in_archive:
+            ctk.CTkButton(
+                actions_row,
+                text="Видео",
+                image=self.icons.get("play", 10, "#93c5fd"),
+                compound="left",
+                width=76,
+                height=26,
+                corner_radius=7,
+                fg_color=C_ARCHIVE_BG,
+                hover_color="#1b3566",
+                border_width=1,
+                border_color=C_ARCHIVE,
+                text_color="#93c5fd",
+                font=(FONT_FAMILY, 10, "bold"),
+                command=lambda: self.seek_archive(ce.timestamp),
+            ).pack(side="left", padx=(0, 6))
+
+            dl_btn = ctk.CTkButton(
+                actions_row,
+                text="Скачать MP4",
+                image=self.icons.get("download", 12, C_TEXT_SUB),
+                compound="left",
+                width=102,
+                height=26,
+                corner_radius=7,
+                fg_color=C_CARD_HOVER,
+                hover_color="#2a344d",
+                border_width=1,
+                border_color=C_BORDER,
+                text_color=C_TEXT_SUB,
+                font=(FONT_FAMILY, 10, "bold"),
+            )
+            dl_btn.configure(command=lambda ts=ce.timestamp, b=dl_btn: self._export_event_clip(ts, 60, b))
+            dl_btn.pack(side="left")
+        else:
+            no_vid = ctk.CTkButton(
+                actions_row, text="Нет видео", width=84, height=26, corner_radius=7,
+                fg_color=C_TRACK, hover_color=C_TRACK, border_width=1, border_color="#1d2333",
+                text_color=C_TEXT_MUTED, font=(FONT_FAMILY, 10), state="disabled",
+            )
+            no_vid.pack(side="left")
+
+    def _export_event_clip(self, start_ts: int, duration_sec: int, btn_widget: ctk.CTkButton) -> None:
+        if start_ts in self._exporting_clips:
+            return
+        self._exporting_clips.add(start_ts)
+        try:
+            btn_widget.configure(text="⏳...", state="disabled")
+        except Exception:
+            pass
+        self.show_toast(f"Скачиваю {duration_sec}с клип из архива в фоне...", accent=C_ARCHIVE)
+
+        def _worker():
+            ok = False
+            out_path = ""
+            try:
+                url, err = self.api.get_stream_url(timestamp=start_ts, light_stream=False, speed=1.0)
+                if not url:
+                    self.root.after(0, lambda: self.show_toast(f"Ошибка потока: {err}", accent=C_DOOR))
+                    return
+                dt = datetime.datetime.fromtimestamp(start_ts)
+                fname = f"clip_{dt.strftime('%Y%m%d_%H%M%S')}.mp4"
+                out_path = os.path.join(self.videos_dir, fname)
+                cmd = [
+                    "ffmpeg", "-y",
+                    "-rtsp_transport", "tcp",
+                    "-i", url,
+                    "-t", str(duration_sec),
+                    "-c", "copy",
+                    "-movflags", "+faststart",
+                    out_path,
+                ]
+                creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                proc = subprocess.run(
+                    cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    timeout=duration_sec + 35, creationflags=creationflags,
+                )
+                ok = proc.returncode == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 2048
+            except Exception as e:
+                self.root.after(0, lambda err=e: self.show_toast(f"Ошибка ffmpeg: {err}", accent=C_DOOR))
+            finally:
+                self._exporting_clips.discard(start_ts)
+
+            def _done():
+                try:
+                    if btn_widget.winfo_exists():
+                        if ok:
+                            btn_widget.configure(text="✓ MP4", text_color=C_SUCCESS, state="normal")
+                        else:
+                            btn_widget.configure(text="MP4", state="normal")
+                except Exception:
+                    pass
+                if ok:
+                    self.show_toast(f"Клип сохранён: {os.path.basename(out_path)}", accent=C_SUCCESS, show_folder=True)
+                    if self.active_filter == "gallery":
+                        self._render_events_list()
+                else:
+                    self.show_toast("Не удалось скачать клип из архива", accent=C_DOOR)
+
+            if self.running:
+                self.root.after(0, _done)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    # ------------------------------------------------------------------ BUILT-IN GALLERY
+    def _render_gallery_list(self) -> None:
+        files: List[Tuple[float, str, str]] = []  # (mtime, kind, full_path)
+        for kind, folder, exts in [
+            ("photo", self.shots_dir, (".jpg", ".jpeg", ".png")),
+            ("video", self.videos_dir, (".mp4", ".mkv", ".avi")),
+        ]:
+            if not os.path.isdir(folder):
+                continue
+            for name in os.listdir(folder):
+                if name.lower().endswith(exts):
+                    fp = os.path.join(folder, name)
+                    try:
+                        files.append((os.path.getmtime(fp), kind, fp))
+                    except OSError:
+                        pass
+
+        files.sort(key=lambda x: x[0], reverse=True)
+        self.events_count_label.configure(text=f"{len(files)} файл.")
+
+        if not files:
+            ctk.CTkLabel(
+                self.events_scroll,
+                text="Галерея пуста.\nДелайте скриншоты (S), записывайте (R)\nили скачивайте клипы из событий!",
+                text_color=C_TEXT_MUTED,
+                font=(FONT_FAMILY, 11),
+                justify="center",
+            ).pack(pady=32)
+            return
+
+        for mtime, kind, fp in files[: self.visible_limit]:
+            self._create_gallery_card(mtime, kind, fp)
+
+        if len(files) > self.visible_limit:
+            ctk.CTkButton(
+                self.events_scroll,
+                text=f"Показать ещё ({len(files) - self.visible_limit})",
+                height=30, corner_radius=8, fg_color=C_CARD, hover_color=C_CARD_HOVER,
+                border_width=1, border_color=C_BORDER, text_color=C_TEXT_SUB,
+                font=(FONT_FAMILY, 11, "bold"), command=self._load_more_events,
+            ).pack(fill="x", padx=6, pady=8)
+
+    def _create_gallery_card(self, mtime: float, kind: str, full_path: str) -> None:
+        card = ctk.CTkFrame(
+            self.events_scroll, fg_color=C_CARD, corner_radius=12, border_width=1, border_color=C_BORDER
+        )
+        card.pack(fill="x", padx=3, pady=4)
+
+        inner = ctk.CTkFrame(card, fg_color="transparent")
+        inner.pack(fill="x", padx=8, pady=8)
+
+        if kind == "photo":
+            thumb = self._placeholder_thumb
+            try:
+                with open(full_path, "rb") as f:
+                    thumb = make_rounded_thumbnail(f.read(), size=(84, 54), radius=8)
+                    self._thumb_refs.append(thumb)
+            except Exception:
+                pass
+            lbl = ctk.CTkLabel(inner, text="", image=thumb, width=84, height=54, cursor="hand2")
+            lbl.pack(side="left", padx=(0, 8))
+            lbl.bind("<Button-1>", lambda _e, p=full_path: self._open_gallery_file(kind, p))
+        else:
+            badge = ctk.CTkFrame(
+                inner, fg_color=C_ARCHIVE_BG, corner_radius=8, border_width=1, border_color=C_ARCHIVE,
+                width=84, height=54, cursor="hand2",
+            )
+            badge.pack(side="left", padx=(0, 8))
+            badge.pack_propagate(False)
+            fl = ctk.CTkLabel(badge, text=" MP4", image=self.icons.get("film", 16, "#93c5fd"), compound="left",
+                              font=(FONT_FAMILY, 11, "bold"), text_color="#93c5fd")
+            fl.pack(expand=True)
+            badge.bind("<Button-1>", lambda _e, p=full_path: self._open_gallery_file(kind, p))
+            fl.bind("<Button-1>", lambda _e, p=full_path: self._open_gallery_file(kind, p))
+
+        info = ctk.CTkFrame(inner, fg_color="transparent")
+        info.pack(side="left", fill="both", expand=True)
+
+        fsize = fmt_file_size(os.path.getsize(full_path)) if os.path.exists(full_path) else ""
+        ctk.CTkLabel(
+            info, text=fmt_human_time(int(mtime)), font=(FONT_FAMILY, 11, "bold"), text_color=C_TEXT, anchor="w"
+        ).pack(fill="x")
+        ctk.CTkLabel(
+            info, text=f"{'Фото' if kind == 'photo' else 'Видео MP4'} • {fsize}",
+            font=(FONT_FAMILY, 10), text_color=C_TEXT_MUTED, anchor="w",
+        ).pack(fill="x", pady=(1, 5))
+
+        row = ctk.CTkFrame(info, fg_color="transparent")
+        row.pack(fill="x")
+
+        ctk.CTkButton(
+            row, text="Открыть", width=76, height=24, corner_radius=6,
+            fg_color=C_ARCHIVE_BG if kind == "video" else C_CARD_HOVER,
+            hover_color="#1b3566" if kind == "video" else "#2a344d",
+            border_width=1, border_color=C_ARCHIVE if kind == "video" else C_BORDER,
+            text_color="#93c5fd" if kind == "video" else C_TEXT,
+            font=(FONT_FAMILY, 10, "bold"),
+            command=lambda k=kind, p=full_path: self._open_gallery_file(k, p),
+        ).pack(side="left", padx=(0, 4))
+
+        ctk.CTkButton(
+            row, text="", image=self.icons.get("folder", 12, C_TEXT_SUB), width=28, height=24, corner_radius=6,
+            fg_color=C_CARD_HOVER, hover_color="#2a344d", border_width=1, border_color=C_BORDER,
+            command=lambda p=full_path: self._reveal_in_explorer(p),
+        ).pack(side="left", padx=(0, 4))
+
+        ctk.CTkButton(
+            row, text="", image=self.icons.get("trash", 12, "#fb7185"), width=28, height=24, corner_radius=6,
+            fg_color="#2a141c", hover_color="#451926", border_width=1, border_color="#4c1d2d",
+            command=lambda p=full_path: self._delete_gallery_file(p),
+        ).pack(side="left")
+
+    def _open_gallery_file(self, kind: str, full_path: str) -> None:
+        if not os.path.exists(full_path):
+            self._render_events_list()
+            return
+        if kind == "photo":
+            try:
+                with open(full_path, "rb") as f:
+                    data = f.read()
+                SnapshotModal(
+                    self.root,
+                    jpeg_bytes=data,
+                    title_text=os.path.basename(full_path),
+                    subtitle_text=fmt_human_time(int(os.path.getmtime(full_path))),
+                    on_save=None,
+                    on_jump_archive=None,
+                )
+            except Exception as e:
+                self.show_toast(f"Не удалось открыть фото: {e}", accent=C_DOOR)
+        else:
+            try:
+                os.startfile(full_path)
+            except Exception as e:
+                self.show_toast(f"Не удалось открыть видео: {e}", accent=C_DOOR)
+
+    def _reveal_in_explorer(self, full_path: str) -> None:
+        try:
+            subprocess.Popen(["explorer", "/select,", os.path.normpath(full_path)])
+        except Exception:
+            self.open_captures_folder()
+
+    def _delete_gallery_file(self, full_path: str) -> None:
+        try:
+            os.remove(full_path)
+            self.show_toast(f"Удалено: {os.path.basename(full_path)}", accent=C_TEXT_SUB)
+        except Exception as e:
+            self.show_toast(f"Ошибка удаления: {e}", accent=C_DOOR)
+        self._render_events_list()
+
+    # ------------------------------------------------------------------ SNAPSHOTS
+    def _get_cached_or_fetch_snapshot(self, ts: int, save_disk: bool = True) -> Optional[bytes]:
+        cache_path = os.path.join(self.thumb_cache_dir, f"{ts}.jpg")
+        if os.path.exists(cache_path):
+            try:
+                with open(cache_path, "rb") as f:
+                    data = f.read()
+                if len(data) > 500:
+                    return data
+            except Exception:
+                pass
+        data = self.api.get_snapshot(timestamp=ts)
+        if data and save_disk:
+            try:
+                with open(cache_path, "wb") as f:
+                    f.write(data)
+            except Exception:
+                pass
+        return data
+
+    def _load_thumbnail_worker(self, ts: int, label_widget: ctk.CTkLabel, size: Tuple[int, int] = (90, 56)) -> None:
+        data = self._get_cached_or_fetch_snapshot(ts)
+        if not data or not self.running:
+            return
+        try:
+            thumb = make_rounded_thumbnail(data, size=size, radius=8)
+        except Exception:
+            return
+
+        def _apply():
+            try:
+                if label_widget.winfo_exists():
+                    self._thumb_refs.append(thumb)
+                    label_widget.configure(image=thumb)
+            except Exception:
+                pass
+
+        self.root.after(0, _apply)
+
+    def _open_event_snapshot_modal(self, ev: CallEvent) -> None:
+        title = "Пропущенный звонок" if ev.is_missed else "Принятый звонок"
+        self._open_timestamp_snapshot_modal(ev.timestamp, title, jump_offset=-5)
+
+    def _open_timestamp_snapshot_modal(self, ts: int, title: str, jump_offset: int = 0) -> None:
+        self.show_toast("Загружаю снимок...", accent=C_ARCHIVE)
+
+        def _worker():
+            data = self._get_cached_or_fetch_snapshot(ts)
+            if not data:
+                self.root.after(0, lambda: self.show_toast("Снимок недоступен для этого события", accent=C_AMBER))
+                return
+            in_archive = (int(time.time()) - ts) <= self.device_info.quota_seconds
+            jump_cb = (lambda: self.seek_archive(ts + jump_offset)) if in_archive else None
+
+            def _open():
+                SnapshotModal(
+                    self.root,
+                    jpeg_bytes=data,
+                    title_text=title,
+                    subtitle_text=fmt_human_time(ts),
+                    on_save=lambda b: self._save_jpeg_bytes(b, prefix=f"snap_{ts}"),
+                    on_jump_archive=jump_cb,
+                )
+
+            self.root.after(0, _open)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    # ------------------------------------------------------------------ CONTROLS & DOOR
+    def on_open_door(self) -> None:
+        if self.door_busy or not is_config_ready(self.cfg):
+            return
+
+        # Optional 2-click safety confirmation
+        if self.cfg.get("confirm_open", False):
+            now = time.time()
+            if self._confirm_until is None or now > self._confirm_until:
+                self._confirm_until = now + 3.0
+                self.door_btn.configure(
+                    text="Точно открыть?",
+                    fg_color=C_AMBER,
+                    hover_color="#d97706",
+                    text_color="#090b10",
+                )
+                self.root.after(3100, self._expire_confirm_door)
+                return
+            self._confirm_until = None
+
+        self._execute_open_door()
+
+    def _expire_confirm_door(self) -> None:
+        if self._confirm_until and time.time() >= self._confirm_until and not self.door_busy:
+            self._confirm_until = None
+            self.door_btn.configure(
+                text="Открыть" if self.is_pip else "Открыть дверь",
+                fg_color=C_DOOR,
+                hover_color=C_DOOR_HOVER,
+                text_color="#ffffff",
+            )
+
+    def _execute_open_door(self) -> None:
+        self.door_busy = True
+        self._hide_call_banner()
+        self.door_btn.configure(
+            text="Открываю...",
+            image=self.icons.get("lock_open", 18, "#ffffff"),
+            fg_color=C_SUCCESS,
+            hover_color=C_SUCCESS_HOVER,
+            text_color="#ffffff",
+        )
+
+        def _worker():
+            ok, msg = self.api.open_door()
+            if ok:
+                self.root.after(0, lambda: self.show_toast("Дверь подъезда открыта!", accent=C_SUCCESS))
+                for sec in (3, 2, 1):
+                    if not self.running:
+                        return
+                    self.root.after(0, lambda s=sec: self.door_btn.configure(text=f"Открыта ({s}с)"))
+                    time.sleep(1.0)
+            else:
+                self.root.after(0, lambda: self.show_toast(msg, accent=C_DOOR))
+                time.sleep(1.8)
+
+            def _reset():
+                self.door_busy = False
+                self.door_btn.configure(
+                    text="Открыть" if self.is_pip else "Открыть дверь",
+                    image=self.icons.get("lock_closed", 18, "#ffffff"),
+                    fg_color=C_DOOR,
+                    hover_color=C_DOOR_HOVER,
+                    text_color="#ffffff",
+                )
+
+            if self.running:
+                self.root.after(0, _reset)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def toggle_mute(self) -> None:
+        self.is_muted = not self.is_muted
+        self.player.audio_set_mute(self.is_muted)
+        self.mute_btn.configure(
+            image=self.icons.get("volume_off" if self.is_muted else "volume_on", 16, C_DOOR if self.is_muted else C_TEXT)
+        )
+
+    def _on_volume_change(self, val: float) -> None:
+        self.volume = int(round(val))
+        if self.is_muted and self.volume > 0:
+            self.is_muted = False
+            self.player.audio_set_mute(False)
+            self.mute_btn.configure(image=self.icons.get("volume_on", 16, C_TEXT))
+        self.player.audio_set_volume(self.volume)
+
+    def toggle_pause(self) -> None:
+        self.is_paused = not self.is_paused
+        self.player.set_pause(1 if self.is_paused else 0)
+        self.play_btn.configure(image=self.icons.get("play" if self.is_paused else "pause", 16, C_TEXT))
+
+    def cycle_speed(self) -> None:
+        speeds = [1.0, 2.0, 4.0]
+        idx = (speeds.index(self.archive_speed) + 1) % len(speeds) if self.archive_speed in speeds else 0
+        self.archive_speed = speeds[idx]
+        lbl = f"{int(self.archive_speed)}x"
+        self.speed_btn.configure(
+            text=lbl,
+            text_color="#93c5fd" if self.archive_speed > 1.0 else C_TEXT_SUB,
+            border_color=C_ARCHIVE if self.archive_speed > 1.0 else C_BORDER,
+        )
+        if not self.is_live:
+            self._start_stream_async(timestamp=self.archive_ts, speed=self.archive_speed)
+        else:
+            self.show_toast(f"Скорость {lbl} применится при просмотре архива", accent=C_ARCHIVE)
+
+    def cycle_video_zoom(self) -> None:
+        levels = [1.0, 1.5, 2.0]
+        idx = (levels.index(self.video_zoom) + 1) % len(levels) if self.video_zoom in levels else 0
+        self.video_zoom = levels[idx]
+        self._apply_video_zoom()
+
+    def _apply_video_zoom(self) -> None:
+        lbl = f"{self.video_zoom:g}x"
+        active = self.video_zoom > 1.0
+        self.vzoom_btn.configure(
+            text=lbl,
+            fg_color=C_ARCHIVE_BG if active else C_CARD,
+            border_color=C_ARCHIVE if active else C_BORDER,
+            text_color="#93c5fd" if active else C_TEXT_SUB,
+            image=self.icons.get("zoom", 13, "#93c5fd" if active else C_TEXT_SUB),
+        )
+        try:
+            if not active:
+                self.player.video_set_crop_geometry(None)
+            else:
+                w, h = self.player.video_get_size(0)
+                if not w or not h:
+                    w, h = 1920, 1080
+                cw = max(160, int(w / self.video_zoom))
+                ch = max(90, int(h / self.video_zoom))
+                cx = (w - cw) // 2
+                cy = (h - ch) // 2
+                self.player.video_set_crop_geometry(f"{cw}x{ch}+{cx}+{cy}")
+        except Exception:
+            pass
+
+    def toggle_quality(self) -> None:
+        self.light_stream = not self.light_stream
+        self.cfg["light_stream"] = self.light_stream
+        try:
+            save_config(self.cfg)
+        except Exception:
+            pass
+        is_hd = not self.light_stream
+        self.quality_btn.configure(
+            text="HD" if is_hd else "SD",
+            fg_color=C_ARCHIVE_BG if is_hd else C_CARD,
+            border_color=C_ARCHIVE if is_hd else C_BORDER,
+            text_color="#93c5fd" if is_hd else C_TEXT_SUB,
+        )
+        quota_h = max(1, self.device_info.quota_seconds // 3600)
+        self.subtitle_label.configure(text=f"Дом.ру • Архив {quota_h}ч • {'HD' if is_hd else 'SD'}")
+        self.show_toast(f"Переключение на {'HD (высокое)' if is_hd else 'SD (быстрый поток)'}...", accent=C_ARCHIVE)
+        if self.is_live:
+            self._start_stream_async(timestamp=None, speed=-1.0)
+        else:
+            self._start_stream_async(timestamp=self.archive_ts, speed=self.archive_speed)
+
+    def toggle_courier_mode(self) -> None:
+        if self.courier_until and time.time() < self.courier_until:
+            self.courier_until = None
+            self.show_toast("Режим курьера выключен", accent=C_TEXT_SUB)
+        else:
+            mins = int(self.cfg.get("courier_mode_minutes", 15))
+            self.courier_until = time.time() + mins * 60
+            self.show_toast(
+                f"Режим курьера включён на {mins} мин: следующий звонок откроет дверь автоматически",
+                accent=C_AMBER,
+            )
+        self._update_courier_ui()
+
+    def _update_courier_ui(self) -> None:
+        active = self.courier_until is not None and time.time() < self.courier_until
+        if active:
+            rem = int(self.courier_until - time.time())
+            mm, ss = divmod(max(0, rem), 60)
+            self.courier_btn.configure(
+                text=f"{mm:02d}:{ss:02d}",
+                image=self.icons.get("courier", 15, C_AMBER),
+                fg_color=C_AMBER_BG,
+                border_color=C_AMBER,
+                text_color=C_AMBER,
+            )
+        else:
+            self.courier_until = None
+            self.courier_btn.configure(
+                text="Курьер",
+                image=self.icons.get("courier", 15, C_TEXT_SUB),
+                fg_color=C_CARD,
+                border_color=C_BORDER,
+                text_color=C_TEXT_SUB,
+            )
+
+    def _set_timeline_zoom(self, hours: int) -> None:
+        self.timeline.set_window_hours(hours)
+        for h, btn in self.zoom_buttons.items():
+            btn.configure(
+                fg_color=C_ARCHIVE if h == hours else "transparent",
+                text_color=C_TEXT if h == hours else C_TEXT_SUB,
+            )
+
+    # ------------------------------------------------------------------ CAPTURE (SHOT & MP4)
+    def take_screenshot(self) -> None:
+        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        mode_tag = "live" if self.is_live else f"arch_{self.archive_ts}"
+        out_path = os.path.join(self.shots_dir, f"domru_{mode_tag}_{stamp}.png")
+
+        res = self.player.video_take_snapshot(0, out_path, 0, 0)
+        if res == 0:
+            self.show_toast(f"Скриншот сохранён: {os.path.basename(out_path)}", accent=C_SUCCESS, show_folder=True)
+            if self.active_filter == "gallery":
+                self.root.after(200, self._render_events_list)
+            return
+
+        def _worker():
+            ts = None if self.is_live else self.archive_ts
+            data = self.api.get_snapshot(timestamp=ts)
+            if data:
+                self.root.after(0, lambda: self._save_jpeg_bytes(data, prefix=mode_tag))
+            else:
+                self.root.after(0, lambda: self.show_toast("Не удалось сделать скриншот", accent=C_DOOR))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _save_jpeg_bytes(self, data: bytes, prefix: str = "snap") -> None:
+        stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        out_path = os.path.join(self.shots_dir, f"domru_{prefix}_{stamp}.jpg")
+        try:
+            with open(out_path, "wb") as f:
+                f.write(data)
+            self.show_toast(f"Фото сохранено: {os.path.basename(out_path)}", accent=C_SUCCESS, show_folder=True)
+            if self.active_filter == "gallery":
+                self._render_events_list()
+        except Exception as e:
+            self.show_toast(f"Ошибка сохранения: {e}", accent=C_DOOR)
+
+    def toggle_recording(self) -> None:
+        if self.rec_process is not None:
+            self._stop_recording()
+        else:
+            self._start_recording()
+
+    def _start_recording(self) -> None:
+        self.show_toast("Запуск записи MP4...", accent=C_ARCHIVE)
+
+        def _worker():
+            ts = None if self.is_live else self.archive_ts
+            spd = -1.0 if self.is_live else self.archive_speed
+            url, err = self.api.get_stream_url(timestamp=ts, light_stream=False, speed=spd)
+            if not url:
+                url = self.current_rtsp_url
+            if not url:
+                self.root.after(0, lambda: self.show_toast(f"Не удалось начать запись: {err}", accent=C_DOOR))
+                return
+
+            stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+            out_path = os.path.join(self.videos_dir, f"domru_{stamp}.mp4")
+            cmd = [
+                "ffmpeg", "-y", "-rtsp_transport", "tcp", "-i", url,
+                "-c", "copy", "-movflags", "+faststart", out_path,
+            ]
+            try:
+                creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                proc = subprocess.Popen(
+                    cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                    creationflags=creationflags,
+                )
+                self.rec_process = proc
+                self.rec_start_time = time.time()
+                self.rec_output_path = out_path
+                self.root.after(0, self._update_rec_ui)
+                self.root.after(0, lambda: self.show_toast("Идёт запись HD-видео (без потери качества)", accent=C_LIVE))
+            except FileNotFoundError:
+                self.root.after(0, lambda: self.show_toast("ffmpeg не найден в PATH", accent=C_DOOR))
+            except Exception as e:
+                self.root.after(0, lambda: self.show_toast(f"Ошибка ffmpeg: {e}", accent=C_DOOR))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _stop_recording(self) -> None:
+        proc = self.rec_process
+        out_path = self.rec_output_path
+        self.rec_process = None
+        self.rec_start_time = None
+        self._update_rec_ui()
+
+        def _finalize():
+            if proc and proc.poll() is None:
+                try:
+                    if proc.stdin:
+                        proc.stdin.write(b"q\n")
+                        proc.stdin.flush()
+                    proc.wait(timeout=4.0)
+                except Exception:
+                    try:
+                        proc.terminate()
+                    except Exception:
+                        pass
+            if out_path and os.path.exists(out_path) and os.path.getsize(out_path) > 1024:
+                self.root.after(
+                    0,
+                    lambda: (
+                        self.show_toast(f"Видео сохранено: {os.path.basename(out_path)}", accent=C_SUCCESS, show_folder=True),
+                        self._render_events_list() if self.active_filter == "gallery" else None,
+                    ),
+                )
+            else:
+                self.root.after(0, lambda: self.show_toast("Запись остановлена (файл пуст)", accent=C_AMBER))
+
+        threading.Thread(target=_finalize, daemon=True).start()
+
+    def _update_rec_ui(self) -> None:
+        if self.rec_process is not None and self.rec_start_time is not None:
+            elapsed = int(time.time() - self.rec_start_time)
+            mm, ss = divmod(elapsed, 60)
+            self.rec_btn.configure(
+                text=f"{mm:02d}:{ss:02d}",
+                image=self.icons.get("stop_rec", 15, "#ffffff"),
+                fg_color=C_LIVE,
+                hover_color="#dc2626",
+                border_color=C_LIVE,
+                text_color="#ffffff",
+            )
+        else:
+            self.rec_btn.configure(
+                text="Запись",
+                image=self.icons.get("record", 15, C_LIVE),
+                fg_color=C_CARD,
+                hover_color=C_CARD_HOVER,
+                border_color=C_BORDER,
+                text_color=C_TEXT,
+            )
+
+    def open_captures_folder(self) -> None:
+        try:
+            os.startfile(self.captures_dir)
+        except Exception:
+            pass
+
+    # ------------------------------------------------------------------ SETTINGS, TRAY & MODES
+    def open_settings(self) -> None:
+        SettingsModal(self.root, self.cfg, self.script_path, on_save=self._apply_settings)
+
+    def _apply_settings(self, new_cfg: Dict[str, Any], creds_changed: bool) -> None:
+        self.cfg = new_cfg
+        save_config(self.cfg)
+        self.api.update_config(self.cfg)
+        self.show_toast("Настройки сохранены", accent=C_SUCCESS)
+        if creds_changed and is_config_ready(self.cfg):
+            self.last_seen_event_id = None
+            threading.Thread(target=self._bootstrap_data, daemon=True).start()
+            self.switch_to_live()
+
+    def minimize_to_tray(self, silent: bool = False) -> None:
+        """Smart Sleep: hide window and stop VLC stream (0% CPU/network) while keeping call monitor alive."""
+        self.timeline.hide_preview()
+        self.is_sleeping = True
+        try:
+            self.player.stop()
+        except Exception:
+            pass
+        self.root.withdraw()
+        if not silent and not self._tray_toast_shown:
+            self._tray_toast_shown = True
+            send_windows_toast(
+                "Дом.ру Интерком свернут в трей",
+                "Видео на паузе (0% CPU). При звонке окно откроется автоматически.",
+            )
+
+    def restore_from_tray(self) -> None:
+        self.is_sleeping = False
+        self.root.deiconify()
+        self.root.lift()
+        try:
+            self.root.focus_force()
+        except Exception:
+            pass
+        if is_config_ready(self.cfg):
+            self.switch_to_live()
+
+    def toggle_sidebar(self) -> None:
+        if self.is_pip:
+            self.toggle_pip()
+            return
+        self.sidebar_visible = not self.sidebar_visible
+        if self.sidebar_visible:
+            self.sidebar.pack(side="right", fill="y", before=self.stage)
+            self.sidebar_divider.pack(side="right", fill="y", before=self.stage)
+            self.sidebar_btn.configure(fg_color=C_CARD_HOVER, border_color=C_ARCHIVE)
+        else:
+            self.sidebar.pack_forget()
+            self.sidebar_divider.pack_forget()
+            self.sidebar_btn.configure(fg_color=C_CARD, border_color=C_BORDER)
+
+    def toggle_topmost(self) -> None:
+        self.is_topmost = not self.is_topmost
+        self.root.attributes("-topmost", self.is_topmost)
+        self.pin_btn.configure(
+            fg_color=C_ARCHIVE_BG if self.is_topmost else C_CARD,
+            border_color=C_ARCHIVE if self.is_topmost else C_BORDER,
+            image=self.icons.get("pin", 16, "#93c5fd" if self.is_topmost else C_TEXT_SUB),
+        )
+        self.show_toast("Закреплено поверх всех окон" if self.is_topmost else "Закрепление снято", accent=C_ARCHIVE)
+
+    def toggle_pip(self) -> None:
+        self.timeline.hide_preview()
+        self.is_pip = not self.is_pip
+        if self.is_pip:
+            if self.is_fullscreen:
+                self.toggle_fullscreen()
+            self._hide_toast()
+            self.saved_geometry = self.root.geometry()
+            self.header.pack_forget()
+            self.header_divider.pack_forget()
+            self.timeline_bar.pack_forget()
+            self.timeline_divider.pack_forget()
+            self.sidebar.pack_forget()
+            self.sidebar_divider.pack_forget()
+            self.dock_left.pack_forget()
+            self.folder_btn.pack_forget()
+            self.rec_btn.pack_forget()
+            self.vol_slider.pack_forget()
+            self.vol_wrap.configure(width=38)
+            self.dock.configure(height=54)
+            self.door_btn.configure(width=118, height=34, text="Открыть")
+
+            self._pip_exit_btn = ctk.CTkButton(
+                self.dock, text="Развернуть", width=96, height=32, corner_radius=8,
+                fg_color=C_CARD, hover_color=C_CARD_HOVER, border_width=1, border_color=C_BORDER,
+                text_color=C_TEXT_SUB, font=(FONT_FAMILY, 11, "bold"), command=self.toggle_pip,
+            )
+            self._pip_exit_btn.pack(side="left", padx=10, pady=11)
+
+            self.root.minsize(360, 240)
+            self.root.geometry("460x310")
+            self.root.attributes("-topmost", True)
+        else:
+            if hasattr(self, "_pip_exit_btn") and self._pip_exit_btn.winfo_exists():
+                self._pip_exit_btn.destroy()
+            self.root.minsize(680, 460)
+            self.root.geometry(self.saved_geometry)
+            self.root.attributes("-topmost", self.is_topmost)
+
+            self.header.pack(side="top", fill="x", before=self.workspace)
+            self.header_divider.pack(side="top", fill="x", before=self.workspace)
+            self.dock.configure(height=70)
+            self.door_btn.configure(width=162, height=42, text="Открыть дверь")
+            self.dock_left.pack(side="left", padx=(14, 6), fill="y")
+            self.vol_slider.pack(side="left", padx=(2, 10), pady=2)
+            self.vol_wrap.configure(width=118)
+            self.rec_btn.pack(side="right", padx=3, pady=17)
+            self.folder_btn.pack(side="right", padx=2, pady=17)
+            self.timeline_bar.pack(side="bottom", fill="x", before=self.video_outer)
+            self.timeline_divider.pack(side="bottom", fill="x", before=self.video_outer)
+            if self.sidebar_visible:
+                self.sidebar.pack(side="right", fill="y", before=self.stage)
+                self.sidebar_divider.pack(side="right", fill="y", before=self.stage)
+
+    def toggle_fullscreen(self) -> None:
+        if self.is_pip:
+            self.toggle_pip()
+        self.is_fullscreen = not self.is_fullscreen
+        self.root.attributes("-fullscreen", self.is_fullscreen)
+        self.fs_btn.configure(
+            fg_color=C_ARCHIVE_BG if self.is_fullscreen else C_CARD,
+            border_color=C_ARCHIVE if self.is_fullscreen else C_BORDER,
+        )
+
+    def show_shortcuts(self) -> None:
+        ShortcutsModal(self.root)
+
+    # ------------------------------------------------------------------ STATUS & TICK
+    def _set_status_pill(self, mode: str, text: str) -> None:
+        if mode == "live":
+            self.status_pill.configure(fg_color=C_LIVE_BG, border_color="#5c1d28")
+            self.status_dot.configure(text_color=C_LIVE)
+            self.status_pill_text.configure(text=text, text_color="#fca5a5")
+        elif mode == "archive":
+            self.status_pill.configure(fg_color=C_ARCHIVE_BG, border_color="#1d4ed8")
+            self.status_dot.configure(text_color=C_ARCHIVE)
+            self.status_pill_text.configure(text=text, text_color="#93c5fd")
+        elif mode == "error":
+            self.status_pill.configure(fg_color="#35131f", border_color=C_DOOR)
+            self.status_dot.configure(text_color=C_DOOR)
+            self.status_pill_text.configure(text=text, text_color="#fda4af")
+        else:
+            self.status_pill.configure(fg_color=C_AMBER_BG, border_color="#5c4214")
+            self.status_dot.configure(text_color=C_AMBER)
+            self.status_pill_text.configure(text=text, text_color="#fcd34d")
+
+    def _update_mode_ui(self) -> None:
+        if self.is_live:
+            self._set_status_pill("live", "LIVE")
+            self.live_return_btn.configure(fg_color=C_LIVE_BG, border_color=C_LIVE, text_color="#fca5a5")
+            self.speed_btn.configure(text="1x", text_color=C_TEXT_MUTED, border_color=C_BORDER)
+        else:
+            dt = datetime.datetime.fromtimestamp(self.archive_ts)
+            spd_txt = f" • {int(self.archive_speed)}x" if self.archive_speed > 1.0 else ""
+            self._set_status_pill(
+                "archive", f"АРХИВ • {dt.day} {RU_MONTHS[dt.month]}, {dt.strftime('%H:%M:%S')}{spd_txt}"
+            )
+            self.live_return_btn.configure(fg_color=C_LIVE, border_color=C_LIVE, text_color="#ffffff")
+            self.speed_btn.configure(
+                text=f"{int(self.archive_speed)}x",
+                text_color="#93c5fd" if self.archive_speed > 1.0 else C_TEXT,
+                border_color=C_ARCHIVE if self.archive_speed > 1.0 else C_BORDER,
+            )
+
+    def show_toast(self, message: str, accent: str = C_ARCHIVE, show_folder: bool = False, duration_ms: int = 3800) -> None:
+        self.toast_label.configure(text=message)
+        self.toast_bar.configure(border_color=accent)
+        if show_folder:
+            self.toast_action_btn.pack(side="right", padx=8, pady=4)
+        else:
+            self.toast_action_btn.pack_forget()
+
+        if not self.toast_bar.winfo_ismapped() and not self.is_pip:
+            self.toast_bar.pack(side="bottom", fill="x", padx=12, pady=(0, 6), before=self.timeline_divider)
+
+        if self._toast_after_id:
+            try:
+                self.root.after_cancel(self._toast_after_id)
+            except Exception:
+                pass
+        self._toast_after_id = self.root.after(duration_ms, self._hide_toast)
+
+    def _hide_toast(self) -> None:
+        self._toast_after_id = None
+        if self.toast_bar.winfo_ismapped():
+            self.toast_bar.pack_forget()
+
+    def _tick_ui(self) -> None:
+        if not self.running:
+            return
+
+        now_ts = int(time.time())
+        self._pulse_phase = not self._pulse_phase
+
+        if not self.is_sleeping:
+            if self.is_live:
+                self.archive_ts = now_ts
+                dt = datetime.datetime.fromtimestamp(now_ts)
+                self.clock_label.configure(text=dt.strftime("%H:%M:%S"))
+                self.date_label.configure(text=f"Прямой эфир • {dt.day} {RU_MONTHS[dt.month]}")
+                if is_config_ready(self.cfg):
+                    self.status_dot.configure(text_color=C_LIVE if self._pulse_phase else "#7f1d1d")
+            else:
+                if not self.is_paused:
+                    self.archive_ts += int(self.archive_speed)
+                    if self.archive_ts >= now_ts - 2:
+                        self.switch_to_live()
+                dt = datetime.datetime.fromtimestamp(self.archive_ts)
+                self.clock_label.configure(text=dt.strftime("%H:%M:%S"))
+                self.date_label.configure(
+                    text=f"Архив • {dt.day} {RU_MONTHS[dt.month]} ({int(self.archive_speed)}x)"
+                )
+                self._set_status_pill(
+                    "archive",
+                    f"АРХИВ • {dt.day} {RU_MONTHS[dt.month]}, {dt.strftime('%H:%M:%S')}"
+                    + (f" • {int(self.archive_speed)}x" if self.archive_speed > 1.0 else ""),
+                )
+            self.timeline.set_state(self.is_live, self.archive_ts)
+
+        if self.rec_process is not None:
+            if self.rec_process.poll() is not None:
+                self._stop_recording()
+            else:
+                self._update_rec_ui()
+
+        if self.courier_until is not None:
+            self._update_courier_ui()
+
+        # Update footer DND/Monitor text
+        if self._is_dnd_now():
+            self.monitor_status_label.configure(text="☾ Тихий режим (Не беспокоить)", text_color=C_AMBER)
+        else:
+            self.monitor_status_label.configure(text="● Мониторинг звонков активен", text_color=C_SUCCESS)
+
+        self.root.after(1000, self._tick_ui)
+
+    # ------------------------------------------------------------------ SHUTDOWN
+    def on_window_close(self) -> None:
+        if self.cfg.get("minimize_to_tray", True):
+            self.minimize_to_tray()
+        else:
+            self.quit_app()
+
+    def quit_app(self) -> None:
+        self.running = False
+        self.timeline.hide_preview()
+        try:
+            self.tray.stop()
+        except Exception:
+            pass
+        if self.rec_process is not None:
+            try:
+                if self.rec_process.stdin:
+                    self.rec_process.stdin.write(b"q\n")
+                    self.rec_process.stdin.flush()
+                self.rec_process.wait(timeout=2.0)
+            except Exception:
+                try:
+                    self.rec_process.terminate()
+                except Exception:
+                    pass
+        try:
+            self.cfg["default_volume"] = self.volume
+            save_config(self.cfg)
+        except Exception:
+            pass
+        try:
+            self.player.stop()
+        except Exception:
+            pass
+        try:
+            self.thumb_executor.shutdown(wait=False, cancel_futures=True)
+            self.preview_executor.shutdown(wait=False, cancel_futures=True)
+        except Exception:
+            pass
+        self.root.destroy()
+
+
+def main() -> None:
+    start_in_tray = "--tray" in sys.argv
+    ctk.set_appearance_mode("dark")
+    ctk.set_default_color_theme("dark-blue")
+    root = ctk.CTk()
+    app = IntercomProApp(root, start_in_tray=start_in_tray)
+    root.protocol("WM_DELETE_WINDOW", app.on_window_close)
+    root.mainloop()
+
+
+if __name__ == "__main__":
+    main()

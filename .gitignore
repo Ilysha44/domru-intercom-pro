@@ -1,0 +1,23 @@
+# Secrets & local user config (NEVER commit!)
+config.json
+.env
+
+# Recorded clips, screenshots & thumbnail cache
+captures/
+
+# Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.venv/
+venv/
+dist/
+build/
+*.spec
+
+# IDE / OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

@@ -1,0 +1,296 @@
+import json
+import os
+import time
+from dataclasses import dataclass
+from typing import Any, Dict, List, Optional, Tuple
+
+import requests
+import urllib3
+
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+
+DEFAULT_CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
+EXAMPLE_CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.example.json")
+
+DEFAULT_CONFIG: Dict[str, Any] = {
+    "token": "",
+    "place_id": "",
+    "door_id": "",
+    "camera_id": "",
+    "operator": "2",
+    "base_url": "https://myhome.proptech.ru",
+    "user_agent": "Samsung SMA528B | Android 15 | erth | 7.7.0 (7070001) | | 2 | 00000000-0000-0000-0000-000000000000 | 0",
+    "timezone_offset": 10800,
+    "default_volume": 85,
+    "light_stream": False,
+    "confirm_open": False,
+    "minimize_to_tray": True,
+    "poll_interval_sec": 5,
+    "sound_on_call": True,
+    "toast_on_call": True,
+    "courier_mode_minutes": 15,
+    "dnd_enabled": False,
+    "dnd_start_hour": 23,
+    "dnd_end_hour": 8,
+}
+
+
+def load_config(path: str = DEFAULT_CONFIG_PATH) -> Dict[str, Any]:
+    cfg = dict(DEFAULT_CONFIG)
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                cfg.update(json.load(f))
+            return cfg
+        except Exception:
+            pass
+    if os.path.exists(EXAMPLE_CONFIG_PATH):
+        try:
+            with open(EXAMPLE_CONFIG_PATH, "r", encoding="utf-8") as f:
+                cfg.update(json.load(f))
+        except Exception:
+            pass
+    save_config(cfg, path)
+    return cfg
+
+
+def is_config_ready(cfg: Dict[str, Any]) -> bool:
+    token = str(cfg.get("token") or "").strip()
+    place_id = str(cfg.get("place_id") or "").strip()
+    camera_id = str(cfg.get("camera_id") or "").strip()
+    if not token or token.startswith("YOUR_"):
+        return False
+    if not place_id or place_id.startswith("YOUR_"):
+        return False
+    if not camera_id or camera_id.startswith("YOUR_"):
+        return False
+    return True
+
+
+def save_config(cfg: Dict[str, Any], path: str = DEFAULT_CONFIG_PATH) -> None:
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(cfg, f, ensure_ascii=False, indent=2)
+
+
+@dataclass
+class DeviceInfo:
+    name: str = "Домофон Дом.ру"
+    quota_seconds: int = 259200  # 72 hours default
+    timezone_offset: int = 10800
+    allow_open: bool = True
+    allow_video: bool = True
+    video_download_available: bool = True
+    record_type: str = "CONTINUOUS"
+
+
+@dataclass
+class CallEvent:
+    id: str
+    event_type: str  # accessControlCallAccepted | accessControlCallMissed | other
+    timestamp: int
+    message: str
+    is_missed: bool
+    is_call: bool
+
+
+@dataclass
+class CameraEvent:
+    id: int
+    timestamp: int
+    duration: int
+    message: str
+    subject_id: int
+
+
+class DomruAPI:
+    """Clean client for myhome.proptech.ru (Dom.ru Smart Intercom & Forpost CCTV)."""
+
+    def __init__(self, config: Dict[str, Any]):
+        self.session = requests.Session()
+        self.session.verify = False
+        self.update_config(config)
+
+    def update_config(self, config: Dict[str, Any]) -> None:
+        self.cfg = config
+        self.base_url = str(config.get("base_url") or "https://myhome.proptech.ru").rstrip("/")
+        self.place_id = str(config.get("place_id") or "")
+        self.door_id = str(config.get("door_id") or "")
+        self.camera_id = str(config.get("camera_id") or "")
+        self.tz_offset = int(config.get("timezone_offset", 10800))
+        self.session.headers.update(
+            {
+                "Authorization": f"Bearer {config.get('token', '')}",
+                "Operator": str(config.get("operator", "2")),
+                "User-Agent": str(config.get("user_agent", DEFAULT_CONFIG["user_agent"])),
+            }
+        )
+
+    def test_connection(self) -> Tuple[bool, str, Optional[DeviceInfo]]:
+        """Validate credentials against the Dom.ru API without triggering any door actions."""
+        if not is_config_ready(self.cfg):
+            return False, "Заполните Token, Place ID и Camera ID", None
+        try:
+            r = self._get(f"/rest/v1/places/{self.place_id}/accesscontrols", timeout=6.0)
+            if r.status_code == 200:
+                info = self.get_device_info()
+                quota_h = max(1, info.quota_seconds // 3600)
+                return True, f"Подключено: {info.name} (архив {quota_h}ч)", info
+            if r.status_code in (401, 403):
+                return False, f"Токен отклонён сервером (HTTP {r.status_code})", None
+            return False, f"Ошибка API (HTTP {r.status_code})", None
+        except Exception as e:
+            return False, f"Ошибка сети: {e}", None
+
+    def _get(self, path: str, params: Optional[Dict[str, Any]] = None, timeout: float = 8.0) -> requests.Response:
+        return self.session.get(self.base_url + path, params=params, timeout=timeout)
+
+    def _post(self, path: str, payload: Dict[str, Any], timeout: float = 8.0) -> requests.Response:
+        return self.session.post(self.base_url + path, json=payload, timeout=timeout)
+
+    def get_device_info(self) -> DeviceInfo:
+        try:
+            r = self._get(f"/rest/v1/places/{self.place_id}/accesscontrols", timeout=6.0)
+            if r.status_code == 200:
+                items = r.json().get("data", [])
+                for item in items:
+                    if str(item.get("id")) == self.door_id or len(items) == 1:
+                        name = (item.get("name") or "Домофон Дом.ру").strip()
+                        name = " ".join(name.split())
+                        self.tz_offset = int(item.get("timeZone") or self.tz_offset)
+                        return DeviceInfo(
+                            name=name,
+                            quota_seconds=int(item.get("quota") or 259200),
+                            timezone_offset=self.tz_offset,
+                            allow_open=bool(item.get("allowOpen", True)),
+                            allow_video=bool(item.get("allowVideo", True)),
+                            video_download_available=bool(item.get("videoDownloadAvailable", True)),
+                            record_type=str(item.get("recordType") or "CONTINUOUS"),
+                        )
+        except Exception as e:
+            print("[API device_info error]:", e)
+        return DeviceInfo(timezone_offset=self.tz_offset)
+
+    def get_stream_url(
+        self,
+        timestamp: Optional[int] = None,
+        light_stream: bool = False,
+        speed: float = -1.0,
+    ) -> Tuple[Optional[str], Optional[str]]:
+        """
+        Fetch RTSP stream URL.
+        - Live mode: timestamp=None (uses current ts) and speed=-1.0
+        - Archive mode: timestamp=<unix_ts> and speed=1.0 / 2.0 / 4.0
+        Returns (url, error_message).
+        """
+        ts = int(time.time()) if timestamp is None else int(timestamp)
+        params = {
+            "TS": str(ts),
+            "tz": str(self.tz_offset),
+            "LightStream": "1" if light_stream else "0",
+            "Format": "H264",
+            "Speed": f"{speed:.1f}",
+        }
+        try:
+            r = self._get(f"/rest/v1/forpost/cameras/{self.camera_id}/video", params=params, timeout=8.0)
+            if r.status_code == 200:
+                data = r.json().get("data") or {}
+                url = data.get("URL")
+                err = data.get("Error")
+                if url:
+                    return url, None
+                return None, err or "Пустой URL потока"
+            return None, f"HTTP {r.status_code}"
+        except Exception as e:
+            return None, str(e)
+
+    def open_door(self) -> Tuple[bool, str]:
+        """Send unlock command to the intercom door."""
+        path = f"/rest/v1/places/{self.place_id}/accesscontrols/{self.door_id}/actions"
+        try:
+            r = self._post(path, {"name": "accessControlOpen"}, timeout=8.0)
+            if 200 <= r.status_code < 300:
+                return True, "Дверь открыта"
+            return False, f"Ошибка сервера ({r.status_code})"
+        except Exception as e:
+            return False, f"Ошибка сети: {e}"
+
+    def get_snapshot(self, timestamp: Optional[int] = None) -> Optional[bytes]:
+        """Fetch live JPEG snapshot or historical archive snapshot at Unix timestamp."""
+        try:
+            if timestamp is None:
+                r = self._get(
+                    f"/rest/v1/places/{self.place_id}/accesscontrols/{self.door_id}/videosnapshots",
+                    timeout=8.0,
+                )
+            else:
+                r = self._get(
+                    f"/rest/v1/forpost/cameras/{self.camera_id}/snapshots",
+                    params={"TS": str(int(timestamp))},
+                    timeout=8.0,
+                )
+            if r.status_code == 200 and r.content and len(r.content) > 500:
+                # Verify JPEG magic header
+                if r.content[:2] == b"\xff\xd8":
+                    return r.content
+        except Exception as e:
+            print("[API snapshot error]:", e)
+        return None
+
+    def get_call_events(self, include_notifications: bool = False) -> List[CallEvent]:
+        """Fetch call history from place events."""
+        events: List[CallEvent] = []
+        try:
+            r = self._get(f"/rest/v1/places/{self.place_id}/events", timeout=8.0)
+            if r.status_code != 200:
+                return events
+            raw = r.json().get("data") or []
+            for item in raw:
+                ev_type = str(item.get("eventTypeName") or "")
+                is_accepted = ev_type == "accessControlCallAccepted"
+                is_missed = ev_type == "accessControlCallMissed"
+                is_call = is_accepted or is_missed
+                if not is_call and not include_notifications:
+                    continue
+                try:
+                    ts = int(item.get("timestamp") or 0)
+                except (TypeError, ValueError):
+                    ts = 0
+                msg = str(item.get("message") or item.get("header") or "Событие")
+                msg = " ".join(msg.split())
+                events.append(
+                    CallEvent(
+                        id=str(item.get("id") or ts),
+                        event_type=ev_type,
+                        timestamp=ts,
+                        message=msg,
+                        is_missed=is_missed,
+                        is_call=is_call,
+                    )
+                )
+            events.sort(key=lambda e: e.timestamp, reverse=True)
+        except Exception as e:
+            print("[API call_events error]:", e)
+        return events
+
+    def get_camera_events(self) -> List[CameraEvent]:
+        """Fetch Forpost camera timeline activity intervals."""
+        items: List[CameraEvent] = []
+        try:
+            r = self._get(f"/rest/v1/forpost/cameras/{self.camera_id}/events", timeout=8.0)
+            if r.status_code != 200:
+                return items
+            raw = r.json().get("data") or []
+            for item in raw:
+                items.append(
+                    CameraEvent(
+                        id=int(item.get("ID") or 0),
+                        timestamp=int(item.get("Time") or 0),
+                        duration=int(item.get("Duration") or 0),
+                        message=str(item.get("Message") or "").strip(),
+                        subject_id=int(item.get("EventSubjectID") or 0),
+                    )
+                )
+            items.sort(key=lambda e: e.timestamp, reverse=True)
+        except Exception as e:
+            print("[API camera_events error]:", e)
+        return items
