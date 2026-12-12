@@ -331,6 +331,7 @@ class SettingsModal(ctk.CTkToplevel):
         self._script_path = script_path
         self._on_save = on_save
         self._token_visible = False
+        self._found_contracts: list = []
 
         # Header
         top = ctk.CTkFrame(self, fg_color=C_SURFACE, corner_radius=0, height=54)
@@ -362,6 +363,61 @@ class SettingsModal(ctk.CTkToplevel):
             self, fg_color="transparent", scrollbar_button_color="#232c40"
         )
         body.pack(fill="both", expand=True, padx=14, pady=10)
+
+        # --- SECTION 0: QUICK SMS LOGIN (AUTO-GET BEARER TOKEN + ALL IDS) ---
+        self._section_label(body, "Быстрый вход по SMS (автополучение токена и всех ID)")
+        sms_card = ctk.CTkFrame(body, fg_color=C_SURFACE, corner_radius=12, border_width=1, border_color=C_BORDER)
+        sms_card.pack(fill="x", pady=(4, 14))
+
+        r1 = ctk.CTkFrame(sms_card, fg_color="transparent")
+        r1.pack(fill="x", padx=14, pady=(12, 6))
+        ctk.CTkLabel(r1, text="Телефон", width=74, anchor="w", font=(FONT_FAMILY, 12), text_color=C_TEXT_SUB).pack(side="left")
+        self.e_phone = ctk.CTkEntry(
+            r1, placeholder_text="+7 900 123-45-67", fg_color=C_CARD, border_color=C_BORDER, text_color=C_TEXT, height=32
+        )
+        self.e_phone.pack(side="left", fill="x", expand=True, padx=(4, 8))
+        ctk.CTkButton(
+            r1, text="Найти аккаунт", width=124, height=32, corner_radius=8,
+            fg_color=C_ARCHIVE_BG, hover_color="#1b3566", border_width=1, border_color=C_ARCHIVE,
+            text_color="#93c5fd", font=(FONT_FAMILY, 11, "bold"), command=self._sms_lookup,
+        ).pack(side="right")
+
+        r2 = ctk.CTkFrame(sms_card, fg_color="transparent")
+        r2.pack(fill="x", padx=14, pady=4)
+        ctk.CTkLabel(r2, text="Адрес", width=74, anchor="w", font=(FONT_FAMILY, 12), text_color=C_TEXT_SUB).pack(side="left")
+        self.addr_menu = ctk.CTkOptionMenu(
+            r2, values=["Сначала найдите аккаунт"], height=30, fg_color=C_CARD,
+            button_color=C_CARD_HOVER, button_hover_color="#2a344c", dropdown_fg_color=C_SURFACE,
+            state="disabled",
+        )
+        self.addr_menu.pack(side="left", fill="x", expand=True, padx=(4, 8))
+        self.sms_send_btn = ctk.CTkButton(
+            r2, text="Получить SMS", width=124, height=30, corner_radius=8,
+            fg_color=C_CARD_HOVER, hover_color="#2a344c", border_width=1, border_color=C_BORDER,
+            text_color=C_TEXT, font=(FONT_FAMILY, 11, "bold"), state="disabled", command=self._sms_send,
+        )
+        self.sms_send_btn.pack(side="right")
+
+        r3 = ctk.CTkFrame(sms_card, fg_color="transparent")
+        r3.pack(fill="x", padx=14, pady=(4, 6))
+        ctk.CTkLabel(r3, text="Код SMS", width=74, anchor="w", font=(FONT_FAMILY, 12), text_color=C_TEXT_SUB).pack(side="left")
+        self.e_sms = ctk.CTkEntry(
+            r3, placeholder_text="Код из SMS", fg_color=C_CARD, border_color=C_BORDER, text_color=C_TEXT, height=30
+        )
+        self.e_sms.pack(side="left", fill="x", expand=True, padx=(4, 8))
+        self.sms_confirm_btn = ctk.CTkButton(
+            r3, text="Войти", width=124, height=30, corner_radius=8,
+            fg_color=C_SUCCESS, hover_color="#059669", text_color="#ffffff",
+            font=(FONT_FAMILY, 11, "bold"), state="disabled", command=self._sms_confirm,
+        )
+        self.sms_confirm_btn.pack(side="right")
+
+        self.sms_status = ctk.CTkLabel(
+            sms_card,
+            text="Получите Bearer Token и все ID автоматически без снифферов трафика",
+            font=(FONT_FAMILY, 10), text_color=C_TEXT_MUTED, anchor="w", wraplength=480, justify="left",
+        )
+        self.sms_status.pack(fill="x", padx=14, pady=(2, 10))
 
         # --- SECTION 1: API CONNECTION ---
         self._section_label(body, "Подключение Дом.ру (myhome.proptech.ru)")
@@ -548,6 +604,89 @@ class SettingsModal(ctk.CTkToplevel):
         cfg["dnd_start_hour"] = int(self.dnd_start.get().split(":")[0])
         cfg["dnd_end_hour"] = int(self.dnd_end.get().split(":")[0])
         return cfg
+
+    def _get_selected_contract(self) -> Optional[Dict[str, Any]]:
+        if not self._found_contracts:
+            return None
+        sel = self.addr_menu.get()
+        for idx, c in enumerate(self._found_contracts):
+            lbl = f"{idx + 1}. {c.get('address') or c.get('accountId')}"
+            if lbl == sel:
+                return c
+        return self._found_contracts[0]
+
+    def _sms_lookup(self) -> None:
+        phone = self.e_phone.get().strip()
+        self.sms_status.configure(text="Ищу аккаунт Дом.ру...", text_color=C_AMBER)
+
+        def _worker():
+            ok, msg, items = DomruAPI(self._orig_cfg).auth_lookup_phone(phone)
+
+            def _apply():
+                if ok and items:
+                    self._found_contracts = items
+                    labels = [f"{i + 1}. {c.get('address') or c.get('accountId')}" for i, c in enumerate(items)]
+                    self.addr_menu.configure(values=labels, state="normal")
+                    self.addr_menu.set(labels[0])
+                    self.sms_send_btn.configure(state="normal")
+                    self.sms_status.configure(text="✓ " + msg + " — выберите адрес и нажмите «Получить SMS»", text_color=C_SUCCESS)
+                else:
+                    self.sms_status.configure(text="✕ " + msg, text_color=C_DOOR)
+
+            self.after(0, _apply)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _sms_send(self) -> None:
+        contract = self._get_selected_contract()
+        if not contract:
+            self.sms_status.configure(text="✕ Сначала найдите аккаунт", text_color=C_DOOR)
+            return
+        phone = self.e_phone.get().strip()
+        self.sms_status.configure(text="Отправляю SMS...", text_color=C_AMBER)
+
+        def _worker():
+            ok, msg = DomruAPI(self._orig_cfg).auth_send_sms(phone, contract)
+
+            def _apply():
+                if ok:
+                    self.sms_confirm_btn.configure(state="normal")
+                    self.e_sms.focus_set()
+                    self.sms_status.configure(text="✓ " + msg + " — введите код и нажмите «Войти»", text_color=C_SUCCESS)
+                else:
+                    self.sms_status.configure(text="✕ " + msg, text_color=C_DOOR)
+
+            self.after(0, _apply)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _sms_confirm(self) -> None:
+        contract = self._get_selected_contract()
+        if not contract:
+            return
+        phone = self.e_phone.get().strip()
+        code = self.e_sms.get().strip()
+        self.sms_status.configure(text="Подтверждаю код и получаю токен...", text_color=C_AMBER)
+
+        def _worker():
+            ok, msg, auth = DomruAPI(self._orig_cfg).auth_confirm_sms(phone, contract, code)
+
+            def _apply():
+                if ok and auth:
+                    self.e_token.delete(0, "end")
+                    self.e_token.insert(0, auth["token"])
+                    self._orig_cfg["refresh_token"] = auth.get("refresh_token", "")
+                    if auth.get("operator"):
+                        self.e_operator.delete(0, "end")
+                        self.e_operator.insert(0, auth["operator"])
+                    self.sms_status.configure(text="✓ Токен получен! Определяю ID домофона...", text_color=C_SUCCESS)
+                    self._run_auto_discover()
+                else:
+                    self.sms_status.configure(text="✕ " + msg, text_color=C_DOOR)
+
+            self.after(0, _apply)
+
+        threading.Thread(target=_worker, daemon=True).start()
 
     def _run_auto_discover(self) -> None:
         cand = self._build_candidate_cfg()

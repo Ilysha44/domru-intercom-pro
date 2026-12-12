@@ -14,6 +14,7 @@ EXAMPLE_CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "
 
 DEFAULT_CONFIG: Dict[str, Any] = {
     "token": "",
+    "refresh_token": "",
     "place_id": "",
     "door_id": "",
     "camera_id": "",
@@ -124,6 +125,109 @@ class DomruAPI:
                 "User-Agent": str(config.get("user_agent", DEFAULT_CONFIG["user_agent"])),
             }
         )
+
+    @staticmethod
+    def normalize_phone(phone: str) -> str:
+        digits = "".join(ch for ch in phone if ch.isdigit())
+        if len(digits) == 11 and digits.startswith("8"):
+            digits = "7" + digits[1:]
+        elif len(digits) == 10:
+            digits = "7" + digits
+        return digits
+
+    def auth_lookup_phone(self, phone: str) -> Tuple[bool, str, List[Dict[str, Any]]]:
+        """Step 1: Look up Dom.ru accounts/addresses attached to a phone number."""
+        clean = self.normalize_phone(phone)
+        if len(clean) != 11 or not clean.startswith("7"):
+            return False, "Введите корректный номер телефона (11 цифр, например 79...)", []
+        try:
+            r = requests.get(
+                f"{self.base_url}/auth/v2/login/{clean}",
+                headers={"User-Agent": self.session.headers["User-Agent"]},
+                verify=False,
+                timeout=8.0,
+            )
+            if r.status_code in (200, 300):
+                raw = r.json()
+                items = raw if isinstance(raw, list) else (raw.get("data") if isinstance(raw, dict) else [])
+                if isinstance(items, dict):
+                    items = [items]
+                if not items:
+                    return False, "Аккаунт по этому номеру не найден", []
+                return True, f"Найдено адресов: {len(items)}", items
+            if r.status_code == 404:
+                return False, "Номер не найден в системе Дом.ру", []
+            return False, f"Ошибка поиска (HTTP {r.status_code})", []
+        except Exception as e:
+            return False, f"Ошибка сети: {e}", []
+
+    def auth_send_sms(self, phone: str, contract: Dict[str, Any]) -> Tuple[bool, str]:
+        """Step 2: Request SMS confirmation code for the selected contract/address."""
+        clean = self.normalize_phone(phone)
+        op = str(contract.get("operatorId") or "2")
+        try:
+            r = requests.post(
+                f"{self.base_url}/auth/v2/confirmation/{clean}",
+                json=contract,
+                headers={
+                    "User-Agent": self.session.headers["User-Agent"],
+                    "Operator": op,
+                    "Content-Type": "application/json",
+                },
+                verify=False,
+                timeout=8.0,
+            )
+            if 200 <= r.status_code < 300:
+                return True, "SMS-код отправлен на ваш телефон"
+            return False, f"Не удалось отправить SMS (HTTP {r.status_code}): {r.text[:120]}"
+        except Exception as e:
+            return False, f"Ошибка сети: {e}"
+
+    def auth_confirm_sms(
+        self, phone: str, contract: Dict[str, Any], sms_code: str
+    ) -> Tuple[bool, str, Optional[Dict[str, str]]]:
+        """Step 3: Exchange SMS code for Bearer accessToken + refreshToken."""
+        clean = self.normalize_phone(phone)
+        code = sms_code.strip()
+        if not code:
+            return False, "Введите код из SMS", None
+        op = int(contract.get("operatorId") or 2)
+        payload = {
+            "operatorId": op,
+            "login": clean,
+            "accountId": contract.get("accountId"),
+            "profileId": contract.get("profileId"),
+            "confirm1": code,
+            "confirm2": code,
+            "subscriberId": str(contract.get("subscriberId") or ""),
+        }
+        try:
+            r = requests.post(
+                f"{self.base_url}/auth/v2/auth/{clean}/confirmation",
+                json=payload,
+                headers={
+                    "User-Agent": self.session.headers["User-Agent"],
+                    "Operator": str(op),
+                    "Content-Type": "application/json",
+                },
+                verify=False,
+                timeout=8.0,
+            )
+            if 200 <= r.status_code < 300:
+                body = r.json()
+                data = body.get("data") if isinstance(body, dict) and "data" in body else body
+                token = (data or {}).get("accessToken") or (data or {}).get("token")
+                refresh = (data or {}).get("refreshToken") or ""
+                if token:
+                    return True, "Авторизация успешна! Токен получен.", {
+                        "token": str(token),
+                        "refresh_token": str(refresh),
+                        "operator": str((data or {}).get("operatorId") or op),
+                    }
+                return False, "Сервер не вернул accessToken", None
+            return False, f"Неверный код или ошибка входа (HTTP {r.status_code})", None
+        except Exception as e:
+            return False, f"Ошибка сети: {e}", None
 
     def auto_discover(self) -> Tuple[bool, str, Optional[Dict[str, Any]]]:
         """
