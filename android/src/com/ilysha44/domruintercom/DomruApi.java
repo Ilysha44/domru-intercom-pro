@@ -161,12 +161,26 @@ public final class DomruApi {
         return null;
     }
 
-    public static String[] autoDiscover(String token, String operator, String preferredPlaceId) throws Exception {
-        // Returns [placeId, doorId, cameraId, operator, label] or null
+    public static class DiscoverResult {
+        public final String placeId, doorId, cameraId, operator, label;
+        public final long quotaSeconds;
+        public DiscoverResult(String pid, String did, String cid, String op, String lbl, long quota) {
+            placeId = pid; doorId = did; cameraId = cid; operator = op; label = lbl; quotaSeconds = quota;
+        }
+    }
+
+    private static String cleanOpt(JSONObject o, String key, String fallback) {
+        if (o == null || o.isNull(key)) return fallback;
+        String v = o.optString(key, fallback);
+        if (v == null || v.trim().isEmpty() || "null".equalsIgnoreCase(v.trim())) return fallback;
+        return v.trim();
+    }
+
+    public static DiscoverResult autoDiscover(String token, String operator, String preferredPlaceId) throws Exception {
         List<String[]> candidates = new ArrayList<>();
-        String defOp = (operator == null || operator.isEmpty()) ? "2" : operator;
-        if (preferredPlaceId != null && !preferredPlaceId.isEmpty()) {
-            candidates.add(new String[]{preferredPlaceId, defOp});
+        String defOp = (operator == null || operator.trim().isEmpty() || "null".equalsIgnoreCase(operator.trim())) ? "2" : operator.trim();
+        if (preferredPlaceId != null && !preferredPlaceId.trim().isEmpty() && !"null".equalsIgnoreCase(preferredPlaceId.trim())) {
+            candidates.add(new String[]{preferredPlaceId.trim(), defOp});
         }
         String[] eps = {"/rest/v3/subscriber-places", "/rest/v2/subscriberplaces", "/rest/v1/subscriberplaces"};
         for (String ep : eps) {
@@ -179,8 +193,8 @@ public final class DomruApi {
                             JSONObject item = arr.getJSONObject(i);
                             JSONObject p = item.optJSONObject("place");
                             if (p == null) p = item;
-                            String pid = p.optString("id", item.optString("placeId", ""));
-                            String op = p.optString("operatorId", defOp);
+                            String pid = cleanOpt(p, "id", cleanOpt(item, "placeId", ""));
+                            String op = cleanOpt(p, "operatorId", defOp);
                             if (!pid.isEmpty()) {
                                 boolean exists = false;
                                 for (String[] c : candidates) if (c[0].equals(pid)) exists = true;
@@ -202,24 +216,53 @@ public final class DomruApi {
             JSONObject chosen = controls.getJSONObject(0);
             for (int i = 0; i < controls.length(); i++) {
                 JSONObject c = controls.getJSONObject(i);
-                if (c.optBoolean("allowOpen") && !c.optString("externalCameraId", "").isEmpty()) {
+                if (c.optBoolean("allowOpen") && !cleanOpt(c, "externalCameraId", "").isEmpty()) {
                     chosen = c;
                     break;
                 }
             }
-            String doorId = chosen.optString("id", "");
-            String camId = chosen.optString("externalCameraId", "");
-            String label = chosen.optString("name", "Домофон Дом.ру").replaceAll("\\s+", " ").trim();
-            if (camId.isEmpty() || "null".equals(camId)) {
+            String doorId = cleanOpt(chosen, "id", "");
+            String camId = cleanOpt(chosen, "externalCameraId", "");
+            long quota = chosen.optLong("quota", 259200L);
+            if (quota < 300L) quota = 259200L;
+            String label = cleanOpt(chosen, "name", "Домофон Дом.ру").replaceAll("\\s+", " ").trim();
+            if (camId.isEmpty()) {
                 HttpResult rc = request("GET", "/rest/v1/forpost/cameras", token, op, pid, null);
                 if (rc.code == 200) {
                     JSONArray cams = new JSONObject(rc.text()).optJSONArray("data");
-                    if (cams != null && cams.length() > 0) camId = cams.getJSONObject(0).optString("ID", "");
+                    if (cams != null && cams.length() > 0) {
+                        JSONObject cam0 = cams.getJSONObject(0);
+                        camId = cleanOpt(cam0, "ID", "");
+                        long cq = cam0.optLong("Quota", quota);
+                        if (cq >= 300L) quota = cq;
+                    }
                 }
             }
-            return new String[]{pid, doorId, camId, op, label};
+            return new DiscoverResult(pid, doorId, camId, op, label, quota);
         }
         return null;
+    }
+
+    public static long fetchQuotaSeconds(Context ctx) {
+        try {
+            String pid = Prefs.getPlaceId(ctx);
+            String did = Prefs.getDoorId(ctx);
+            HttpResult r = request("GET", "/rest/v1/places/" + pid + "/accesscontrols",
+                Prefs.getToken(ctx), Prefs.getOperator(ctx), pid, null);
+            if (r.code == 200) {
+                JSONArray arr = new JSONObject(r.text()).optJSONArray("data");
+                if (arr != null) {
+                    for (int i = 0; i < arr.length(); i++) {
+                        JSONObject c = arr.getJSONObject(i);
+                        if (did.equals(c.optString("id")) || arr.length() == 1) {
+                            long q = c.optLong("quota", 259200L);
+                            if (q >= 300L) return q;
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        return Prefs.getQuotaSeconds(ctx);
     }
 
     public static boolean openDoor(Context ctx) {
@@ -264,12 +307,16 @@ public final class DomruApi {
     }
 
     public static String getStreamUrl(Context ctx, long archiveTs, boolean lightStream) {
+        return getStreamUrl(ctx, archiveTs, lightStream, 1.0f);
+    }
+
+    public static String getStreamUrl(Context ctx, long archiveTs, boolean lightStream, float speedVal) {
         try {
             String camId = Prefs.getCameraId(ctx);
             if (camId.isEmpty()) return null;
             boolean isArchive = archiveTs > 0;
             long ts = isArchive ? archiveTs : (System.currentTimeMillis() / 1000L);
-            String speed = isArchive ? "1.0" : "-1.0";
+            String speed = isArchive ? String.format(java.util.Locale.US, "%.1f", speedVal) : "-1.0";
             String ls = lightStream ? "1" : "0";
             HttpResult r = request(
                 "GET",

@@ -2,50 +2,202 @@ package com.ilysha44.domruintercom;
 
 import android.content.Context;
 import android.content.SharedPreferences;
+import org.json.JSONArray;
+import org.json.JSONObject;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
 
 public final class Prefs {
     private static final String NAME = "domru_intercom_prefs";
 
+    public static class Account {
+        public String id;
+        public String label;
+        public String token;
+        public String placeId;
+        public String doorId;
+        public String cameraId;
+        public String operator;
+        public String installationId;
+        public long quotaSeconds;
+
+        public Account() {
+            id = "acc_" + UUID.randomUUID().toString().substring(0, 6);
+            label = "Домофон Дом.ру";
+            token = "";
+            placeId = "";
+            doorId = "";
+            cameraId = "";
+            operator = "2";
+            installationId = UUID.randomUUID().toString();
+            quotaSeconds = 259200L; // 72h default
+        }
+
+        public boolean isReady() {
+            return token != null && !token.trim().isEmpty()
+                && placeId != null && !placeId.trim().isEmpty()
+                && doorId != null && !doorId.trim().isEmpty();
+        }
+
+        public JSONObject toJson() {
+            JSONObject o = new JSONObject();
+            try {
+                o.put("id", id);
+                o.put("label", label);
+                o.put("token", token);
+                o.put("place_id", placeId);
+                o.put("door_id", doorId);
+                o.put("camera_id", cameraId);
+                o.put("operator", operator);
+                o.put("installation_id", installationId);
+                o.put("quota_seconds", quotaSeconds);
+            } catch (Exception ignored) {}
+            return o;
+        }
+
+        public static Account fromJson(JSONObject o) {
+            Account a = new Account();
+            a.id = o.optString("id", a.id);
+            a.label = o.optString("label", "Домофон Дом.ру");
+            a.token = o.optString("token", "");
+            a.placeId = o.optString("place_id", "");
+            a.doorId = o.optString("door_id", "");
+            a.cameraId = o.optString("camera_id", "");
+            a.operator = o.optString("operator", "2");
+            a.installationId = o.optString("installation_id", a.installationId);
+            a.quotaSeconds = o.optLong("quota_seconds", 259200L);
+            if (a.quotaSeconds < 3600L) a.quotaSeconds = 259200L;
+            return a;
+        }
+    }
+
     private static SharedPreferences sp(Context ctx) {
         return ctx.getApplicationContext().getSharedPreferences(NAME, Context.MODE_PRIVATE);
     }
 
-    public static String getToken(Context ctx) { return sp(ctx).getString("token", ""); }
-    public static String getPlaceId(Context ctx) { return sp(ctx).getString("place_id", ""); }
-    public static String getDoorId(Context ctx) { return sp(ctx).getString("door_id", ""); }
-    public static String getCameraId(Context ctx) { return sp(ctx).getString("camera_id", ""); }
-    public static String getOperator(Context ctx) { return sp(ctx).getString("operator", "2"); }
-    public static String getLabel(Context ctx) { return sp(ctx).getString("label", "Домофон Дом.ру"); }
-    public static long getCourierUntil(Context ctx) { return sp(ctx).getLong("courier_until", 0L); }
-
-    public static String getInstallationId(Context ctx) {
-        String id = sp(ctx).getString("installation_id", "");
-        if (id.isEmpty()) {
-            id = UUID.randomUUID().toString();
-            sp(ctx).edit().putString("installation_id", id).apply();
+    public static List<Account> getAccounts(Context ctx) {
+        List<Account> list = new ArrayList<>();
+        String raw = sp(ctx).getString("accounts_json", "");
+        if (!raw.isEmpty()) {
+            try {
+                JSONArray arr = new JSONArray(raw);
+                for (int i = 0; i < arr.length(); i++) {
+                    list.add(Account.fromJson(arr.getJSONObject(i)));
+                }
+            } catch (Exception ignored) {}
         }
-        return id;
+        if (list.isEmpty()) {
+            // Migrate legacy single-account preferences smoothly
+            Account a = new Account();
+            a.id = "acc_1";
+            a.token = sp(ctx).getString("token", "");
+            a.placeId = sp(ctx).getString("place_id", "");
+            a.doorId = sp(ctx).getString("door_id", "");
+            a.cameraId = sp(ctx).getString("camera_id", "");
+            a.operator = sp(ctx).getString("operator", "2");
+            a.label = sp(ctx).getString("label", "Домофон Дом.ру");
+            String oldInst = sp(ctx).getString("installation_id", "");
+            if (!oldInst.isEmpty()) a.installationId = oldInst;
+            list.add(a);
+            saveAccounts(ctx, list, a.id);
+        }
+        return list;
     }
 
-    public static boolean isConfigured(Context ctx) {
-        return !getToken(ctx).trim().isEmpty()
-            && !getPlaceId(ctx).trim().isEmpty()
-            && !getDoorId(ctx).trim().isEmpty();
-    }
-
-    public static void saveConfig(Context ctx, String token, String placeId, String doorId, String cameraId, String operator, String label) {
+    public static void saveAccounts(Context ctx, List<Account> accounts, String activeId) {
+        JSONArray arr = new JSONArray();
+        for (Account a : accounts) arr.put(a.toJson());
+        String act = activeId;
+        boolean found = false;
+        for (Account a : accounts) if (a.id.equals(act)) { found = true; break; }
+        if (!found && !accounts.isEmpty()) act = accounts.get(0).id;
         sp(ctx).edit()
-            .putString("token", token.trim())
-            .putString("place_id", placeId.trim())
-            .putString("door_id", doorId.trim())
-            .putString("camera_id", cameraId.trim())
-            .putString("operator", operator.trim().isEmpty() ? "2" : operator.trim())
-            .putString("label", label.trim().isEmpty() ? "Домофон Дом.ру" : label.trim())
+            .putString("accounts_json", arr.toString())
+            .putString("active_account_id", act != null ? act : "acc_1")
             .apply();
     }
 
-    public static void setCourierUntil(Context ctx, long epochMs) {
-        sp(ctx).edit().putLong("courier_until", epochMs).apply();
+    public static Account getActiveAccount(Context ctx) {
+        List<Account> list = getAccounts(ctx);
+        String activeId = sp(ctx).getString("active_account_id", "");
+        for (Account a : list) {
+            if (a.id.equals(activeId)) return a;
+        }
+        return list.get(0);
+    }
+
+    public static void setActiveAccountId(Context ctx, String id) {
+        sp(ctx).edit().putString("active_account_id", id).apply();
+    }
+
+    public static void updateActiveQuota(Context ctx, long quotaSeconds) {
+        if (quotaSeconds < 300L) return;
+        List<Account> list = getAccounts(ctx);
+        String aid = getActiveAccount(ctx).id;
+        for (Account a : list) {
+            if (a.id.equals(aid)) a.quotaSeconds = quotaSeconds;
+        }
+        saveAccounts(ctx, list, aid);
+    }
+
+    // Convenience accessors delegating to active account
+    public static String getToken(Context ctx) { return getActiveAccount(ctx).token; }
+    public static String getPlaceId(Context ctx) { return getActiveAccount(ctx).placeId; }
+    public static String getDoorId(Context ctx) { return getActiveAccount(ctx).doorId; }
+    public static String getCameraId(Context ctx) { return getActiveAccount(ctx).cameraId; }
+    public static String getOperator(Context ctx) { return getActiveAccount(ctx).operator; }
+    public static String getLabel(Context ctx) { return getActiveAccount(ctx).label; }
+    public static long getQuotaSeconds(Context ctx) { return getActiveAccount(ctx).quotaSeconds; }
+    public static String getInstallationId(Context ctx) { return getActiveAccount(ctx).installationId; }
+    public static boolean isConfigured(Context ctx) { return getActiveAccount(ctx).isReady(); }
+
+    // Global PC-matching behavior & notification settings
+    public static boolean isConfirmOpen(Context ctx) { return sp(ctx).getBoolean("confirm_open", false); }
+    public static boolean isLightStream(Context ctx) { return sp(ctx).getBoolean("light_stream", false); }
+    public static boolean isSoundOnCall(Context ctx) { return sp(ctx).getBoolean("sound_on_call", true); }
+    public static boolean isVibrateOnCall(Context ctx) { return sp(ctx).getBoolean("vibrate_on_call", true); }
+    public static int getCourierMinutes(Context ctx) { return sp(ctx).getInt("courier_minutes", 15); }
+    public static boolean isDndEnabled(Context ctx) { return sp(ctx).getBoolean("dnd_enabled", false); }
+    public static int getDndStartHour(Context ctx) { return sp(ctx).getInt("dnd_start_hour", 23); }
+    public static int getDndEndHour(Context ctx) { return sp(ctx).getInt("dnd_end_hour", 8); }
+    public static boolean isCheckUpdatesOnStart(Context ctx) { return sp(ctx).getBoolean("check_updates_on_start", true); }
+    public static long getCourierUntil(Context ctx) { return sp(ctx).getLong("courier_until", 0L); }
+
+    public static void setLightStream(Context ctx, boolean v) { sp(ctx).edit().putBoolean("light_stream", v).apply(); }
+    public static void setCourierUntil(Context ctx, long epochMs) { sp(ctx).edit().putLong("courier_until", epochMs).apply(); }
+
+    public static void saveGlobalSettings(
+        Context ctx,
+        boolean confirmOpen,
+        boolean lightStream,
+        boolean soundOnCall,
+        boolean vibrateOnCall,
+        int courierMinutes,
+        boolean dndEnabled,
+        int dndStartHour,
+        int dndEndHour,
+        boolean checkUpdatesOnStart
+    ) {
+        sp(ctx).edit()
+            .putBoolean("confirm_open", confirmOpen)
+            .putBoolean("light_stream", lightStream)
+            .putBoolean("sound_on_call", soundOnCall)
+            .putBoolean("vibrate_on_call", vibrateOnCall)
+            .putInt("courier_minutes", courierMinutes)
+            .putBoolean("dnd_enabled", dndEnabled)
+            .putInt("dnd_start_hour", dndStartHour)
+            .putInt("dnd_end_hour", dndEndHour)
+            .putBoolean("check_updates_on_start", checkUpdatesOnStart)
+            .apply();
+    }
+
+    public static boolean isDndNow(Context ctx) {
+        if (!isDndEnabled(ctx)) return false;
+        int h = java.util.Calendar.getInstance().get(java.util.Calendar.HOUR_OF_DAY);
+        int s = getDndStartHour(ctx);
+        int e = getDndEndHour(ctx);
+        if (s <= e) return h >= s && h < e;
+        return h >= s || h < e;
     }
 }

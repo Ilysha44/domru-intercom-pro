@@ -156,6 +156,11 @@ public final class SipForegroundService extends Service {
             return;
         }
 
+        // Quiet hours (DND): suppress ringtone, vibration & full-screen wake at night
+        if (Prefs.isDndNow(this)) {
+            return;
+        }
+
         isRinging = true;
         mainHandler.removeCallbacks(autoStopRingRunnable);
         mainHandler.postDelayed(autoStopRingRunnable, 35_000L);
@@ -183,29 +188,33 @@ public final class SipForegroundService extends Service {
     private void startVibrationAndRingtone() {
         mainHandler.post(() -> {
             if (!isRinging) return;
-            try {
-                if (vibrator != null && vibrator.hasVibrator()) {
-                    long[] pattern = new long[]{0, 450, 350, 450, 800};
-                    if (Build.VERSION.SDK_INT >= 26) {
-                        vibrator.vibrate(VibrationEffect.createWaveform(pattern, 0));
-                    } else {
-                        vibrator.vibrate(pattern, 0);
+            if (Prefs.isVibrateOnCall(this)) {
+                try {
+                    if (vibrator != null && vibrator.hasVibrator()) {
+                        long[] pattern = new long[]{0, 450, 350, 450, 800};
+                        if (Build.VERSION.SDK_INT >= 26) {
+                            vibrator.vibrate(VibrationEffect.createWaveform(pattern, 0));
+                        } else {
+                            vibrator.vibrate(pattern, 0);
+                        }
                     }
-                }
-            } catch (Exception ignored) {}
-            try {
-                Uri uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
-                if (ringtone != null && ringtone.isPlaying()) ringtone.stop();
-                ringtone = RingtoneManager.getRingtone(this, uri);
-                if (ringtone != null) {
-                    if (Build.VERSION.SDK_INT >= 28) ringtone.setLooping(true);
-                    ringtone.setAudioAttributes(new AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                        .build());
-                    ringtone.play();
-                }
-            } catch (Exception ignored) {}
+                } catch (Exception ignored) {}
+            }
+            if (Prefs.isSoundOnCall(this)) {
+                try {
+                    Uri uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_RINGTONE);
+                    if (ringtone != null && ringtone.isPlaying()) ringtone.stop();
+                    ringtone = RingtoneManager.getRingtone(this, uri);
+                    if (ringtone != null) {
+                        if (Build.VERSION.SDK_INT >= 28) ringtone.setLooping(true);
+                        ringtone.setAudioAttributes(new AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_NOTIFICATION_RINGTONE)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build());
+                        ringtone.play();
+                    }
+                } catch (Exception ignored) {}
+            }
         });
     }
 
