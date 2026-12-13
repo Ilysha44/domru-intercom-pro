@@ -1,0 +1,342 @@
+package com.ilysha44.domruintercom;
+
+import android.content.Context;
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
+import java.security.SecureRandom;
+import java.security.cert.X509Certificate;
+import java.util.ArrayList;
+import java.util.List;
+import javax.net.ssl.HttpsURLConnection;
+import javax.net.ssl.SSLContext;
+import javax.net.ssl.TrustManager;
+import javax.net.ssl.X509TrustManager;
+
+public final class DomruApi {
+    public static final String BASE = "https://myhome.proptech.ru";
+
+    static {
+        try {
+            TrustManager[] tm = new TrustManager[]{
+                new X509TrustManager() {
+                    public X509Certificate[] getAcceptedIssuers() { return new X509Certificate[0]; }
+                    public void checkClientTrusted(X509Certificate[] c, String a) {}
+                    public void checkServerTrusted(X509Certificate[] c, String a) {}
+                }
+            };
+            SSLContext sc = SSLContext.getInstance("TLS");
+            sc.init(null, tm, new SecureRandom());
+            HttpsURLConnection.setDefaultSSLSocketFactory(sc.getSocketFactory());
+            HttpsURLConnection.setDefaultHostnameVerifier((h, s) -> true);
+        } catch (Exception ignored) {}
+    }
+
+    public static class HttpResult {
+        public final int code;
+        public final byte[] body;
+        public HttpResult(int code, byte[] body) { this.code = code; this.body = body; }
+        public String text() { return new String(body, StandardCharsets.UTF_8); }
+    }
+
+    public static class SipCreds {
+        public final String realm, login, password;
+        public SipCreds(String r, String l, String p) { realm = r; login = l; password = p; }
+    }
+
+    public static class CallEventItem {
+        public final long timestamp;
+        public final boolean missed;
+        public CallEventItem(long ts, boolean missed) { this.timestamp = ts; this.missed = missed; }
+    }
+
+    private static String ua(String operator, String placeId) {
+        String op = (operator == null || operator.isEmpty()) ? "2" : operator;
+        String pid = (placeId == null || placeId.isEmpty()) ? "0" : placeId;
+        return "Samsung SMA528B | Android 15 | erth | 7.7.0 (7070001) | | " + op + " | 00000000-0000-0000-0000-000000000000 | " + pid;
+    }
+
+    public static HttpResult request(String method, String path, String token, String operator, String placeId, String jsonBody) throws Exception {
+        URL u = new URL(BASE + path);
+        HttpURLConnection conn = (HttpURLConnection) u.openConnection();
+        conn.setRequestMethod(method);
+        conn.setConnectTimeout(7000);
+        conn.setReadTimeout(8000);
+        conn.setRequestProperty("User-Agent", ua(operator, placeId));
+        if (operator != null && !operator.isEmpty()) conn.setRequestProperty("Operator", operator);
+        if (token != null && !token.isEmpty()) conn.setRequestProperty("Authorization", "Bearer " + token);
+        if (jsonBody != null) {
+            conn.setDoOutput(true);
+            conn.setRequestProperty("Content-Type", "application/json");
+            byte[] out = jsonBody.getBytes(StandardCharsets.UTF_8);
+            try (OutputStream os = conn.getOutputStream()) { os.write(out); }
+        }
+        int code = conn.getResponseCode();
+        InputStream is = (code >= 200 && code < 400) ? conn.getInputStream() : conn.getErrorStream();
+        ByteArrayOutputStream bos = new ByteArrayOutputStream();
+        if (is != null) {
+            byte[] buf = new byte[8192];
+            int n;
+            while ((n = is.read(buf)) > 0) bos.write(buf, 0, n);
+            is.close();
+        }
+        conn.disconnect();
+        return new HttpResult(code, bos.toByteArray());
+    }
+
+    public static String normalizePhone(String raw) {
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < raw.length(); i++) {
+            char c = raw.charAt(i);
+            if (c >= '0' && c <= '9') sb.append(c);
+        }
+        String d = sb.toString();
+        if (d.length() == 11 && d.startsWith("8")) d = "7" + d.substring(1);
+        else if (d.length() == 10) d = "7" + d;
+        return d;
+    }
+
+    public static List<JSONObject> lookupPhone(String phone) throws Exception {
+        String p = normalizePhone(phone);
+        HttpResult r = request("GET", "/auth/v2/login/" + p, null, null, null, null);
+        List<JSONObject> out = new ArrayList<>();
+        if (r.code == 200 || r.code == 300) {
+            String t = r.text().trim();
+            if (t.startsWith("[")) {
+                JSONArray arr = new JSONArray(t);
+                for (int i = 0; i < arr.length(); i++) out.add(arr.getJSONObject(i));
+            } else if (t.startsWith("{")) {
+                JSONObject obj = new JSONObject(t);
+                if (obj.has("data")) {
+                    Object d = obj.get("data");
+                    if (d instanceof JSONArray) {
+                        JSONArray arr = (JSONArray) d;
+                        for (int i = 0; i < arr.length(); i++) out.add(arr.getJSONObject(i));
+                    } else if (d instanceof JSONObject) {
+                        out.add((JSONObject) d);
+                    }
+                } else {
+                    out.add(obj);
+                }
+            }
+        }
+        return out;
+    }
+
+    public static boolean sendSms(String phone, JSONObject contract) throws Exception {
+        String p = normalizePhone(phone);
+        String op = String.valueOf(contract.optLong("operatorId", 2));
+        HttpResult r = request("POST", "/auth/v2/confirmation/" + p, null, op, null, contract.toString());
+        return r.code >= 200 && r.code < 300;
+    }
+
+    public static String confirmSms(String phone, JSONObject contract, String smsCode) throws Exception {
+        String p = normalizePhone(phone);
+        long op = contract.optLong("operatorId", 2);
+        JSONObject body = new JSONObject();
+        body.put("operatorId", op);
+        body.put("login", p);
+        body.put("accountId", contract.optString("accountId", null));
+        if (!contract.isNull("profileId")) body.put("profileId", contract.optString("profileId"));
+        else body.put("profileId", JSONObject.NULL);
+        body.put("confirm1", smsCode.trim());
+        body.put("confirm2", smsCode.trim());
+        body.put("subscriberId", contract.optString("subscriberId", ""));
+
+        HttpResult r = request("POST", "/auth/v2/auth/" + p + "/confirmation", null, String.valueOf(op), null, body.toString());
+        if (r.code >= 200 && r.code < 300) {
+            JSONObject obj = new JSONObject(r.text());
+            JSONObject data = obj.has("data") ? obj.optJSONObject("data") : obj;
+            if (data != null) {
+                String tok = data.optString("accessToken", data.optString("token", ""));
+                if (!tok.isEmpty()) return tok;
+            }
+        }
+        return null;
+    }
+
+    public static String[] autoDiscover(String token, String operator, String preferredPlaceId) throws Exception {
+        // Returns [placeId, doorId, cameraId, operator, label] or null
+        List<String[]> candidates = new ArrayList<>();
+        String defOp = (operator == null || operator.isEmpty()) ? "2" : operator;
+        if (preferredPlaceId != null && !preferredPlaceId.isEmpty()) {
+            candidates.add(new String[]{preferredPlaceId, defOp});
+        }
+        String[] eps = {"/rest/v3/subscriber-places", "/rest/v2/subscriberplaces", "/rest/v1/subscriberplaces"};
+        for (String ep : eps) {
+            try {
+                HttpResult r = request("GET", ep, token, defOp, preferredPlaceId, null);
+                if (r.code == 200) {
+                    JSONArray arr = new JSONObject(r.text()).optJSONArray("data");
+                    if (arr != null) {
+                        for (int i = 0; i < arr.length(); i++) {
+                            JSONObject item = arr.getJSONObject(i);
+                            JSONObject p = item.optJSONObject("place");
+                            if (p == null) p = item;
+                            String pid = p.optString("id", item.optString("placeId", ""));
+                            String op = p.optString("operatorId", defOp);
+                            if (!pid.isEmpty()) {
+                                boolean exists = false;
+                                for (String[] c : candidates) if (c[0].equals(pid)) exists = true;
+                                if (!exists) candidates.add(new String[]{pid, op});
+                            }
+                        }
+                        if (!candidates.isEmpty()) break;
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+
+        for (String[] cand : candidates) {
+            String pid = cand[0], op = cand[1];
+            HttpResult r2 = request("GET", "/rest/v1/places/" + pid + "/accesscontrols", token, op, pid, null);
+            if (r2.code != 200) continue;
+            JSONArray controls = new JSONObject(r2.text()).optJSONArray("data");
+            if (controls == null || controls.length() == 0) continue;
+            JSONObject chosen = controls.getJSONObject(0);
+            for (int i = 0; i < controls.length(); i++) {
+                JSONObject c = controls.getJSONObject(i);
+                if (c.optBoolean("allowOpen") && !c.optString("externalCameraId", "").isEmpty()) {
+                    chosen = c;
+                    break;
+                }
+            }
+            String doorId = chosen.optString("id", "");
+            String camId = chosen.optString("externalCameraId", "");
+            String label = chosen.optString("name", "Домофон Дом.ру").replaceAll("\\s+", " ").trim();
+            if (camId.isEmpty() || "null".equals(camId)) {
+                HttpResult rc = request("GET", "/rest/v1/forpost/cameras", token, op, pid, null);
+                if (rc.code == 200) {
+                    JSONArray cams = new JSONObject(rc.text()).optJSONArray("data");
+                    if (cams != null && cams.length() > 0) camId = cams.getJSONObject(0).optString("ID", "");
+                }
+            }
+            return new String[]{pid, doorId, camId, op, label};
+        }
+        return null;
+    }
+
+    public static boolean openDoor(Context ctx) {
+        try {
+            String pid = Prefs.getPlaceId(ctx);
+            String did = Prefs.getDoorId(ctx);
+            HttpResult r = request(
+                "POST",
+                "/rest/v1/places/" + pid + "/accesscontrols/" + did + "/actions",
+                Prefs.getToken(ctx),
+                Prefs.getOperator(ctx),
+                pid,
+                "{\"name\":\"accessControlOpen\"}"
+            );
+            return r.code >= 200 && r.code < 300;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    public static byte[] getLiveSnapshot(Context ctx) {
+        try {
+            String pid = Prefs.getPlaceId(ctx);
+            String did = Prefs.getDoorId(ctx);
+            HttpResult r = request(
+                "GET",
+                "/rest/v1/places/" + pid + "/accesscontrols/" + did + "/videosnapshots",
+                Prefs.getToken(ctx),
+                Prefs.getOperator(ctx),
+                pid,
+                null
+            );
+            if (r.code == 200 && r.body.length > 500 && (r.body[0] & 0xFF) == 0xFF && (r.body[1] & 0xFF) == 0xD8) {
+                return r.body;
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    public static String getLiveStreamUrl(Context ctx) {
+        try {
+            String camId = Prefs.getCameraId(ctx);
+            if (camId.isEmpty()) return null;
+            long ts = System.currentTimeMillis() / 1000L;
+            HttpResult r = request(
+                "GET",
+                "/rest/v1/forpost/cameras/" + camId + "/video?TS=" + ts + "&tz=10800&LightStream=0&Format=H264&Speed=-1.0",
+                Prefs.getToken(ctx),
+                Prefs.getOperator(ctx),
+                Prefs.getPlaceId(ctx),
+                null
+            );
+            if (r.code == 200) {
+                JSONObject data = new JSONObject(r.text()).optJSONObject("data");
+                if (data != null) return data.optString("URL", null);
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    public static SipCreds provisionSipDevice(Context ctx) {
+        try {
+            String pid = Prefs.getPlaceId(ctx);
+            String did = Prefs.getDoorId(ctx);
+            if (pid.isEmpty() || did.isEmpty()) return null;
+            JSONObject body = new JSONObject();
+            body.put("installationId", Prefs.getInstallationId(ctx));
+            HttpResult r = request(
+                "POST",
+                "/rest/v1/places/" + pid + "/accesscontrols/" + did + "/sipdevices",
+                Prefs.getToken(ctx),
+                Prefs.getOperator(ctx),
+                pid,
+                body.toString()
+            );
+            if (r.code >= 200 && r.code < 300) {
+                JSONObject data = new JSONObject(r.text()).optJSONObject("data");
+                if (data != null) {
+                    String realm = data.optString("realm", "");
+                    String login = data.optString("login", "");
+                    String pw = data.optString("password", "");
+                    if (!realm.isEmpty() && !login.isEmpty() && !pw.isEmpty()) {
+                        return new SipCreds(realm, login, pw);
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    public static List<CallEventItem> getCallEvents(Context ctx) {
+        List<CallEventItem> list = new ArrayList<>();
+        try {
+            String pid = Prefs.getPlaceId(ctx);
+            if (pid.isEmpty()) return list;
+            HttpResult r = request(
+                "GET",
+                "/rest/v1/places/" + pid + "/events",
+                Prefs.getToken(ctx),
+                Prefs.getOperator(ctx),
+                pid,
+                null
+            );
+            if (r.code == 200) {
+                JSONArray arr = new JSONObject(r.text()).optJSONArray("data");
+                if (arr != null) {
+                    for (int i = 0; i < arr.length() && list.size() < 25; i++) {
+                        JSONObject o = arr.getJSONObject(i);
+                        String t = o.optString("eventTypeName", "");
+                        if ("accessControlCallAccepted".equals(t) || "accessControlCallMissed".equals(t)) {
+                            long ts = Long.parseLong(o.optString("timestamp", "0"));
+                            list.add(new CallEventItem(ts, "accessControlCallMissed".equals(t)));
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {}
+        return list;
+    }
+}

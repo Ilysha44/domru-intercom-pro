@@ -14,6 +14,7 @@ UPDATABLE_FILES = [
     "api.py",
     "icons.py",
     "modals.py",
+    "sip_client.py",
     "tray.py",
     "updater.py",
     "domru.py",

@@ -547,6 +547,29 @@ class DomruAPI:
         except Exception as e:
             return None, str(e)
 
+    def provision_sip_device(self, installation_id: str) -> Optional[Dict[str, str]]:
+        """Register/fetch SIP credentials (realm, login, password) for instant incoming call INVITEs."""
+        if not self.place_id or not self.door_id:
+            return None
+        try:
+            r = self._post(
+                f"/rest/v1/places/{self.place_id}/accesscontrols/{self.door_id}/sipdevices",
+                {"installationId": installation_id},
+                timeout=8.0,
+            )
+            if 200 <= r.status_code < 300:
+                data = (r.json() or {}).get("data") or {}
+                if data.get("realm") and data.get("login") and data.get("password"):
+                    return {
+                        "id": str(data.get("id") or ""),
+                        "realm": str(data["realm"]),
+                        "login": str(data["login"]),
+                        "password": str(data["password"]),
+                    }
+        except Exception as e:
+            print("[API sipdevices error]:", e)
+        return None
+
     def open_door(self) -> Tuple[bool, str]:
         """Send unlock command to the intercom door."""
         path = f"/rest/v1/places/{self.place_id}/accesscontrols/{self.door_id}/actions"

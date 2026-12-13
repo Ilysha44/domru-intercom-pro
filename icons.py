@@ -4,7 +4,7 @@ from typing import Dict, Tuple
 import customtkinter as ctk
 from PIL import Image, ImageDraw, ImageOps
 
-SCALE = 4
+SCALE = 2
 
 
 def _canvas(size: int) -> Tuple[Image.Image, ImageDraw.ImageDraw, int]:
