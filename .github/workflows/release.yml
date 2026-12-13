@@ -1,0 +1,36 @@
+name: Create GitHub Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Package clean source archive
+        run: |
+          zip -r "domru-intercom-pro-${GITHUB_REF_NAME}-source.zip" \
+            api.py domru.py icons.py modals.py sip_client.py tray.py updater.py \
+            config.example.json requirements.txt start.bat README.md LICENSE android/ \
+            -x "android/*.apk" "android/*.idsig"
+
+      - name: Publish GitHub Release with APK and Source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "${GITHUB_REF_NAME}" \
+            "android/DomruIntercomPro.apk" \
+            "domru-intercom-pro-${GITHUB_REF_NAME}-source.zip" \
+            --title "Дом.ру Интерком Pro ${GITHUB_REF_NAME}" \
+            --notes "## Что нового в ${GITHUB_REF_NAME}
+          - **Android APK (`DomruIntercomPro.apk`)**: встроенный аппаратный видеоплеер HTTP-FLV (H.264 1080p + аудио, ~200 мс), фоновый TCP SIP-клиент (~0.1с звонки), мгновенное отключение вибрации и рингтона при открытии двери, вход по SMS, архив 72ч и проверка обновлений с GitHub Releases.
+          - **Windows Desktop**: мгновенная отрисовка за 1 кадр, 12x быстрее журнал событий, прямые SIP-вызовы, 72ч архив с превью на таймлайне, мультикамера, трей с умным сном и встроенный апдейтер.
+          - **Исходный код**: прикреплён архивом ниже (Desktop + Android)."

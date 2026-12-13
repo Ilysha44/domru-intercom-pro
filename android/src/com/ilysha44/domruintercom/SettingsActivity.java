@@ -1,12 +1,15 @@
 package com.ilysha44.domruintercom;
 
 import android.app.Activity;
+import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.view.View;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.EditText;
@@ -16,14 +19,25 @@ import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
+import java.io.ByteArrayOutputStream;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
 
 public final class SettingsActivity extends Activity {
+    public static final String APP_VERSION = "1.2.0";
+    public static final String GITHUB_REPO = "Ilysha44/domru-intercom-pro";
+
     private EditText ePhone, eSms, eToken, ePlace, eDoor, eCam, eOp, eLabel;
     private Spinner addrSpinner;
-    private TextView statusLbl;
+    private TextView statusLbl, updStatusLbl;
+    private Button checkUpdBtn, dlApkBtn;
+    private String latestApkUrl = "";
     private final List<JSONObject> contracts = new ArrayList<>();
     private final Handler ui = new Handler(Looper.getMainLooper());
 
@@ -125,6 +139,29 @@ public final class SettingsActivity extends Activity {
         eOp = input(root, "Operator ID (например 2)", Prefs.getOperator(this));
 
         Button saveBtn = btn(root, "СОХРАНИТЬ И ЗАПУСТИТЬ SIP", Color.parseColor("#3b82f6"), Color.WHITE);
+
+        section(root, "3. Обновления с GitHub (v" + APP_VERSION + ")");
+        updStatusLbl = new TextView(this);
+        updStatusLbl.setText("Нажмите «Проверить обновления», чтобы сверить версию с GitHub Releases");
+        updStatusLbl.setTextColor(Color.parseColor("#94a3b8"));
+        updStatusLbl.setTextSize(12);
+        updStatusLbl.setPadding(0, 0, 0, dp(8));
+        root.addView(updStatusLbl);
+
+        checkUpdBtn = btn(root, "Проверить обновления", Color.parseColor("#112240"), Color.parseColor("#93c5fd"));
+        dlApkBtn = btn(root, "⬇ Скачать новый APK", Color.parseColor("#10b981"), Color.WHITE);
+        dlApkBtn.setVisibility(View.GONE);
+        Button ghBtn = btn(root, "Открыть GitHub Releases", Color.parseColor("#161b26"), Color.parseColor("#f1f5f9"));
+
+        checkUpdBtn.setOnClickListener(v -> doCheckUpdates());
+        dlApkBtn.setOnClickListener(v -> {
+            if (!latestApkUrl.isEmpty()) {
+                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(latestApkUrl)));
+            }
+        });
+        ghBtn.setOnClickListener(v ->
+            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/" + GITHUB_REPO + "/releases")))
+        );
 
         findBtn.setOnClickListener(v -> doLookup());
         smsBtn.setOnClickListener(v -> doSendSms());
@@ -248,5 +285,86 @@ public final class SettingsActivity extends Activity {
                 setStatus("Ошибка: " + e.getMessage(), Color.parseColor("#fb7185"));
             }
         }).start();
+    }
+
+    private void doCheckUpdates() {
+        checkUpdBtn.setEnabled(false);
+        checkUpdBtn.setText("Проверяю...");
+        dlApkBtn.setVisibility(View.GONE);
+        updStatusLbl.setText("Связываюсь с GitHub Releases...");
+        updStatusLbl.setTextColor(Color.parseColor("#f59e0b"));
+
+        new Thread(() -> {
+            try {
+                URL u = new URL("https://api.github.com/repos/" + GITHUB_REPO + "/releases/latest");
+                HttpURLConnection c = (HttpURLConnection) u.openConnection();
+                c.setConnectTimeout(8000);
+                c.setReadTimeout(8000);
+                c.setRequestProperty("Accept", "application/vnd.github+json");
+                c.setRequestProperty("User-Agent", "DomruIntercomProAndroid/" + APP_VERSION);
+                int code = c.getResponseCode();
+                InputStream is = (code >= 200 && code < 300) ? c.getInputStream() : c.getErrorStream();
+                ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                if (is != null) {
+                    byte[] b = new byte[4096];
+                    int n;
+                    while ((n = is.read(b)) > 0) bos.write(b, 0, n);
+                    is.close();
+                }
+                c.disconnect();
+
+                if (code != 200) {
+                    ui.post(() -> {
+                        checkUpdBtn.setEnabled(true);
+                        checkUpdBtn.setText("Проверить обновления");
+                        updStatusLbl.setText("Релизы пока не найдены (HTTP " + code + ")");
+                        updStatusLbl.setTextColor(Color.parseColor("#fb7185"));
+                    });
+                    return;
+                }
+
+                JSONObject rel = new JSONObject(new String(bos.toByteArray(), StandardCharsets.UTF_8));
+                String tag = rel.optString("tag_name", "").trim();
+                String htmlUrl = rel.optString("html_url", "https://github.com/" + GITHUB_REPO + "/releases");
+                String apkUrl = htmlUrl;
+                JSONArray assets = rel.optJSONArray("assets");
+                if (assets != null) {
+                    for (int i = 0; i < assets.length(); i++) {
+                        JSONObject a = assets.getJSONObject(i);
+                        if (a.optString("name", "").toLowerCase().endsWith(".apk")) {
+                            apkUrl = a.optString("browser_download_url", htmlUrl);
+                            break;
+                        }
+                    }
+                }
+                String cleanRemote = tag.startsWith("v") ? tag.substring(1) : tag;
+                boolean newer = !cleanRemote.isEmpty() && !cleanRemote.equals(APP_VERSION);
+                final String finalApkUrl = apkUrl;
+
+                ui.post(() -> {
+                    checkUpdBtn.setEnabled(true);
+                    checkUpdBtn.setText("Проверить обновления");
+                    latestApkUrl = finalApkUrl;
+                    if (newer) {
+                        updStatusLbl.setText("★ Доступно обновление: " + tag + " (у вас v" + APP_VERSION + ")");
+                        updStatusLbl.setTextColor(Color.parseColor("#93c5fd"));
+                        dlApkBtn.setText("⬇ Скачать APK (" + tag + ")");
+                        dlApkBtn.setVisibility(View.VISIBLE);
+                    } else {
+                        updStatusLbl.setText("✓ Установлена актуальная версия (" + tag + ")");
+                        updStatusLbl.setTextColor(Color.parseColor("#34d399"));
+                        dlApkBtn.setText("⬇ Перескачать APK (" + tag + ")");
+                        dlApkBtn.setVisibility(View.VISIBLE);
+                    }
+                });
+            } catch (Exception e) {
+                ui.post(() -> {
+                    checkUpdBtn.setEnabled(true);
+                    checkUpdBtn.setText("Проверить обновления");
+                    updStatusLbl.setText("Ошибка связи с GitHub: " + e.getMessage());
+                    updStatusLbl.setTextColor(Color.parseColor("#fb7185"));
+                });
+            }
+        }, "AndroidUpdCheck").start();
     }
 }
