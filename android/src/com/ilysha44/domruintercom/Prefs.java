@@ -21,6 +21,8 @@ public final class Prefs {
         public String operator;
         public String installationId;
         public long quotaSeconds;
+        public double homeLat;
+        public double homeLon;
 
         public Account() {
             id = "acc_" + UUID.randomUUID().toString().substring(0, 6);
@@ -32,6 +34,13 @@ public final class Prefs {
             operator = "2";
             installationId = UUID.randomUUID().toString();
             quotaSeconds = 259200L; // 72h default
+            homeLat = Double.NaN;
+            homeLon = Double.NaN;
+        }
+
+        public boolean hasHomeLocation() {
+            return !Double.isNaN(homeLat) && !Double.isNaN(homeLon)
+                && Math.abs(homeLat) > 0.0001 && Math.abs(homeLon) > 0.0001;
         }
 
         public boolean isReady() {
@@ -52,6 +61,10 @@ public final class Prefs {
                 o.put("operator", operator);
                 o.put("installation_id", installationId);
                 o.put("quota_seconds", quotaSeconds);
+                if (hasHomeLocation()) {
+                    o.put("home_lat", homeLat);
+                    o.put("home_lon", homeLon);
+                }
             } catch (Exception ignored) {}
             return o;
         }
@@ -68,6 +81,10 @@ public final class Prefs {
             a.installationId = o.optString("installation_id", a.installationId);
             a.quotaSeconds = o.optLong("quota_seconds", 259200L);
             if (a.quotaSeconds < 3600L) a.quotaSeconds = 259200L;
+            if (o.has("home_lat") && o.has("home_lon")) {
+                a.homeLat = o.optDouble("home_lat", Double.NaN);
+                a.homeLon = o.optDouble("home_lon", Double.NaN);
+            }
             return a;
         }
     }
@@ -141,6 +158,22 @@ public final class Prefs {
         saveAccounts(ctx, list, aid);
     }
 
+    public static void updateActiveHomeLocation(Context ctx, double lat, double lon) {
+        List<Account> list = getAccounts(ctx);
+        String aid = getActiveAccount(ctx).id;
+        for (Account a : list) {
+            if (a.id.equals(aid)) {
+                a.homeLat = lat;
+                a.homeLon = lon;
+            }
+        }
+        saveAccounts(ctx, list, aid);
+    }
+
+    public static double getHomeLat(Context ctx) { return getActiveAccount(ctx).homeLat; }
+    public static double getHomeLon(Context ctx) { return getActiveAccount(ctx).homeLon; }
+    public static boolean hasHomeLocation(Context ctx) { return getActiveAccount(ctx).hasHomeLocation(); }
+
     // Convenience accessors delegating to active account
     public static String getToken(Context ctx) { return getActiveAccount(ctx).token; }
     public static String getPlaceId(Context ctx) { return getActiveAccount(ctx).placeId; }
@@ -199,5 +232,24 @@ public final class Prefs {
         int e = getDndEndHour(ctx);
         if (s <= e) return h >= s && h < e;
         return h >= s || h < e;
+    }
+
+    // Experimental: Proximity (GPS) + Gyroscope auto-open settings
+    public static final int PROX_MODE_GPS_GYRO = 0;     // Inside geofence + wrist twist gesture
+    public static final int PROX_MODE_GPS_AUTO = 1;     // Auto open on entering geofence after being away (motion verified)
+    public static final int PROX_MODE_GYRO_ONLY = 2;    // Wrist twist gesture anywhere (testing / quick open)
+
+    public static boolean isProxEnabled(Context ctx) { return sp(ctx).getBoolean("prox_enabled", false); }
+    public static int getProxRadiusMeters(Context ctx) { return sp(ctx).getInt("prox_radius_m", 30); }
+    public static int getProxMode(Context ctx) { return sp(ctx).getInt("prox_mode", PROX_MODE_GPS_GYRO); }
+    public static int getProxGyroSensitivity(Context ctx) { return sp(ctx).getInt("prox_gyro_sens", 1); }
+
+    public static void saveProxSettings(Context ctx, boolean enabled, int radiusMeters, int mode, int gyroSensitivity) {
+        sp(ctx).edit()
+            .putBoolean("prox_enabled", enabled)
+            .putInt("prox_radius_m", Math.max(10, Math.min(200, radiusMeters)))
+            .putInt("prox_mode", mode)
+            .putInt("prox_gyro_sens", Math.max(0, Math.min(2, gyroSensitivity)))
+            .apply();
     }
 }

@@ -7,6 +7,7 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.pm.ServiceInfo;
 import android.media.AudioAttributes;
 import android.media.Ringtone;
 import android.media.RingtoneManager;
@@ -26,16 +27,21 @@ public final class SipForegroundService extends Service {
     public static final String CH_CALL = "domru_incoming_call_v2";
     public static final int NOTIF_SERVICE_ID = 101;
     public static final int NOTIF_CALL_ID = 202;
+    public static final int NOTIF_AUTO_OPEN_ID = 303;
 
     public static final String ACTION_RESTART_SIP = "com.ilysha44.domruintercom.RESTART_SIP";
     public static final String ACTION_RING_ENDED = "com.ilysha44.domruintercom.RING_ENDED";
     public static final String ACTION_SIP_STATUS = "com.ilysha44.domruintercom.SIP_STATUS";
+    public static final String ACTION_PROX_STATUS = "com.ilysha44.domruintercom.PROX_STATUS";
 
     private static volatile SipForegroundService instance;
     private static volatile boolean sipRegistered = false;
     private static volatile boolean isRinging = false;
+    private static volatile String lastProxStatus = "";
+    private static volatile boolean lastProxInZone = false;
 
     private DomruSipClient sipClient;
+    private ProximityGyroController proxController;
     private Vibrator vibrator;
     private Ringtone ringtone;
     private PowerManager.WakeLock wakeLock;
@@ -45,6 +51,8 @@ public final class SipForegroundService extends Service {
 
     public static boolean isSipRegistered() { return sipRegistered; }
     public static boolean isCurrentlyRinging() { return isRinging; }
+    public static String getLastProxStatus() { return lastProxStatus; }
+    public static boolean isLastProxInZone() { return lastProxInZone; }
 
     public static void startOrRefresh(Context ctx) {
         if (!Prefs.isConfigured(ctx)) return;
@@ -79,8 +87,43 @@ public final class SipForegroundService extends Service {
         instance = this;
         vibrator = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
         createChannels();
-        startForeground(NOTIF_SERVICE_ID, buildServiceNotification(false));
+        promoteForeground(false);
         registerNetworkCallback();
+        proxController = new ProximityGyroController(this, new ProximityGyroController.Callback() {
+            @Override
+            public void onProximityStatus(String statusText, float distanceMeters, boolean inZone, boolean gyroArmed, float lastOmega) {
+                lastProxStatus = statusText;
+                lastProxInZone = inZone;
+                Intent st = new Intent(ACTION_PROX_STATUS);
+                st.setPackage(getPackageName());
+                st.putExtra("status", statusText);
+                st.putExtra("distance", distanceMeters);
+                st.putExtra("in_zone", inZone);
+                st.putExtra("gyro_armed", gyroArmed);
+                st.putExtra("omega", lastOmega);
+                sendBroadcast(st);
+            }
+
+            @Override
+            public void onAutoDoorTriggered(String reason) {
+                showAutoOpenNotification(reason);
+            }
+        });
+    }
+
+    private void promoteForeground(boolean online) {
+        Notification n = buildServiceNotification(online);
+        if (Build.VERSION.SDK_INT >= 29) {
+            int fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC;
+            if (Prefs.isProxEnabled(this) && ProximityGyroController.hasLocationPermission(this)) {
+                fgsType |= ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION;
+            }
+            try {
+                startForeground(NOTIF_SERVICE_ID, n, fgsType);
+                return;
+            } catch (Exception ignored) {}
+        }
+        startForeground(NOTIF_SERVICE_ID, n);
     }
 
     @Override
@@ -89,6 +132,8 @@ public final class SipForegroundService extends Service {
             stopSelf();
             return START_NOT_STICKY;
         }
+        promoteForeground(sipRegistered);
+        if (proxController != null) proxController.startOrRefresh();
         if (sipClient == null || (intent != null && ACTION_RESTART_SIP.equals(intent.getAction()))) {
             connectSipAsync();
         }
@@ -309,9 +354,23 @@ public final class SipForegroundService extends Service {
         nm.createNotificationChannel(call);
     }
 
+    private void showAutoOpenNotification(String reason) {
+        try {
+            Notification n = new Notification.Builder(this, CH_SERVICE)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle("🔓 Дверь открыта")
+                .setContentText(reason)
+                .setAutoCancel(true)
+                .build();
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) nm.notify(NOTIF_AUTO_OPEN_ID, n);
+        } catch (Exception ignored) {}
+    }
+
     @Override
     public void onDestroy() {
         stopLocalAlertAndDecline();
+        if (proxController != null) proxController.stop();
         if (sipClient != null) sipClient.stop();
         try {
             ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);

@@ -1,11 +1,20 @@
 package com.ilysha44.domruintercom;
 
+import android.Manifest;
 import android.app.Activity;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.location.Location;
+import android.location.LocationListener;
+import android.location.LocationManager;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -37,13 +46,16 @@ import java.util.List;
 import java.util.Locale;
 
 public final class SettingsActivity extends Activity {
-    public static final String APP_VERSION = "1.3.0";
+    public static final String APP_VERSION = "1.4.0";
     public static final String GITHUB_REPO = "Ilysha44/domru-intercom-pro";
+    private static final int REQ_LOC_PERM = 77;
+    private static final int REQ_BG_LOC_PERM = 78;
 
     private static final String[] TAB_NAMES = {
-        "Аккаунты", "Вход по SMS", "Подключение", "Поведение", "Звонки", "Обновления"
+        "Аккаунты", "Вход по SMS", "Подключение", "Поведение", "Звонки", "🧪 Эксперименты", "Обновления"
     };
     private static final int[] COURIER_OPTS = {5, 15, 30, 60};
+    private static final int[] RADIUS_OPTS = {15, 25, 30, 50, 80, 100};
 
     private static class SettingCard {
         final int tabIndex;
@@ -64,12 +76,26 @@ public final class SettingsActivity extends Activity {
     private int currentAccIdx = 0;
     private boolean suppressAccSpinner = false;
 
-    private TextView statusLbl, smsStatusLbl, connStatusLbl, updStatusLbl, accSummaryLbl, emptySearchLbl;
+    private TextView statusLbl, smsStatusLbl, connStatusLbl, updStatusLbl, accSummaryLbl, emptySearchLbl, proxLiveStatusLbl;
     private EditText searchEt;
     private Spinner accSpinner, addrSpinner, courierSpinner, dndStartSpinner, dndEndSpinner;
-    private EditText eLabel, ePhone, eSms, eToken, ePlace, eDoor, eCam, eOp;
-    private Switch swConfirmOpen, swLightStream, swSoundCall, swVibrateCall, swDnd, swUpdOnStart;
-    private Button checkUpdBtn, dlApkBtn;
+    private Spinner proxModeSpinner, proxRadiusSpinner, proxSensSpinner;
+    private EditText eLabel, ePhone, eSms, eToken, ePlace, eDoor, eCam, eOp, eHomeLat, eHomeLon;
+    private Switch swConfirmOpen, swLightStream, swSoundCall, swVibrateCall, swDnd, swUpdOnStart, swProxEnabled;
+    private Button checkUpdBtn, dlApkBtn, grabLocBtn;
+    private boolean pendingGrabAfterPerm = false;
+
+    private final BroadcastReceiver proxReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            String st = intent.getStringExtra("status");
+            boolean inZone = intent.getBooleanExtra("in_zone", false);
+            if (proxLiveStatusLbl != null && st != null) {
+                proxLiveStatusLbl.setText("Статус: " + st);
+                proxLiveStatusLbl.setTextColor(Color.parseColor(inZone ? "#34d399" : "#93c5fd"));
+            }
+        }
+    };
 
     private String latestApkUrl = "";
     private final List<JSONObject> contracts = new ArrayList<>();
@@ -308,6 +334,7 @@ public final class SettingsActivity extends Activity {
         buildConnectionTab(body);
         buildBehaviorTab(body);
         buildCallsTab(body);
+        buildExperimentsTab(body);
         buildUpdatesTab(body);
 
         sv.addView(body);
@@ -559,8 +586,129 @@ public final class SettingsActivity extends Activity {
         card.addView(hRow);
     }
 
+    private void buildExperimentsTab(LinearLayout body) {
+        LinearLayout card = makeCard(body, 5, "🧪 Автооткрытие по координатам и гироскопу (β)",
+            "эксперимент gps координаты геозона приближение гироскоп жест взмах поворот автооткрытие локация");
+
+        proxLiveStatusLbl = new TextView(this);
+        String lastSt = SipForegroundService.getLastProxStatus();
+        proxLiveStatusLbl.setText(lastSt != null && !lastSt.isEmpty()
+            ? ("Статус: " + lastSt)
+            : "Статус: " + (Prefs.isProxEnabled(this) ? "Ожидание..." : "Выключено"));
+        proxLiveStatusLbl.setTextColor(Color.parseColor("#93c5fd"));
+        proxLiveStatusLbl.setTextSize(12);
+        proxLiveStatusLbl.setTypeface(null, Typeface.BOLD);
+        proxLiveStatusLbl.setBackground(box(Color.parseColor("#0d1a30"), Color.parseColor("#233a63"), 8));
+        proxLiveStatusLbl.setPadding(dp(10), dp(8), dp(10), dp(8));
+        LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        stLp.bottomMargin = dp(8);
+        card.addView(proxLiveStatusLbl, stLp);
+
+        swProxEnabled = switchRow(card,
+            "Включить автооткрытие по приближению",
+            "Использует GPS и гироскоп (гироскоп включается только рядом с домом для экономии батареи)",
+            Prefs.isProxEnabled(this));
+
+        hintLabel(card, "Режим срабатывания:");
+        proxModeSpinner = new Spinner(this);
+        proxModeSpinner.setBackground(box(Color.parseColor("#161b26"), Color.parseColor("#232a3b"), 9));
+        String[] modes = {
+            "GPS + жест гироскопом (рекомендуется)",
+            "Авто при входе в зону (после прогулки + движение)",
+            "Только жест гироскопом (тест дома / без GPS)"
+        };
+        proxModeSpinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, modes));
+        int curMode = Prefs.getProxMode(this);
+        proxModeSpinner.setSelection(Math.max(0, Math.min(modes.length - 1, curMode)));
+        LinearLayout.LayoutParams mLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(44));
+        mLp.bottomMargin = dp(8);
+        card.addView(proxModeSpinner, mLp);
+
+        LinearLayout twoSpin = new LinearLayout(this);
+        twoSpin.setOrientation(LinearLayout.HORIZONTAL);
+
+        LinearLayout colRad = new LinearLayout(this);
+        colRad.setOrientation(LinearLayout.VERTICAL);
+        hintLabel(colRad, "Радиус у подъезда:");
+        proxRadiusSpinner = new Spinner(this);
+        proxRadiusSpinner.setBackground(box(Color.parseColor("#161b26"), Color.parseColor("#232a3b"), 9));
+        List<String> rLbls = new ArrayList<>();
+        int curRad = Prefs.getProxRadiusMeters(this);
+        int rSel = 2;
+        for (int i = 0; i < RADIUS_OPTS.length; i++) {
+            rLbls.add(RADIUS_OPTS[i] + " м");
+            if (RADIUS_OPTS[i] == curRad) rSel = i;
+        }
+        proxRadiusSpinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, rLbls));
+        proxRadiusSpinner.setSelection(rSel);
+        colRad.addView(proxRadiusSpinner, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42)));
+        LinearLayout.LayoutParams crLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.9f);
+        crLp.rightMargin = dp(8);
+        twoSpin.addView(colRad, crLp);
+
+        LinearLayout colSens = new LinearLayout(this);
+        colSens.setOrientation(LinearLayout.VERTICAL);
+        hintLabel(colSens, "Чувствительность гироскопа:");
+        proxSensSpinner = new Spinner(this);
+        proxSensSpinner.setBackground(box(Color.parseColor("#161b26"), Color.parseColor("#232a3b"), 9));
+        String[] sensOpts = {"Низкая (резко)", "Средняя", "Высокая (лёгкий)"};
+        proxSensSpinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, sensOpts));
+        proxSensSpinner.setSelection(Math.max(0, Math.min(2, Prefs.getProxGyroSensitivity(this))));
+        colSens.addView(proxSensSpinner, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42)));
+        twoSpin.addView(colSens, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.1f));
+
+        LinearLayout.LayoutParams tsLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        tsLp.bottomMargin = dp(10);
+        card.addView(twoSpin, tsLp);
+
+        hintLabel(card, "Координаты этого подъезда (встаньте у двери и нажмите кнопку):");
+        LinearLayout coordRow = new LinearLayout(this);
+        coordRow.setOrientation(LinearLayout.HORIZONTAL);
+        eHomeLat = new EditText(this);
+        eHomeLat.setHint("Широта (lat)");
+        eHomeLat.setHintTextColor(Color.parseColor("#5d6a82"));
+        eHomeLat.setTextColor(Color.parseColor("#f1f5f9"));
+        eHomeLat.setTextSize(13);
+        eHomeLat.setSingleLine(true);
+        eHomeLat.setBackground(box(Color.parseColor("#161b26"), Color.parseColor("#232a3b"), 9));
+        eHomeLat.setPadding(dp(10), dp(9), dp(10), dp(9));
+        LinearLayout.LayoutParams latLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        latLp.rightMargin = dp(6);
+        coordRow.addView(eHomeLat, latLp);
+
+        eHomeLon = new EditText(this);
+        eHomeLon.setHint("Долгота (lon)");
+        eHomeLon.setHintTextColor(Color.parseColor("#5d6a82"));
+        eHomeLon.setTextColor(Color.parseColor("#f1f5f9"));
+        eHomeLon.setTextSize(13);
+        eHomeLon.setSingleLine(true);
+        eHomeLon.setBackground(box(Color.parseColor("#161b26"), Color.parseColor("#232a3b"), 9));
+        eHomeLon.setPadding(dp(10), dp(9), dp(10), dp(9));
+        coordRow.addView(eHomeLon, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        LinearLayout.LayoutParams cRowLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        cRowLp.bottomMargin = dp(8);
+        card.addView(coordRow, cRowLp);
+
+        grabLocBtn = btn(card, "📍 Запомнить текущие координаты подъезда", Color.parseColor("#112240"), Color.parseColor("#93c5fd"));
+        grabLocBtn.setOnClickListener(v -> grabCurrentLocation());
+
+        Button bgPermBtn = btn(card, "🔐 Разрешить GPS в фоне (для выкл. экрана)", Color.parseColor("#1e2536"), Color.parseColor("#cbd5e1"));
+        bgPermBtn.setOnClickListener(v -> requestBackgroundLocationPerm());
+
+        TextView tip = new TextView(this);
+        tip.setText("💡 Жест гироскопом: сделайте 2 быстрых поворота кистью туда-обратно (как повернуть ключ в замке). Защита от случайного открытия в кармане и на диване включена.");
+        tip.setTextColor(Color.parseColor("#94a3b8"));
+        tip.setTextSize(11);
+        tip.setPadding(dp(2), dp(2), dp(2), 0);
+        card.addView(tip);
+    }
+
     private void buildUpdatesTab(LinearLayout body) {
-        LinearLayout card = makeCard(body, 5, "Обновления с GitHub (v" + APP_VERSION + ")",
+        LinearLayout card = makeCard(body, 6, "Обновления с GitHub (v" + APP_VERSION + ")",
             "обновление апдейт версия github apk скачать релиз проверить");
 
         swUpdOnStart = switchRow(card,
@@ -640,6 +788,17 @@ public final class SettingsActivity extends Activity {
         a.cameraId = eCam.getText().toString().trim();
         String op = eOp.getText().toString().trim();
         a.operator = op.isEmpty() ? "2" : op;
+        try {
+            String sLat = eHomeLat.getText().toString().trim().replace(',', '.');
+            String sLon = eHomeLon.getText().toString().trim().replace(',', '.');
+            if (!sLat.isEmpty() && !sLon.isEmpty()) {
+                a.homeLat = Double.parseDouble(sLat);
+                a.homeLon = Double.parseDouble(sLon);
+            } else {
+                a.homeLat = Double.NaN;
+                a.homeLon = Double.NaN;
+            }
+        } catch (Exception ignored) {}
     }
 
     private void loadAccountToUi(Prefs.Account a) {
@@ -649,6 +808,13 @@ public final class SettingsActivity extends Activity {
         eDoor.setText(a.doorId);
         eCam.setText(a.cameraId);
         eOp.setText(a.operator.isEmpty() ? "2" : a.operator);
+        if (a.hasHomeLocation()) {
+            eHomeLat.setText(String.format(Locale.US, "%.6f", a.homeLat));
+            eHomeLon.setText(String.format(Locale.US, "%.6f", a.homeLon));
+        } else {
+            eHomeLat.setText("");
+            eHomeLon.setText("");
+        }
         long qh = Math.max(1L, Math.round(a.quotaSeconds / 3600.0));
         accSummaryLbl.setText(a.isReady()
             ? ("✓ Настроен • Place " + a.placeId + " • Door " + a.doorId + " • Архив " + qh + "ч")
@@ -672,9 +838,143 @@ public final class SettingsActivity extends Activity {
             dndEndSpinner.getSelectedItemPosition(),
             swUpdOnStart.isChecked()
         );
+        int rIdx = Math.max(0, Math.min(RADIUS_OPTS.length - 1, proxRadiusSpinner.getSelectedItemPosition()));
+        boolean proxOn = swProxEnabled.isChecked();
+        int proxMode = proxModeSpinner.getSelectedItemPosition();
+        Prefs.saveProxSettings(
+            this,
+            proxOn,
+            RADIUS_OPTS[rIdx],
+            proxMode,
+            proxSensSpinner.getSelectedItemPosition()
+        );
+        if (proxOn && proxMode != Prefs.PROX_MODE_GYRO_ONLY && !ProximityGyroController.hasLocationPermission(this)) {
+            requestPermissions(new String[]{
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION
+            }, REQ_LOC_PERM);
+            Toast.makeText(this, "Выдайте разрешение на геолокацию для автооткрытия", Toast.LENGTH_LONG).show();
+            return;
+        }
         SipForegroundService.startOrRefresh(this);
         Toast.makeText(this, "Настройки сохранены!", Toast.LENGTH_SHORT).show();
         finish();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        IntentFilter f = new IntentFilter(SipForegroundService.ACTION_PROX_STATUS);
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(proxReceiver, f, Context.RECEIVER_NOT_EXPORTED);
+        else registerReceiver(proxReceiver, f);
+    }
+
+    @Override
+    protected void onPause() {
+        try { unregisterReceiver(proxReceiver); } catch (Exception ignored) {}
+        super.onPause();
+    }
+
+    private void grabCurrentLocation() {
+        if (!ProximityGyroController.hasLocationPermission(this)) {
+            pendingGrabAfterPerm = true;
+            requestPermissions(new String[]{
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION
+            }, REQ_LOC_PERM);
+            return;
+        }
+        LocationManager lm = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
+        if (lm == null) {
+            Toast.makeText(this, "GPS недоступен на устройстве", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        proxLiveStatusLbl.setText("Статус: Определяю точные координаты GPS...");
+        proxLiveStatusLbl.setTextColor(Color.parseColor("#fcd34d"));
+        grabLocBtn.setEnabled(false);
+
+        Location cached = ProximityGyroController.getBestLastKnown(lm);
+        if (cached != null && (System.currentTimeMillis() - cached.getTime()) < 60_000L) {
+            applyGrabbedLocation(cached);
+        }
+
+        final LocationListener oneShot = new LocationListener() {
+            @Override
+            public void onLocationChanged(Location loc) {
+                if (loc != null) {
+                    applyGrabbedLocation(loc);
+                    try { lm.removeUpdates(this); } catch (Exception ignored) {}
+                    grabLocBtn.setEnabled(true);
+                }
+            }
+            @Override public void onStatusChanged(String p, int s, Bundle e) {}
+            @Override public void onProviderEnabled(String p) {}
+            @Override public void onProviderDisabled(String p) {}
+        };
+        try {
+            if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
+                lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 500L, 0f, oneShot, Looper.getMainLooper());
+            }
+            if (lm.isProviderEnabled(LocationManager.NETWORK_PROVIDER)) {
+                lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 500L, 0f, oneShot, Looper.getMainLooper());
+            }
+        } catch (SecurityException ignored) {}
+
+        ui.postDelayed(() -> {
+            try { lm.removeUpdates(oneShot); } catch (Exception ignored) {}
+            grabLocBtn.setEnabled(true);
+            if (eHomeLat.getText().toString().trim().isEmpty()) {
+                Location fallback = ProximityGyroController.getBestLastKnown(lm);
+                if (fallback != null) applyGrabbedLocation(fallback);
+                else {
+                    proxLiveStatusLbl.setText("Статус: Не удалось получить GPS — включите геолокацию на телефоне");
+                    proxLiveStatusLbl.setTextColor(Color.parseColor("#fb7185"));
+                }
+            }
+        }, 8000L);
+    }
+
+    private void applyGrabbedLocation(Location loc) {
+        eHomeLat.setText(String.format(Locale.US, "%.6f", loc.getLatitude()));
+        eHomeLon.setText(String.format(Locale.US, "%.6f", loc.getLongitude()));
+        syncUiToCurrentAccount();
+        int acc = Math.round(loc.hasAccuracy() ? loc.getAccuracy() : 0f);
+        proxLiveStatusLbl.setText("✓ Координаты записаны (точность ±" + acc + " м) — нажмите «СОХРАНИТЬ»");
+        proxLiveStatusLbl.setTextColor(Color.parseColor("#34d399"));
+    }
+
+    private void requestBackgroundLocationPerm() {
+        if (!ProximityGyroController.hasLocationPermission(this)) {
+            requestPermissions(new String[]{
+                Manifest.permission.ACCESS_FINE_LOCATION,
+                Manifest.permission.ACCESS_COARSE_LOCATION
+            }, REQ_LOC_PERM);
+            return;
+        }
+        if (Build.VERSION.SDK_INT >= 29) {
+            if (checkSelfPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{Manifest.permission.ACCESS_BACKGROUND_LOCATION}, REQ_BG_LOC_PERM);
+            } else {
+                Toast.makeText(this, "Фоновый доступ к GPS уже разрешён ✓", Toast.LENGTH_SHORT).show();
+            }
+        } else {
+            Toast.makeText(this, "Доступ к GPS уже разрешён ✓", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    @Override
+    public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults);
+        if (requestCode == REQ_LOC_PERM && ProximityGyroController.hasLocationPermission(this)) {
+            if (pendingGrabAfterPerm) {
+                pendingGrabAfterPerm = false;
+                grabCurrentLocation();
+            } else {
+                Toast.makeText(this, "GPS разрешён! Нажмите «СОХРАНИТЬ» ещё раз.", Toast.LENGTH_SHORT).show();
+            }
+        } else if (requestCode == REQ_BG_LOC_PERM) {
+            Toast.makeText(this, "Настройки фонового GPS обновлены", Toast.LENGTH_SHORT).show();
+        }
     }
 
     private void setStatus(String msg, int color) {

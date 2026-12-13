@@ -45,7 +45,7 @@ public final class MainActivity extends Activity {
     private static final int REQ_FULLSCREEN = 44;
     private static boolean checkedUpdatesThisLaunch = false;
 
-    private TextView titleLbl, sipBadge, streamBadge, evHdr, updateBanner;
+    private TextView titleLbl, sipBadge, streamBadge, evHdr, updateBanner, proxBanner;
     private SurfaceView surfaceView;
     private Button openBtn, courierBtn, muteBtn, hdBtn, liveBtn, fsBtn;
     private LinearLayout eventsBox, titleCol;
@@ -62,7 +62,14 @@ public final class MainActivity extends Activity {
     private final BroadcastReceiver sipReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
-            updateSipBadge(intent.getBooleanExtra("registered", false));
+            if (SipForegroundService.ACTION_PROX_STATUS.equals(intent.getAction())) {
+                updateProxBanner(
+                    intent.getStringExtra("status"),
+                    intent.getBooleanExtra("in_zone", false)
+                );
+            } else {
+                updateSipBadge(intent.getBooleanExtra("registered", false));
+            }
         }
     };
 
@@ -141,6 +148,19 @@ public final class MainActivity extends Activity {
             }
         });
         root.addView(updateBanner, new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        // Optional Experimental Proximity + Gyro Live Strip
+        proxBanner = new TextView(this);
+        proxBanner.setTextColor(Color.parseColor("#93c5fd"));
+        proxBanner.setTextSize(11);
+        proxBanner.setTypeface(null, Typeface.BOLD);
+        proxBanner.setGravity(Gravity.CENTER);
+        proxBanner.setBackgroundColor(Color.parseColor("#0c1829"));
+        proxBanner.setPadding(dp(12), dp(6), dp(12), dp(6));
+        proxBanner.setVisibility(View.GONE);
+        proxBanner.setOnClickListener(v -> startActivity(new Intent(this, SettingsActivity.class)));
+        root.addView(proxBanner, new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         // Embedded Hardware Video Player (16:9 SurfaceView + Live/Archive badge + Fullscreen button)
@@ -403,8 +423,11 @@ public final class MainActivity extends Activity {
         refreshHeaderTitle();
         updateCourierBtn();
         updateSipBadge(SipForegroundService.isSipRegistered());
+        updateProxBanner(SipForegroundService.getLastProxStatus(), SipForegroundService.isLastProxInZone());
 
-        IntentFilter f = new IntentFilter(SipForegroundService.ACTION_SIP_STATUS);
+        IntentFilter f = new IntentFilter();
+        f.addAction(SipForegroundService.ACTION_SIP_STATUS);
+        f.addAction(SipForegroundService.ACTION_PROX_STATUS);
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(sipReceiver, f, Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(sipReceiver, f);
 
@@ -514,6 +537,20 @@ public final class MainActivity extends Activity {
         hdBtn.setText(lightStream ? "SD" : "HD");
         hdBtn.setTextColor(Color.parseColor(lightStream ? "#94a3b8" : "#93c5fd"));
         startStream(activeArchiveTs);
+    }
+
+    private void updateProxBanner(String status, boolean inZone) {
+        ui.post(() -> {
+            if (!Prefs.isProxEnabled(this)) {
+                proxBanner.setVisibility(View.GONE);
+                return;
+            }
+            proxBanner.setVisibility(View.VISIBLE);
+            String txt = (status == null || status.isEmpty()) ? "Ожидание GPS / гироскопа..." : status;
+            proxBanner.setText("🧪 " + txt);
+            proxBanner.setTextColor(Color.parseColor(inZone ? "#34d399" : "#93c5fd"));
+            proxBanner.setBackgroundColor(Color.parseColor(inZone ? "#0b251c" : "#0c1829"));
+        });
     }
 
     private void updateSipBadge(boolean online) {
