@@ -260,13 +260,20 @@ public final class DomruApi {
     }
 
     public static String getLiveStreamUrl(Context ctx) {
+        return getStreamUrl(ctx, -1L, false);
+    }
+
+    public static String getStreamUrl(Context ctx, long archiveTs, boolean lightStream) {
         try {
             String camId = Prefs.getCameraId(ctx);
             if (camId.isEmpty()) return null;
-            long ts = System.currentTimeMillis() / 1000L;
+            boolean isArchive = archiveTs > 0;
+            long ts = isArchive ? archiveTs : (System.currentTimeMillis() / 1000L);
+            String speed = isArchive ? "1.0" : "-1.0";
+            String ls = lightStream ? "1" : "0";
             HttpResult r = request(
                 "GET",
-                "/rest/v1/forpost/cameras/" + camId + "/video?TS=" + ts + "&tz=10800&LightStream=0&Format=H264&Speed=-1.0",
+                "/rest/v1/forpost/cameras/" + camId + "/video?TS=" + ts + "&tz=10800&LightStream=" + ls + "&Format=H264&Speed=" + speed,
                 Prefs.getToken(ctx),
                 Prefs.getOperator(ctx),
                 Prefs.getPlaceId(ctx),

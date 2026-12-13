@@ -6,8 +6,6 @@ import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
-import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -16,16 +14,18 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.Gravity;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
 import android.view.WindowManager;
 import android.widget.Button;
-import android.widget.ImageView;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.TextView;
 
 public final class IncomingCallActivity extends Activity {
-    private ImageView previewImg;
     private TextView statusLbl;
     private Button openBtn;
+    private FlvHardwarePlayer player;
     private volatile boolean active = true;
     private final Handler ui = new Handler(Looper.getMainLooper());
 
@@ -65,7 +65,7 @@ public final class IncomingCallActivity extends Activity {
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
         root.setBackgroundColor(Color.parseColor("#090b10"));
-        root.setPadding(dp(18), dp(28), dp(18), dp(28));
+        root.setPadding(dp(16), dp(28), dp(16), dp(28));
 
         TextView badge = new TextView(this);
         badge.setText("● ВХОДЯЩИЙ ЗВОНОК");
@@ -88,19 +88,25 @@ public final class IncomingCallActivity extends Activity {
         root.addView(title);
 
         statusLbl = new TextView(this);
-        statusLbl.setText("Кто-то звонит в подъезд...");
+        statusLbl.setText("Подключаю живое видео...");
         statusLbl.setTextColor(Color.parseColor("#94a3b8"));
         statusLbl.setTextSize(14);
         statusLbl.setGravity(Gravity.CENTER);
         statusLbl.setPadding(0, 0, 0, dp(16));
         root.addView(statusLbl);
 
-        previewImg = new ImageView(this);
-        previewImg.setBackgroundColor(Color.parseColor("#050608"));
-        previewImg.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        LinearLayout.LayoutParams imgLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
-        imgLp.bottomMargin = dp(22);
-        root.addView(previewImg, imgLp);
+        // Live hardware H.264 16:9 SurfaceView right on the lockscreen!
+        int screenW = getResources().getDisplayMetrics().widthPixels;
+        int playerH = Math.round((screenW - dp(32)) * 9f / 16f);
+        FrameLayout vidWrap = new FrameLayout(this);
+        vidWrap.setBackgroundColor(Color.parseColor("#050608"));
+        SurfaceView sv = new SurfaceView(this);
+        vidWrap.addView(sv, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        LinearLayout spacerTop = new LinearLayout(this);
+        spacerTop.setGravity(Gravity.CENTER);
+        spacerTop.addView(vidWrap, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, playerH));
+        root.addView(spacerTop, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
         openBtn = new Button(this);
         openBtn.setText("ОТКРЫТЬ ДВЕРЬ");
@@ -110,6 +116,7 @@ public final class IncomingCallActivity extends Activity {
         openBtn.setBackground(pill(Color.parseColor("#10b981"), 16));
         openBtn.setAllCaps(false);
         LinearLayout.LayoutParams btnLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(60));
+        btnLp.topMargin = dp(18);
         btnLp.bottomMargin = dp(12);
         root.addView(openBtn, btnLp);
 
@@ -121,6 +128,33 @@ public final class IncomingCallActivity extends Activity {
         declineBtn.setBackground(pill(Color.parseColor("#2b1218"), 14));
         declineBtn.setAllCaps(false);
         root.addView(declineBtn, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(50)));
+
+        player = new FlvHardwarePlayer(new FlvHardwarePlayer.Callback() {
+            @Override
+            public void onStateChanged(String stateText, boolean playing) {
+                if (active) {
+                    ui.post(() -> statusLbl.setText(playing ? "● Прямой эфир с подъезда" : stateText));
+                }
+            }
+            @Override
+            public void onVideoSize(int width, int height) {}
+        });
+        player.setMuted(true); // Muted while phone is ringing so audio doesn't clash
+
+        sv.getHolder().addCallback(new SurfaceHolder.Callback() {
+            @Override
+            public void surfaceCreated(SurfaceHolder holder) {
+                player.setSurface(holder.getSurface());
+                new Thread(() -> {
+                    String url = DomruApi.getStreamUrl(IncomingCallActivity.this, -1L, false);
+                    if (url != null && active) player.playUrl(url);
+                }, "CallVidStart").start();
+            }
+            @Override
+            public void surfaceChanged(SurfaceHolder holder, int f, int w, int h) { player.setSurface(holder.getSurface()); }
+            @Override
+            public void surfaceDestroyed(SurfaceHolder holder) { player.stop(); player.setSurface(null); }
+        });
 
         openBtn.setOnClickListener(v -> {
             // 0ms INSTANT stop of vibration + ringtone + SIP call BEFORE HTTP even finishes!
@@ -134,7 +168,7 @@ public final class IncomingCallActivity extends Activity {
                 ui.post(() -> {
                     openBtn.setText(ok ? "✓ ДВЕРЬ ОТКРЫТА" : "Ошибка открытия");
                     statusLbl.setText(ok ? "Замок открыт!" : "Не удалось открыть");
-                    ui.postDelayed(this::finish, 1100);
+                    ui.postDelayed(this::finish, 1000);
                 });
             }).start();
         });
@@ -150,26 +184,12 @@ public final class IncomingCallActivity extends Activity {
         IntentFilter f = new IntentFilter(SipForegroundService.ACTION_RING_ENDED);
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(endReceiver, f, Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(endReceiver, f);
-
-        startLiveSnapshotLoop();
-    }
-
-    private void startLiveSnapshotLoop() {
-        new Thread(() -> {
-            while (active) {
-                byte[] jpg = DomruApi.getLiveSnapshot(this);
-                if (jpg != null && active) {
-                    Bitmap bmp = BitmapFactory.decodeByteArray(jpg, 0, jpg.length);
-                    if (bmp != null) ui.post(() -> previewImg.setImageBitmap(bmp));
-                }
-                try { Thread.sleep(650); } catch (InterruptedException ignored) {}
-            }
-        }, "CallSnapLoop").start();
     }
 
     @Override
     protected void onDestroy() {
         active = false;
+        if (player != null) player.stop();
         try { unregisterReceiver(endReceiver); } catch (Exception ignored) {}
         super.onDestroy();
     }

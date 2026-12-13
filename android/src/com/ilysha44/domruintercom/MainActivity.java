@@ -7,8 +7,6 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
-import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
@@ -20,8 +18,10 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.provider.Settings;
 import android.view.Gravity;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
 import android.widget.Button;
-import android.widget.ImageView;
+import android.widget.FrameLayout;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -33,11 +33,15 @@ import java.util.List;
 import java.util.Locale;
 
 public final class MainActivity extends Activity {
-    private TextView titleLbl, sipBadge;
-    private ImageView cameraView;
-    private Button openBtn, courierBtn;
+    private TextView titleLbl, sipBadge, streamBadge;
+    private SurfaceView surfaceView;
+    private Button openBtn, courierBtn, muteBtn, hdBtn, liveBtn;
     private LinearLayout eventsBox;
-    private volatile boolean previewActive = false;
+
+    private FlvHardwarePlayer player;
+    private boolean surfaceReady = false;
+    private boolean lightStream = false;
+    private long activeArchiveTs = -1L;
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     private final BroadcastReceiver sipReceiver = new BroadcastReceiver() {
@@ -69,7 +73,7 @@ public final class MainActivity extends Activity {
         LinearLayout hdr = new LinearLayout(this);
         hdr.setOrientation(LinearLayout.HORIZONTAL);
         hdr.setBackgroundColor(Color.parseColor("#0f121a"));
-        hdr.setPadding(dp(14), dp(14), dp(14), dp(14));
+        hdr.setPadding(dp(14), dp(12), dp(14), dp(12));
         hdr.setGravity(Gravity.CENTER_VERTICAL);
 
         LinearLayout titleCol = new LinearLayout(this);
@@ -101,38 +105,54 @@ public final class MainActivity extends Activity {
         hdr.addView(settingsBtn, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(36)));
         root.addView(hdr);
 
-        // Camera Viewport
-        cameraView = new ImageView(this);
-        cameraView.setBackgroundColor(Color.parseColor("#050608"));
-        cameraView.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        LinearLayout.LayoutParams camLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(235));
-        camLp.setMargins(dp(12), dp(10), dp(12), dp(10));
-        root.addView(cameraView, camLp);
+        // Embedded Hardware Video Player (16:9 SurfaceView + Live/Archive badge)
+        int screenW = getResources().getDisplayMetrics().widthPixels;
+        int playerH = Math.round((screenW - dp(24)) * 9f / 16f);
+        FrameLayout playerWrap = new FrameLayout(this);
+        playerWrap.setBackgroundColor(Color.parseColor("#050608"));
+        LinearLayout.LayoutParams wrapLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, playerH);
+        wrapLp.setMargins(dp(12), dp(10), dp(12), dp(8));
 
-        // Quick action row (Stream in player + Courier Mode)
+        surfaceView = new SurfaceView(this);
+        playerWrap.addView(surfaceView, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        streamBadge = new TextView(this);
+        streamBadge.setText("◌ Подключение...");
+        streamBadge.setTextColor(Color.parseColor("#fcd34d"));
+        streamBadge.setTextSize(11);
+        streamBadge.setTypeface(null, Typeface.BOLD);
+        streamBadge.setBackground(box(Color.parseColor("#cc0f121a"), Color.parseColor("#232a3b"), 14));
+        streamBadge.setPadding(dp(10), dp(4), dp(10), dp(4));
+        FrameLayout.LayoutParams sbLp = new FrameLayout.LayoutParams(FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
+        sbLp.gravity = Gravity.TOP | Gravity.START;
+        sbLp.setMargins(dp(10), dp(10), 0, 0);
+        playerWrap.addView(streamBadge, sbLp);
+        root.addView(playerWrap, wrapLp);
+
+        // Compact Controls Row: [Звук] [HD/SD] [● LIVE] [Курьер]
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setPadding(dp(12), 0, dp(12), dp(10));
 
-        Button streamBtn = new Button(this);
-        streamBtn.setText("▶ Видеопоток (VLC)");
-        streamBtn.setTextColor(Color.parseColor("#93c5fd"));
-        streamBtn.setTextSize(12);
-        streamBtn.setAllCaps(false);
-        streamBtn.setBackground(box(Color.parseColor("#112240"), Color.parseColor("#3b82f6"), 10));
-        streamBtn.setOnClickListener(v -> openExternalStream());
-        LinearLayout.LayoutParams r1 = new LinearLayout.LayoutParams(0, dp(42), 1f);
-        r1.rightMargin = dp(8);
-        row.addView(streamBtn, r1);
+        muteBtn = smallBtn("🔊 Звук");
+        muteBtn.setOnClickListener(v -> toggleMute());
+        row.addView(muteBtn, rowLp(true));
 
-        courierBtn = new Button(this);
-        courierBtn.setText("Курьер 15м");
-        courierBtn.setTextColor(Color.parseColor("#f1f5f9"));
-        courierBtn.setTextSize(12);
-        courierBtn.setAllCaps(false);
-        courierBtn.setBackground(box(Color.parseColor("#161b26"), Color.parseColor("#232a3b"), 10));
+        hdBtn = smallBtn("HD");
+        hdBtn.setTextColor(Color.parseColor("#93c5fd"));
+        hdBtn.setBackground(box(Color.parseColor("#112240"), Color.parseColor("#3b82f6"), 9));
+        hdBtn.setOnClickListener(v -> toggleQuality());
+        row.addView(hdBtn, rowLp(true));
+
+        liveBtn = smallBtn("● LIVE");
+        liveBtn.setTextColor(Color.parseColor("#fca5a5"));
+        liveBtn.setBackground(box(Color.parseColor("#2b1218"), Color.parseColor("#ef4444"), 9));
+        liveBtn.setOnClickListener(v -> startStream(-1L));
+        row.addView(liveBtn, rowLp(true));
+
+        courierBtn = smallBtn("Курьер");
         courierBtn.setOnClickListener(v -> toggleCourier());
-        row.addView(courierBtn, new LinearLayout.LayoutParams(0, dp(42), 1f));
+        row.addView(courierBtn, rowLp(false));
         root.addView(row);
 
         // Hero Open Door button
@@ -143,16 +163,16 @@ public final class MainActivity extends Activity {
         openBtn.setTypeface(null, Typeface.BOLD);
         openBtn.setAllCaps(false);
         openBtn.setBackground(box(Color.parseColor("#e11d48"), 0, 14));
-        LinearLayout.LayoutParams openLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(54));
-        openLp.setMargins(dp(12), 0, dp(12), dp(12));
+        LinearLayout.LayoutParams openLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(52));
+        openLp.setMargins(dp(12), 0, dp(12), dp(10));
         openBtn.setOnClickListener(v -> triggerOpenDoor());
         root.addView(openBtn, openLp);
 
         // Events Header
         TextView evHdr = new TextView(this);
-        evHdr.setText("Последние звонки");
+        evHdr.setText("Последние звонки (нажмите для просмотра архива 72ч)");
         evHdr.setTextColor(Color.parseColor("#94a3b8"));
-        evHdr.setTextSize(12);
+        evHdr.setTextSize(11);
         evHdr.setTypeface(null, Typeface.BOLD);
         evHdr.setPadding(dp(14), dp(2), dp(14), dp(6));
         root.addView(evHdr);
@@ -166,7 +186,71 @@ public final class MainActivity extends Activity {
         root.addView(sv, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
         setContentView(root);
+
+        player = new FlvHardwarePlayer(new FlvHardwarePlayer.Callback() {
+            @Override
+            public void onStateChanged(String stateText, boolean playing) {
+                ui.post(() -> {
+                    if (playing) {
+                        if (activeArchiveTs > 0) {
+                            SimpleDateFormat f = new SimpleDateFormat("dd MMM, HH:mm", new Locale("ru"));
+                            streamBadge.setText("⏪ АРХИВ • " + f.format(new Date(activeArchiveTs * 1000L)));
+                            streamBadge.setTextColor(Color.parseColor("#93c5fd"));
+                        } else {
+                            streamBadge.setText("● LIVE • " + (lightStream ? "SD" : "HD"));
+                            streamBadge.setTextColor(Color.parseColor("#fca5a5"));
+                        }
+                    } else {
+                        streamBadge.setText("◌ " + stateText);
+                        streamBadge.setTextColor(Color.parseColor("#fcd34d"));
+                    }
+                });
+            }
+
+            @Override
+            public void onVideoSize(int width, int height) {}
+        });
+
+        surfaceView.getHolder().addCallback(new SurfaceHolder.Callback() {
+            @Override
+            public void surfaceCreated(SurfaceHolder holder) {
+                surfaceReady = true;
+                player.setSurface(holder.getSurface());
+                if (Prefs.isConfigured(MainActivity.this)) startStream(activeArchiveTs);
+            }
+
+            @Override
+            public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+                player.setSurface(holder.getSurface());
+            }
+
+            @Override
+            public void surfaceDestroyed(SurfaceHolder holder) {
+                surfaceReady = false;
+                player.stop();
+                player.setSurface(null);
+            }
+        });
+
         requestPermissionsIfNeeded();
+    }
+
+    private Button smallBtn(String text) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setTextColor(Color.parseColor("#f1f5f9"));
+        b.setTextSize(11);
+        b.setTypeface(null, Typeface.BOLD);
+        b.setAllCaps(false);
+        b.setPadding(dp(4), 0, dp(4), 0);
+        b.setBackground(box(Color.parseColor("#161b26"), Color.parseColor("#232a3b"), 9));
+        return b;
+    }
+
+    private LinearLayout.LayoutParams rowLp(boolean rightGap) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(38), 1f);
+        if (rightGap) lp.rightMargin = dp(6);
+        return lp;
     }
 
     private void requestPermissionsIfNeeded() {
@@ -201,15 +285,47 @@ public final class MainActivity extends Activity {
             return;
         }
         SipForegroundService.startOrRefresh(this);
-        startCameraRefreshLoop();
+        if (surfaceReady) startStream(activeArchiveTs);
         loadCallEvents();
     }
 
     @Override
     protected void onPause() {
-        previewActive = false;
+        player.stop();
         try { unregisterReceiver(sipReceiver); } catch (Exception ignored) {}
         super.onPause();
+    }
+
+    private void startStream(long archiveTs) {
+        activeArchiveTs = archiveTs;
+        player.stop();
+        streamBadge.setText(archiveTs > 0 ? "◌ Загрузка архива..." : "◌ Подключение LIVE...");
+        streamBadge.setTextColor(Color.parseColor("#fcd34d"));
+        new Thread(() -> {
+            String url = DomruApi.getStreamUrl(this, archiveTs, lightStream);
+            if (url != null && surfaceReady) {
+                player.playUrl(url);
+            } else {
+                ui.post(() -> {
+                    streamBadge.setText("✕ Поток недоступен");
+                    streamBadge.setTextColor(Color.parseColor("#fb7185"));
+                });
+            }
+        }, "StreamUrlFetch").start();
+    }
+
+    private void toggleMute() {
+        boolean m = !player.isMuted();
+        player.setMuted(m);
+        muteBtn.setText(m ? "🔇 Тихо" : "🔊 Звук");
+        muteBtn.setTextColor(Color.parseColor(m ? "#fb7185" : "#f1f5f9"));
+    }
+
+    private void toggleQuality() {
+        lightStream = !lightStream;
+        hdBtn.setText(lightStream ? "SD" : "HD");
+        hdBtn.setTextColor(Color.parseColor(lightStream ? "#94a3b8" : "#93c5fd"));
+        startStream(activeArchiveTs);
     }
 
     private void updateSipBadge(boolean online) {
@@ -224,23 +340,7 @@ public final class MainActivity extends Activity {
         });
     }
 
-    private void startCameraRefreshLoop() {
-        if (previewActive) return;
-        previewActive = true;
-        new Thread(() -> {
-            while (previewActive) {
-                byte[] jpg = DomruApi.getLiveSnapshot(this);
-                if (jpg != null && previewActive) {
-                    Bitmap bmp = BitmapFactory.decodeByteArray(jpg, 0, jpg.length);
-                    if (bmp != null) ui.post(() -> cameraView.setImageBitmap(bmp));
-                }
-                try { Thread.sleep(750); } catch (InterruptedException ignored) {}
-            }
-        }, "MainSnapLoop").start();
-    }
-
     private void triggerOpenDoor() {
-        // Also immediately kill any active ring/vibration!
         SipForegroundService.stopAllRingingNow(this);
         openBtn.setEnabled(false);
         openBtn.setText("Открываю...");
@@ -273,43 +373,25 @@ public final class MainActivity extends Activity {
     private void updateCourierBtn() {
         boolean on = Prefs.getCourierUntil(this) > System.currentTimeMillis();
         if (on) {
-            courierBtn.setText("Курьер: ВКЛ");
+            courierBtn.setText("Курьер ВКЛ");
             courierBtn.setTextColor(Color.parseColor("#f59e0b"));
-            courierBtn.setBackground(box(Color.parseColor("#2c200b"), Color.parseColor("#f59e0b"), 10));
+            courierBtn.setBackground(box(Color.parseColor("#2c200b"), Color.parseColor("#f59e0b"), 9));
         } else {
-            courierBtn.setText("Курьер 15м");
+            courierBtn.setText("Курьер");
             courierBtn.setTextColor(Color.parseColor("#f1f5f9"));
-            courierBtn.setBackground(box(Color.parseColor("#161b26"), Color.parseColor("#232a3b"), 10));
+            courierBtn.setBackground(box(Color.parseColor("#161b26"), Color.parseColor("#232a3b"), 9));
         }
-    }
-
-    private void openExternalStream() {
-        Toast.makeText(this, "Получаю HD-поток...", Toast.LENGTH_SHORT).show();
-        new Thread(() -> {
-            String url = DomruApi.getLiveStreamUrl(this);
-            ui.post(() -> {
-                if (url == null) {
-                    Toast.makeText(this, "Не удалось получить URL видео", Toast.LENGTH_SHORT).show();
-                    return;
-                }
-                try {
-                    Intent i = new Intent(Intent.ACTION_VIEW);
-                    i.setDataAndType(Uri.parse(url), "video/*");
-                    startActivity(i);
-                } catch (Exception e) {
-                    Toast.makeText(this, "Установите VLC для просмотра потока", Toast.LENGTH_LONG).show();
-                }
-            });
-        }).start();
     }
 
     private void loadCallEvents() {
         new Thread(() -> {
             List<DomruApi.CallEventItem> list = DomruApi.getCallEvents(this);
             SimpleDateFormat fmt = new SimpleDateFormat("dd MMM, HH:mm:ss", new Locale("ru"));
+            long nowSec = System.currentTimeMillis() / 1000L;
             ui.post(() -> {
                 eventsBox.removeAllViews();
                 for (DomruApi.CallEventItem ev : list) {
+                    boolean inArchive = (nowSec - ev.timestamp) <= 259200L;
                     LinearLayout card = new LinearLayout(this);
                     card.setOrientation(LinearLayout.HORIZONTAL);
                     card.setBackground(box(Color.parseColor("#161b26"), Color.parseColor("#232a3b"), 10));
@@ -332,9 +414,19 @@ public final class MainActivity extends Activity {
                     tsLbl.setTextColor(Color.parseColor("#f1f5f9"));
                     tsLbl.setTextSize(13);
                     tsLbl.setTypeface(null, Typeface.BOLD);
-                    tsLbl.setPadding(dp(12), 0, 0, 0);
-                    card.addView(tsLbl);
+                    tsLbl.setPadding(dp(10), 0, 0, 0);
+                    card.addView(tsLbl, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
+                    TextView tag = new TextView(this);
+                    tag.setText(inArchive ? "▶ Архив" : ">72ч");
+                    tag.setTextColor(Color.parseColor(inArchive ? "#93c5fd" : "#5d6a82"));
+                    tag.setTextSize(11);
+                    tag.setTypeface(null, Typeface.BOLD);
+                    card.addView(tag);
+
+                    if (inArchive) {
+                        card.setOnClickListener(v -> startStream(Math.max(1L, ev.timestamp - 5L)));
+                    }
                     eventsBox.addView(card, lp);
                 }
             });
