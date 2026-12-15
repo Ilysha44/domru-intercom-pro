@@ -30,7 +30,9 @@ def ensure_ico_file(ico_path: str) -> str:
     """Create a crisp multi-size .ico file for the Windows tray and taskbar."""
     if os.path.exists(ico_path) and os.path.getsize(ico_path) > 500:
         return ico_path
-    os.makedirs(os.path.dirname(ico_path), exist_ok=True)
+    parent = os.path.dirname(os.path.abspath(ico_path))
+    if parent:
+        os.makedirs(parent, exist_ok=True)
     s = 128
     img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
     d = ImageDraw.Draw(img)
@@ -39,7 +41,7 @@ def ensure_ico_file(ico_path: str) -> str:
     d.ellipse([34, 28, 94, 88], outline=(255, 255, 255, 255), width=9)
     d.ellipse([52, 46, 76, 70], fill=(255, 255, 255, 255))
     d.rounded_rectangle([42, 98, 86, 108], radius=5, fill=(255, 255, 255, 230))
-    img.save(ico_path, format="ICO", sizes=[(16, 16), (32, 32), (48, 48), (64, 64)])
+    img.save(ico_path, format="ICO", sizes=[(16, 16), (32, 32), (48, 48), (64, 64), (128, 128)])
     return ico_path
 
 
