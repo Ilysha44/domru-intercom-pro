@@ -365,6 +365,10 @@ class SettingsModal(ctk.CTkToplevel):
         self._active_section = initial_section or ("sms" if add_new_account else "accounts")
         self._items: List[Dict[str, Any]] = []
         self._nav_buttons: Dict[str, ctk.CTkButton] = {}
+        self._initial_scale = max(0.80, min(1.30, float(cfg.get("ui_scale", 1.0))))
+        self._autosave_after_id: Optional[str] = None
+        self._has_unsaved = False
+        self._suppress_autosave = True
 
         # Pick initial account index
         active_id = cfg.get("active_account_id")
@@ -399,6 +403,16 @@ class SettingsModal(ctk.CTkToplevel):
             pady=3,
         )
         self.active_acc_pill.pack(side="left")
+
+        self.autosave_pill = ctk.CTkLabel(
+            top,
+            text="✓ Автосохранение",
+            fg_color="transparent",
+            text_color=C_TEXT_MUTED,
+            font=(FONT_FAMILY, 11, "bold"),
+            padx=8,
+        )
+        self.autosave_pill.pack(side="left", padx=(6, 0))
 
         # Search input right side
         search_wrap = ctk.CTkFrame(
@@ -435,27 +449,37 @@ class SettingsModal(ctk.CTkToplevel):
 
         ctk.CTkFrame(self, fg_color=C_BORDER, height=1, corner_radius=0).pack(fill="x", side="top")
 
-        # --- BOTTOM SAVE / CANCEL BAR ---
-        bar = ctk.CTkFrame(self, fg_color=C_SURFACE, corner_radius=0, height=56)
-        bar.pack(fill="x", side="bottom")
-        bar.pack_propagate(False)
-        ctk.CTkFrame(self, fg_color=C_BORDER, height=1, corner_radius=0).pack(fill="x", side="bottom")
+        # --- CONDITIONAL BOTTOM RESTART BAR (hidden unless restart is required, e.g. UI scale changed) ---
+        self.restart_bar_div = ctk.CTkFrame(self, fg_color=C_BORDER, height=1, corner_radius=0)
+        self.restart_bar = ctk.CTkFrame(self, fg_color="#101d34", corner_radius=0, height=54)
+        self.restart_bar.pack_propagate(False)
+
+        self.restart_bar_lbl = ctk.CTkLabel(
+            self.restart_bar,
+            text="Для применения нового масштаба нужен перезапуск",
+            font=(FONT_FAMILY, 12, "bold"),
+            text_color="#93c5fd",
+            anchor="w",
+        )
+        self.restart_bar_lbl.pack(side="left", padx=16, pady=12)
 
         ctk.CTkButton(
-            bar, text="Сохранить всё", width=136, height=34, corner_radius=8,
-            fg_color=C_ARCHIVE, hover_color="#2563eb", text_color="#ffffff",
-            font=(FONT_FAMILY, 12, "bold"), command=self._handle_save,
-        ).pack(side="right", padx=16, pady=11)
-
-        ctk.CTkButton(
-            bar, text="Отмена", width=92, height=34, corner_radius=8,
-            fg_color=C_CARD, hover_color=C_CARD_HOVER, text_color=C_TEXT_SUB,
-            font=(FONT_FAMILY, 12), command=self.destroy,
-        ).pack(side="right", padx=4, pady=11)
+            self.restart_bar,
+            text="↻ Применить и перезапустить",
+            width=210,
+            height=34,
+            corner_radius=8,
+            fg_color=C_ARCHIVE,
+            hover_color="#2563eb",
+            text_color="#ffffff",
+            font=(FONT_FAMILY, 12, "bold"),
+            command=self._apply_and_restart_now,
+        ).pack(side="right", padx=16, pady=10)
 
         # --- MAIN TWO-COLUMN BODY ---
-        main_body = ctk.CTkFrame(self, fg_color=C_VOID, corner_radius=0)
-        main_body.pack(fill="both", expand=True)
+        self.main_body = ctk.CTkFrame(self, fg_color=C_VOID, corner_radius=0)
+        self.main_body.pack(fill="both", expand=True)
+        main_body = self.main_body
 
         # Left navigation rail
         nav = ctk.CTkFrame(main_body, fg_color=C_SURFACE, corner_radius=0, width=192)
@@ -512,10 +536,12 @@ class SettingsModal(ctk.CTkToplevel):
 
         # Load selected account & show initial section
         self._load_account_into_form(self._cur_idx)
+        self._suppress_autosave = False
         self._select_section(self._active_section)
         if self._active_section == "updates":
             self.after(150, self._check_updates_now)
-        self.bind("<Escape>", lambda e: self.destroy())
+        self.protocol("WM_DELETE_WINDOW", self._close_modal)
+        self.bind("<Escape>", lambda e: self._close_modal())
         self.bind("<Control-f>", lambda e: self.search_entry.focus_set())
 
     # ------------------------------------------------------------------ SECTION BUILDERS
@@ -571,7 +597,7 @@ class SettingsModal(ctk.CTkToplevel):
             fg_color=C_CARD, border_color=C_BORDER, text_color=C_TEXT, height=30,
         )
         self.e_label.pack(side="left", fill="x", expand=True, padx=(4, 0))
-        self.e_label.bind("<KeyRelease>", lambda _e: self._sync_active_pill())
+        self.e_label.bind("<KeyRelease>", lambda _e: (self._sync_active_pill(), self._schedule_autosave()))
 
         self._register_item(
             "accounts",
@@ -706,6 +732,7 @@ class SettingsModal(ctk.CTkToplevel):
             unselected_color=C_CARD,
             unselected_hover_color=C_CARD_HOVER,
             font=(FONT_FAMILY, 11, "bold"),
+            command=lambda _v: self._schedule_autosave(),
         )
         self.quality_seg.set("SD" if self._pending_light else "HD")
         self.quality_seg.pack(side="right")
@@ -715,6 +742,7 @@ class SettingsModal(ctk.CTkToplevel):
         pct = int(round(val / 5.0) * 5)
         self._pending_scale = max(0.80, min(1.30, pct / 100.0))
         self._refresh_scale_preview()
+        self._schedule_autosave()
 
     def _on_scale_preset(self, label: str) -> None:
         if "85%" in label:
@@ -725,6 +753,7 @@ class SettingsModal(ctk.CTkToplevel):
             self._pending_scale = 1.00
         self.scale_slider.set(round(self._pending_scale * 100))
         self._refresh_scale_preview()
+        self._schedule_autosave()
 
     def _refresh_scale_preview(self) -> None:
         pct = int(round(self._pending_scale * 100))
@@ -742,6 +771,7 @@ class SettingsModal(ctk.CTkToplevel):
         bh = max(28, int(round(36 * self._pending_scale)))
         self.prev_title.configure(font=(FONT_FAMILY, ts, "bold"))
         self.prev_btn.configure(font=(FONT_FAMILY, bs, "bold"), height=bh)
+        self._update_restart_bar_visibility()
 
     def _build_sms_section(self) -> None:
         sms_card = self._card()
@@ -818,6 +848,7 @@ class SettingsModal(ctk.CTkToplevel):
             tk_row, show="•", fg_color=C_CARD, border_color=C_BORDER, text_color=C_TEXT, height=32
         )
         self.e_token.pack(side="left", fill="x", expand=True, padx=(4, 6))
+        self.e_token.bind("<KeyRelease>", lambda _e: self._schedule_autosave())
         self.eye_btn = ctk.CTkButton(
             tk_row, text="Показать", width=76, height=32, corner_radius=7,
             fg_color=C_CARD, hover_color=C_CARD_HOVER, border_width=1, border_color=C_BORDER,
@@ -915,6 +946,7 @@ class SettingsModal(ctk.CTkToplevel):
             fg_color=C_CARD, selected_color=C_ARCHIVE, selected_hover_color="#2563eb",
             unselected_color=C_CARD, unselected_hover_color=C_CARD_HOVER,
             font=(FONT_FAMILY, 11, "bold"),
+            command=lambda _v: self._schedule_autosave(),
         )
         cur_min = int(cfg.get("courier_mode_minutes", 15))
         self.courier_seg.set(f"{cur_min} мин" if cur_min in (5, 15, 30, 60) else "15 мин")
@@ -951,6 +983,7 @@ class SettingsModal(ctk.CTkToplevel):
         self.dnd_start = ctk.CTkOptionMenu(
             hours_row, values=hours_list, width=86, height=28, fg_color=C_CARD,
             button_color=C_CARD_HOVER, button_hover_color="#2a344c", dropdown_fg_color=C_SURFACE,
+            command=lambda _v: self._schedule_autosave(),
         )
         self.dnd_start.set(f"{int(cfg.get('dnd_start_hour', 23)):02d}:00")
         self.dnd_start.pack(side="left", padx=8)
@@ -958,6 +991,7 @@ class SettingsModal(ctk.CTkToplevel):
         self.dnd_end = ctk.CTkOptionMenu(
             hours_row, values=hours_list, width=86, height=28, fg_color=C_CARD,
             button_color=C_CARD_HOVER, button_hover_color="#2a344c", dropdown_fg_color=C_SURFACE,
+            command=lambda _v: self._schedule_autosave(),
         )
         self.dnd_end.set(f"{int(cfg.get('dnd_end_hour', 8)):02d}:00")
         self.dnd_end.pack(side="left", padx=8)
@@ -1175,6 +1209,7 @@ class SettingsModal(ctk.CTkToplevel):
         entry = ctk.CTkEntry(parent, fg_color=C_CARD, border_color=C_BORDER, text_color=C_TEXT, height=30)
         entry.insert(0, value)
         entry.grid(row=row, column=col + 1, sticky="ew", pady=4)
+        entry.bind("<KeyRelease>", lambda _e: self._schedule_autosave())
         return entry
 
     def _switch_row(self, parent, title: str, subtitle: str, initial: bool) -> ctk.CTkSwitch:
@@ -1189,6 +1224,7 @@ class SettingsModal(ctk.CTkToplevel):
         sw = ctk.CTkSwitch(
             row, text="", width=42, onvalue=True, offvalue=False,
             fg_color=C_CARD_HOVER, progress_color=C_ARCHIVE,
+            command=self._schedule_autosave,
         )
         if initial:
             sw.select()
@@ -1247,6 +1283,7 @@ class SettingsModal(ctk.CTkToplevel):
         except Exception:
             idx = 0
         self._load_account_into_form(idx)
+        self._schedule_autosave()
 
     def _add_account(self) -> None:
         self._save_form_into_current_account()
@@ -1255,12 +1292,14 @@ class SettingsModal(ctk.CTkToplevel):
         self._load_account_into_form(len(self._accounts) - 1)
         self.sms_status.configure(text="Добавлен новый слот! Войдите по SMS или вставьте Bearer Token.", text_color=C_ARCHIVE)
         self._select_section("sms")
+        self._schedule_autosave()
 
     def _delete_account(self) -> None:
         if len(self._accounts) <= 1:
             return
         self._accounts.pop(self._cur_idx)
         self._load_account_into_form(max(0, self._cur_idx - 1))
+        self._schedule_autosave()
 
     def _toggle_token_vis(self) -> None:
         self._token_visible = not self._token_visible
@@ -1409,7 +1448,8 @@ class SettingsModal(ctk.CTkToplevel):
                     self.acc_menu.set(labels[self._cur_idx])
                     self._sync_active_pill()
                     self.test_status.configure(text="✓ " + msg, text_color=C_SUCCESS)
-                    self.sms_status.configure(text="✓ " + msg + " — нажмите «Сохранить всё»", text_color=C_SUCCESS)
+                    self.sms_status.configure(text="✓ " + msg + " — сохраняю автоматически...", text_color=C_SUCCESS)
+                    self._commit_save(silent=True)
                 else:
                     self.test_status.configure(text="✕ " + msg, text_color=C_DOOR)
                     self.sms_status.configure(text="✕ " + msg, text_color=C_DOOR)
@@ -1430,7 +1470,38 @@ class SettingsModal(ctk.CTkToplevel):
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _handle_save(self) -> None:
+    def _update_restart_bar_visibility(self) -> None:
+        needs_restart = abs(self._pending_scale - self._initial_scale) >= 0.01
+        if needs_restart:
+            pct = int(round(self._pending_scale * 100))
+            self.restart_bar_lbl.configure(text=f"Масштаб {pct}% сохранён — нажмите, чтобы перезапустить окно")
+            if not self.restart_bar.winfo_ismapped():
+                self.restart_bar.pack(fill="x", side="bottom", before=self.main_body)
+                self.restart_bar_div.pack(fill="x", side="bottom", before=self.main_body)
+        else:
+            if self.restart_bar.winfo_ismapped():
+                self.restart_bar.pack_forget()
+                self.restart_bar_div.pack_forget()
+
+    def _schedule_autosave(self, *_args) -> None:
+        if self._suppress_autosave:
+            return
+        self._has_unsaved = True
+        if self._autosave_after_id is not None:
+            try:
+                self.after_cancel(self._autosave_after_id)
+            except Exception:
+                pass
+        self.autosave_pill.configure(text="◌ Сохранение через 3с...", text_color=C_AMBER)
+        self._autosave_after_id = self.after(3000, lambda: self._commit_save(silent=True))
+
+    def _commit_save(self, silent: bool = True) -> None:
+        if self._autosave_after_id is not None:
+            try:
+                self.after_cancel(self._autosave_after_id)
+            except Exception:
+                pass
+            self._autosave_after_id = None
         new_cfg = self._build_candidate_cfg()
         set_windows_autostart(
             bool(self.sw_autostart.get()),
@@ -1438,8 +1509,26 @@ class SettingsModal(ctk.CTkToplevel):
             start_in_tray=bool(new_cfg.get("start_in_tray", False)),
         )
         creds_changed = new_cfg.get("accounts") != self._orig_cfg.get("accounts")
+        self._orig_cfg = copy.deepcopy(new_cfg)
+        self._has_unsaved = False
+        self._on_save(new_cfg, creds_changed, silent=silent)
+        if self.winfo_exists():
+            self.autosave_pill.configure(text="✓ Сохранено", text_color=C_SUCCESS)
+
+    def _apply_and_restart_now(self) -> None:
+        self._commit_save(silent=True)
+        cb = self._on_restart
+        try:
+            self.destroy()
+        except Exception:
+            pass
+        if cb:
+            cb()
+
+    def _close_modal(self) -> None:
+        if self._has_unsaved:
+            self._commit_save(silent=True)
         self.destroy()
-        self._on_save(new_cfg, creds_changed)
 
 
 class ShortcutsModal(ctk.CTkToplevel):

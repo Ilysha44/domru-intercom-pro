@@ -22,6 +22,7 @@ import android.text.Editable;
 import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.View;
+import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.EditText;
@@ -47,7 +48,7 @@ import java.util.List;
 import java.util.Locale;
 
 public final class SettingsActivity extends Activity {
-    public static final String APP_VERSION = "1.8.0";
+    public static final String APP_VERSION = "1.9.0";
     public static final String GITHUB_REPO = "Ilysha44/domru-intercom-pro";
     public static final String EXTRA_ADD_ACCOUNT = "add_account";
 
@@ -82,10 +83,19 @@ public final class SettingsActivity extends Activity {
     private int currentAccIdx = 0;
 
     // UI Scale live preview state (80% .. 130%, step 5% => 0..10)
+    private float initialUiScale = 1.0f;
     private float pendingUiScale = 1.0f;
     private boolean pendingLightStream = false;
     private int pendingCourierMin = 15;
     private boolean manualConnExpanded = false;
+
+    // 3-second debounced auto-save state
+    private boolean suppressAutoSave = true;
+    private boolean suppressProxSwitch = false;
+    private boolean hasUnsaved = false;
+    private LinearLayout restartFooter;
+    private Button restartApplyBtn;
+    private final Runnable autoSaveRunnable = () -> commitAutoSave();
 
     private TextView statusLbl, emptySearchLbl;
     private EditText searchEt;
@@ -199,6 +209,21 @@ public final class SettingsActivity extends Activity {
         return et;
     }
 
+    private void bindAutoSaveText(EditText et) {
+        et.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) { scheduleAutoSave(); }
+            @Override public void afterTextChanged(Editable s) {}
+        });
+    }
+
+    private void bindAutoSaveSpinner(Spinner sp) {
+        sp.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) { scheduleAutoSave(); }
+            @Override public void onNothingSelected(AdapterView<?> p) {}
+        });
+    }
+
     private TextView hintLabel(LinearLayout parent, String text) {
         TextView tv = new TextView(this);
         tv.setText(text);
@@ -251,6 +276,7 @@ public final class SettingsActivity extends Activity {
 
         Switch sw = new Switch(this);
         sw.setChecked(checked);
+        sw.setOnCheckedChangeListener((b, isChecked) -> scheduleAutoSave());
         row.addView(sw);
         parent.addView(row);
         return sw;
@@ -268,7 +294,8 @@ public final class SettingsActivity extends Activity {
                 break;
             }
         }
-        pendingUiScale = Prefs.getUiScale(this);
+        initialUiScale = Prefs.getUiScale(this);
+        pendingUiScale = initialUiScale;
         pendingLightStream = Prefs.isLightStream(this);
         pendingCourierMin = Prefs.getCourierMinutes(this);
 
@@ -301,7 +328,7 @@ public final class SettingsActivity extends Activity {
         hdrCol.addView(title);
 
         statusLbl = new TextView(this);
-        statusLbl.setText("Дом.ру Интерком Pro v" + APP_VERSION);
+        statusLbl.setText("v" + APP_VERSION + " • Автосохранение (3с)");
         statusLbl.setTextColor(Color.parseColor("#94a3b8"));
         statusLbl.setTextSize(sp(11));
         hdrCol.addView(statusLbl);
@@ -316,7 +343,7 @@ public final class SettingsActivity extends Activity {
         backBtn.setAllCaps(false);
         backBtn.setBackground(UiKit.boxHex(this, "#161c2a", "#253047", 9));
         backBtn.setPadding(dp(12), 0, dp(12), 0);
-        backBtn.setOnClickListener(v -> finish());
+        backBtn.setOnClickListener(v -> closeSafely());
         hdr.addView(backBtn, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(34)));
         outer.addView(hdr);
 
@@ -397,22 +424,26 @@ public final class SettingsActivity extends Activity {
         sv.addView(body);
         outer.addView(sv, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        // --- STICKY SAVE BAR ---
-        LinearLayout footer = new LinearLayout(this);
-        footer.setOrientation(LinearLayout.VERTICAL);
-        footer.setBackgroundColor(Color.parseColor("#0e121c"));
-        footer.setPadding(dp(14), dp(10), dp(14), dp(12));
+        // --- CONDITIONAL RESTART BAR (ONLY visible when UI scale changed!) ---
+        restartFooter = new LinearLayout(this);
+        restartFooter.setOrientation(LinearLayout.VERTICAL);
+        restartFooter.setBackgroundColor(Color.parseColor("#0e1729"));
+        restartFooter.setPadding(dp(14), dp(10), dp(14), dp(12));
+        restartFooter.setVisibility(View.GONE);
 
-        Button saveBtn = new Button(this);
-        saveBtn.setText("СОХРАНИТЬ И ПРИМЕНИТЬ");
-        saveBtn.setTextColor(Color.WHITE);
-        saveBtn.setTextSize(sp(14));
-        saveBtn.setTypeface(null, Typeface.BOLD);
-        saveBtn.setAllCaps(false);
-        saveBtn.setBackground(UiKit.boxHex(this, "#2563eb", "#3b82f6", 12));
-        saveBtn.setOnClickListener(v -> saveAllAndClose());
-        footer.addView(saveBtn, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(46)));
-        outer.addView(footer);
+        restartApplyBtn = new Button(this);
+        restartApplyBtn.setText("↻ Применить новый масштаб");
+        restartApplyBtn.setTextColor(Color.WHITE);
+        restartApplyBtn.setTextSize(sp(13.5f));
+        restartApplyBtn.setTypeface(null, Typeface.BOLD);
+        restartApplyBtn.setAllCaps(false);
+        restartApplyBtn.setBackground(UiKit.boxHex(this, "#2563eb", "#3b82f6", 12));
+        restartApplyBtn.setOnClickListener(v -> {
+            commitAutoSave();
+            recreate();
+        });
+        restartFooter.addView(restartApplyBtn, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(44)));
+        outer.addView(restartFooter);
 
         setContentView(outer);
 
@@ -422,6 +453,7 @@ public final class SettingsActivity extends Activity {
         refreshQualityChips();
         refreshCourierChips();
         applyFilter();
+        suppressAutoSave = false;
     }
 
     // =========================================================================
@@ -445,6 +477,7 @@ public final class SettingsActivity extends Activity {
             currentAccIdx = accounts.size() - 1;
             loadAccountToUi(na);
             rebuildAccountCards();
+            scheduleAutoSave();
             setSmsStatus("Создан «" + na.label + "» — введите номер телефона ниже", Color.parseColor("#93c5fd"));
         });
 
@@ -516,9 +549,11 @@ public final class SettingsActivity extends Activity {
 
         hintLabel(manualConnBody, "Название подъезда:");
         eLabel = input(manualConnBody, "Например: Подъезд 1", "");
+        bindAutoSaveText(eLabel);
 
         hintLabel(manualConnBody, "Bearer Token:");
         eToken = input(manualConnBody, "Bearer Token", "");
+        bindAutoSaveText(eToken);
 
         Button autoBtn = btn(manualConnBody, "Автоопределить ID по токену", "#112240", "#3b82f6", "#93c5fd");
         autoBtn.setOnClickListener(v -> doAutoDiscoverWithValues(
@@ -529,12 +564,16 @@ public final class SettingsActivity extends Activity {
 
         hintLabel(manualConnBody, "Place ID:");
         ePlace = input(manualConnBody, "Place ID", "");
+        bindAutoSaveText(ePlace);
         hintLabel(manualConnBody, "Door ID:");
         eDoor = input(manualConnBody, "Door ID", "");
+        bindAutoSaveText(eDoor);
         hintLabel(manualConnBody, "Camera ID:");
         eCam = input(manualConnBody, "Camera ID", "");
+        bindAutoSaveText(eCam);
         hintLabel(manualConnBody, "Operator ID:");
         eOp = input(manualConnBody, "Operator ID (обычно 2)", "2");
+        bindAutoSaveText(eOp);
 
         Button testBtn = btn(manualConnBody, "Проверить подключение и квоту", "#172033", "#2b3b5c", "#34d399");
         testBtn.setOnClickListener(v -> doTestConnection());
@@ -616,7 +655,7 @@ public final class SettingsActivity extends Activity {
                     if (currentAccIdx >= accounts.size()) currentAccIdx = accounts.size() - 1;
                     loadAccountToUi(accounts.get(currentAccIdx));
                     rebuildAccountCards();
-                    setStatus("Домофон удалён", Color.parseColor("#f59e0b"));
+                    scheduleAutoSave();
                 });
                 item.addView(del, dLp);
             }
@@ -627,6 +666,7 @@ public final class SettingsActivity extends Activity {
                 currentAccIdx = idx;
                 loadAccountToUi(accounts.get(currentAccIdx));
                 rebuildAccountCards();
+                scheduleAutoSave();
             });
 
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -755,6 +795,7 @@ public final class SettingsActivity extends Activity {
             public void onProgressChanged(SeekBar sb, int progress, boolean fromUser) {
                 pendingUiScale = 0.80f + progress * 0.05f;
                 refreshScalePreview(pendingUiScale);
+                if (fromUser) scheduleAutoSave();
             }
             @Override public void onStartTrackingTouch(SeekBar sb) {}
             @Override public void onStopTrackingTouch(SeekBar sb) {}
@@ -769,8 +810,8 @@ public final class SettingsActivity extends Activity {
         qRow.setOrientation(LinearLayout.HORIZONTAL);
         qualHdBtn = chipBtn("HD (чётко)");
         qualSdBtn = chipBtn("SD (быстрее / экономия)");
-        qualHdBtn.setOnClickListener(v -> { pendingLightStream = false; refreshQualityChips(); });
-        qualSdBtn.setOnClickListener(v -> { pendingLightStream = true; refreshQualityChips(); });
+        qualHdBtn.setOnClickListener(v -> { pendingLightStream = false; refreshQualityChips(); scheduleAutoSave(); });
+        qualSdBtn.setOnClickListener(v -> { pendingLightStream = true; refreshQualityChips(); scheduleAutoSave(); });
         qRow.addView(qualHdBtn, chipLp(true));
         qRow.addView(qualSdBtn, chipLp(false));
         LinearLayout.LayoutParams qLp = new LinearLayout.LayoutParams(
@@ -790,7 +831,7 @@ public final class SettingsActivity extends Activity {
         for (int i = 0; i < COURIER_OPTS.length; i++) {
             final int mins = COURIER_OPTS[i];
             Button cb = chipBtn(mins + " мин");
-            cb.setOnClickListener(v -> { pendingCourierMin = mins; refreshCourierChips(); });
+            cb.setOnClickListener(v -> { pendingCourierMin = mins; refreshCourierChips(); scheduleAutoSave(); });
             cRow.addView(cb, chipLp(i < COURIER_OPTS.length - 1));
             courierChipBtns.add(cb);
         }
@@ -820,6 +861,7 @@ public final class SettingsActivity extends Activity {
         int step = Math.max(0, Math.min(10, Math.round((val - 0.80f) / 0.05f)));
         scaleSeek.setProgress(step);
         refreshScalePreview(val);
+        scheduleAutoSave();
     }
 
     private void refreshScalePreview(float sc) {
@@ -839,6 +881,13 @@ public final class SettingsActivity extends Activity {
         if (lp != null) {
             lp.height = btnH;
             previewOpenBtn.setLayoutParams(lp);
+        }
+        if (restartFooter != null) {
+            boolean needRestart = Math.abs(sc - initialUiScale) >= 0.01f;
+            restartFooter.setVisibility(needRestart ? View.VISIBLE : View.GONE);
+            if (needRestart && restartApplyBtn != null) {
+                restartApplyBtn.setText("↻ Применить масштаб (" + pct + "%)");
+            }
         }
     }
 
@@ -889,6 +938,7 @@ public final class SettingsActivity extends Activity {
         dndStartSpinner.setBackground(UiKit.boxHex(this, "#161c2a", "#253047", 10));
         dndStartSpinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, hours));
         dndStartSpinner.setSelection(Math.max(0, Math.min(23, Prefs.getDndStartHour(this))));
+        bindAutoSaveSpinner(dndStartSpinner);
         colStart.addView(dndStartSpinner, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42)));
         LinearLayout.LayoutParams csLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         csLp.rightMargin = dp(8);
@@ -901,6 +951,7 @@ public final class SettingsActivity extends Activity {
         dndEndSpinner.setBackground(UiKit.boxHex(this, "#161c2a", "#253047", 10));
         dndEndSpinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, hours));
         dndEndSpinner.setSelection(Math.max(0, Math.min(23, Prefs.getDndEndHour(this))));
+        bindAutoSaveSpinner(dndEndSpinner);
         colEnd.addView(dndEndSpinner, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42)));
         hRow.addView(colEnd, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
@@ -913,6 +964,18 @@ public final class SettingsActivity extends Activity {
     private void buildSensorsTab(LinearLayout body) {
         LinearLayout card = makeCard(body, 3, "🧪 Внутренние датчики: позиция (X, Y, Z)",
             "эксперимент датчики imu pdr позиция якорь координаты шаги компас барометр этаж gps приближение автооткрытие радар");
+
+        TextView discBanner = new TextView(this);
+        discBanner.setText("⚠ Экспериментальная функция (в тестировании): возможно самопроизвольное открытие двери из-за погрешности датчиков.");
+        discBanner.setTextColor(Color.parseColor("#fcd34d"));
+        discBanner.setTextSize(sp(11));
+        discBanner.setTypeface(null, Typeface.BOLD);
+        discBanner.setBackground(UiKit.boxHex(this, "#281e0b", "#b45309", 9));
+        discBanner.setPadding(dp(10), dp(7), dp(10), dp(7));
+        LinearLayout.LayoutParams dbLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        dbLp.bottomMargin = dp(8);
+        card.addView(discBanner, dbLp);
 
         proxLiveStatusLbl = new TextView(this);
         proxLiveStatusLbl.setText("Статус: " + (Prefs.isProxEnabled(this) ? "Ожидание..." : "Выключено"));
@@ -947,6 +1010,26 @@ public final class SettingsActivity extends Activity {
             "Включить навигацию по датчикам",
             "Отслеживает (X, Y, Z) от запомненной позиции через компас, шаги и барометр",
             Prefs.isProxEnabled(this));
+        swProxEnabled.setOnCheckedChangeListener((btnView, isChecked) -> {
+            if (suppressProxSwitch || suppressAutoSave) return;
+            if (isChecked) {
+                suppressProxSwitch = true;
+                swProxEnabled.setChecked(false);
+                suppressProxSwitch = false;
+                UiKit.showExperimentalDisclaimerDialog(
+                    this,
+                    () -> {
+                        suppressProxSwitch = true;
+                        swProxEnabled.setChecked(true);
+                        suppressProxSwitch = false;
+                        scheduleAutoSave();
+                    },
+                    () -> {}
+                );
+            } else {
+                scheduleAutoSave();
+            }
+        });
 
         hintLabel(card, "Режим работы:");
         proxModeSpinner = new Spinner(this);
@@ -958,6 +1041,7 @@ public final class SettingsActivity extends Activity {
         };
         proxModeSpinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, modes));
         proxModeSpinner.setSelection(Math.max(0, Math.min(modes.length - 1, Prefs.getProxMode(this))));
+        bindAutoSaveSpinner(proxModeSpinner);
         LinearLayout.LayoutParams mLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42));
         mLp.bottomMargin = dp(8);
         card.addView(proxModeSpinner, mLp);
@@ -978,6 +1062,7 @@ public final class SettingsActivity extends Activity {
         }
         proxRadiusSpinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, rLbls));
         proxRadiusSpinner.setSelection(rSel);
+        bindAutoSaveSpinner(proxRadiusSpinner);
         colRad.addView(proxRadiusSpinner, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42)));
         LinearLayout.LayoutParams crLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         crLp.rightMargin = dp(8);
@@ -997,6 +1082,7 @@ public final class SettingsActivity extends Activity {
         }
         proxAwaySpinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, aLbls));
         proxAwaySpinner.setSelection(aSel);
+        bindAutoSaveSpinner(proxAwaySpinner);
         colAway.addView(proxAwaySpinner, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42)));
         r1.addView(colAway, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         LinearLayout.LayoutParams r1Lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -1018,6 +1104,7 @@ public final class SettingsActivity extends Activity {
         }
         proxStepSpinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, stepLbls));
         proxStepSpinner.setSelection(sSel);
+        bindAutoSaveSpinner(proxStepSpinner);
         colStep.addView(proxStepSpinner, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42)));
         LinearLayout.LayoutParams csLp2 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         csLp2.rightMargin = dp(8);
@@ -1031,6 +1118,7 @@ public final class SettingsActivity extends Activity {
         String[] sensOpts = {"Низкая", "Средняя", "Высокая"};
         proxSensSpinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, sensOpts));
         proxSensSpinner.setSelection(Math.max(0, Math.min(2, Prefs.getProxGyroSensitivity(this))));
+        bindAutoSaveSpinner(proxSensSpinner);
         colSens.addView(proxSensSpinner, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42)));
         r2.addView(colSens, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
         LinearLayout.LayoutParams r2Lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -1051,6 +1139,7 @@ public final class SettingsActivity extends Activity {
         LinearLayout.LayoutParams latLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         latLp.rightMargin = dp(6);
         coordRow.addView(eHomeLat, latLp);
+        bindAutoSaveText(eHomeLat);
 
         eHomeLon = new EditText(this);
         eHomeLon.setHint("Долгота");
@@ -1061,6 +1150,7 @@ public final class SettingsActivity extends Activity {
         eHomeLon.setBackground(UiKit.boxHex(this, "#161c2a", "#253047", 9));
         eHomeLon.setPadding(dp(10), dp(9), dp(10), dp(9));
         coordRow.addView(eHomeLon, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        bindAutoSaveText(eHomeLon);
         LinearLayout.LayoutParams cRowLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         cRowLp.bottomMargin = dp(8);
         card.addView(coordRow, cRowLp);
@@ -1156,6 +1246,8 @@ public final class SettingsActivity extends Activity {
     }
 
     private void loadAccountToUi(Prefs.Account a) {
+        boolean prevSup = suppressAutoSave;
+        suppressAutoSave = true;
         eLabel.setText(a.label);
         eToken.setText(a.token);
         ePlace.setText(a.placeId);
@@ -1170,9 +1262,20 @@ public final class SettingsActivity extends Activity {
             eHomeLon.setText("");
         }
         smsTargetLbl.setText("Настраивается: " + (a.label.isEmpty() ? "Домофон" : a.label));
+        suppressAutoSave = prevSup;
     }
 
-    private void saveAllAndClose() {
+    private void scheduleAutoSave() {
+        if (suppressAutoSave) return;
+        hasUnsaved = true;
+        ui.removeCallbacks(autoSaveRunnable);
+        statusLbl.setText("◌ Сохранение через 3с...");
+        statusLbl.setTextColor(Color.parseColor("#f59e0b"));
+        ui.postDelayed(autoSaveRunnable, 3000L);
+    }
+
+    private void commitAutoSave() {
+        ui.removeCallbacks(autoSaveRunnable);
         syncUiToCurrentAccount();
         Prefs.Account activeAcc = accounts.get(currentAccIdx);
         Prefs.saveAccounts(this, accounts, activeAcc.id);
@@ -1198,30 +1301,47 @@ public final class SettingsActivity extends Activity {
             this, proxOn, RADIUS_OPTS[rIdx], AWAY_OPTS[aIdx], STEP_OPTS[sIdx],
             proxMode, proxSensSpinner.getSelectedItemPosition()
         );
+        hasUnsaved = false;
         if (proxOn && proxMode == Prefs.PROX_MODE_GPS_GYRO && !ProximityGyroController.hasLocationPermission(this)) {
             requestPermissions(new String[]{
                 Manifest.permission.ACCESS_FINE_LOCATION,
                 Manifest.permission.ACCESS_COARSE_LOCATION
             }, REQ_LOC_PERM);
-            Toast.makeText(this, "Выдайте разрешение на геолокацию для GPS-режима", Toast.LENGTH_LONG).show();
-            return;
         }
         SipForegroundService.startOrRefresh(this);
-        Toast.makeText(this, "Настройки сохранены!", Toast.LENGTH_SHORT).show();
+        statusLbl.setText("✓ Сохранено автоматически");
+        statusLbl.setTextColor(Color.parseColor("#34d399"));
+    }
+
+    private void closeSafely() {
+        if (hasUnsaved) commitAutoSave();
         finish();
     }
 
+    @Override
+    public void onBackPressed() {
+        closeSafely();
+    }
+
     private void anchorPhonePositionHere() {
-        syncUiToCurrentAccount();
-        Prefs.saveAccounts(this, accounts, accounts.get(currentAccIdx).id);
-        swProxEnabled.setChecked(true);
-        int rIdx = Math.max(0, Math.min(RADIUS_OPTS.length - 1, proxRadiusSpinner.getSelectedItemPosition()));
-        int aIdx = Math.max(0, Math.min(AWAY_OPTS.length - 1, proxAwaySpinner.getSelectedItemPosition()));
-        int sIdx = Math.max(0, Math.min(STEP_OPTS.length - 1, proxStepSpinner.getSelectedItemPosition()));
-        Prefs.saveProxSettings(
-            this, true, RADIUS_OPTS[rIdx], AWAY_OPTS[aIdx], STEP_OPTS[sIdx],
-            proxModeSpinner.getSelectedItemPosition(), proxSensSpinner.getSelectedItemPosition()
-        );
+        if (!swProxEnabled.isChecked()) {
+            UiKit.showExperimentalDisclaimerDialog(
+                this,
+                () -> {
+                    suppressProxSwitch = true;
+                    swProxEnabled.setChecked(true);
+                    suppressProxSwitch = false;
+                    doAnchorNow();
+                },
+                () -> {}
+            );
+        } else {
+            doAnchorNow();
+        }
+    }
+
+    private void doAnchorNow() {
+        commitAutoSave();
         SipForegroundService.anchorCurrentPositionNow(this);
         Toast.makeText(this, "Позиция телефона (0, 0, 0) запомнена!", Toast.LENGTH_SHORT).show();
     }
@@ -1276,6 +1396,7 @@ public final class SettingsActivity extends Activity {
 
     @Override
     protected void onPause() {
+        if (hasUnsaved) commitAutoSave();
         try { unregisterReceiver(proxReceiver); } catch (Exception ignored) {}
         super.onPause();
     }
@@ -1492,7 +1613,8 @@ public final class SettingsActivity extends Activity {
                     rebuildAccountCards();
 
                     long hrs = Math.max(1L, Math.round(res.quotaSeconds / 3600.0));
-                    String okMsg = "✓ Подключено: " + res.label + " (архив " + hrs + "ч) — нажмите «СОХРАНИТЬ»";
+                    commitAutoSave();
+                    String okMsg = "✓ Подключено и сохранено: " + res.label + " (архив " + hrs + "ч)";
                     setSmsStatus(okMsg, Color.parseColor("#34d399"));
                     setConnStatus(okMsg, Color.parseColor("#34d399"));
                 });

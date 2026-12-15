@@ -2750,18 +2750,13 @@ class IntercomProApp:
                 pass
         self.quit_app()
 
-    def _apply_settings(self, new_cfg: Dict[str, Any], creds_changed: bool) -> None:
-        old_scale = float(self.cfg.get("ui_scale", 1.0))
-        new_scale = float(new_cfg.get("ui_scale", 1.0))
+    def _apply_settings(self, new_cfg: Dict[str, Any], creds_changed: bool, silent: bool = False) -> None:
         self.cfg = new_cfg
         save_config(self.cfg)
         self._rebuild_api_registry()
         self._refresh_account_switcher_ui()
-        if abs(new_scale - old_scale) >= 0.01:
-            self.show_toast(f"Масштаб {int(round(new_scale * 100))}% — перезапускаю окно...", accent=C_ARCHIVE)
-            self.root.after(250, self.restart_app)
-            return
-        self.show_toast("Настройки и аккаунты сохранены", accent=C_SUCCESS)
+        if not silent:
+            self.show_toast("Настройки и аккаунты сохранены", accent=C_SUCCESS)
         if creds_changed and is_config_ready(self.cfg):
             self.timeline.clear_preview_cache()
             self._apply_view_mode_layout()

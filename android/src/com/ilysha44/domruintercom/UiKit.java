@@ -199,4 +199,89 @@ public final class UiKit {
         }
         dlg.show();
     }
+
+    /** Dark warning disclaimer modal shown before enabling experimental auto-unlock features. */
+    public static void showExperimentalDisclaimerDialog(Activity act, Runnable onAccept, Runnable onCancel) {
+        Dialog dlg = new Dialog(act);
+        dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        dlg.setCancelable(true);
+
+        LinearLayout sheet = new LinearLayout(act);
+        sheet.setOrientation(LinearLayout.VERTICAL);
+        sheet.setBackground(boxHex(act, "#0f131d", "#f59e0b", 18));
+        sheet.setPadding(dp(act, 18), dp(act, 16), dp(act, 18), dp(act, 16));
+
+        TextView title = new TextView(act);
+        title.setText("⚠ Экспериментальная функция");
+        title.setTextColor(Color.parseColor("#fcd34d"));
+        title.setTextSize(sp(act, 16));
+        title.setTypeface(null, Typeface.BOLD);
+        LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        tLp.bottomMargin = dp(act, 10);
+        sheet.addView(title, tLp);
+
+        TextView msg = new TextView(act);
+        msg.setText(
+            "Автооткрытие по внутренним датчикам и координатам находится в активном тестировании.\n\n"
+            + "Из-за погрешностей сенсоров, барометра или GPS возможно самопроизвольное (ложное) открытие двери подъезда.\n\n"
+            + "Сначала проверьте работу на радаре и не включайте функцию, если критично исключить случайные срабатывания."
+        );
+        msg.setTextColor(Color.parseColor("#e2e8f0"));
+        msg.setTextSize(sp(act, 12.5f));
+        LinearLayout.LayoutParams mLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        mLp.bottomMargin = dp(act, 16);
+        sheet.addView(msg, mLp);
+
+        LinearLayout btnRow = new LinearLayout(act);
+        btnRow.setOrientation(LinearLayout.HORIZONTAL);
+
+        final boolean[] decided = {false};
+
+        Button cancelBtn = new Button(act);
+        cancelBtn.setText("Отмена");
+        cancelBtn.setTextColor(Color.parseColor("#cbd5e1"));
+        cancelBtn.setTextSize(sp(act, 12.5f));
+        cancelBtn.setTypeface(null, Typeface.BOLD);
+        cancelBtn.setAllCaps(false);
+        cancelBtn.setBackground(boxHex(act, "#161c2a", "#253047", 10));
+        cancelBtn.setOnClickListener(v -> {
+            decided[0] = true;
+            dlg.dismiss();
+            if (onCancel != null) onCancel.run();
+        });
+        LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(0, dp(act, 42), 1f);
+        cLp.rightMargin = dp(act, 8);
+        btnRow.addView(cancelBtn, cLp);
+
+        Button okBtn = new Button(act);
+        okBtn.setText("Понимаю, включить");
+        okBtn.setTextColor(Color.parseColor("#0b0f17"));
+        okBtn.setTextSize(sp(act, 12.5f));
+        okBtn.setTypeface(null, Typeface.BOLD);
+        okBtn.setAllCaps(false);
+        okBtn.setBackground(boxHex(act, "#f59e0b", "#fbbf24", 10));
+        okBtn.setOnClickListener(v -> {
+            decided[0] = true;
+            dlg.dismiss();
+            if (onAccept != null) onAccept.run();
+        });
+        btnRow.addView(okBtn, new LinearLayout.LayoutParams(0, dp(act, 42), 1.3f));
+
+        sheet.addView(btnRow);
+        dlg.setOnDismissListener(d -> {
+            if (!decided[0] && onCancel != null) onCancel.run();
+        });
+
+        dlg.setContentView(sheet);
+        Window w = dlg.getWindow();
+        if (w != null) {
+            w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            int screenW = act.getResources().getDisplayMetrics().widthPixels;
+            w.setLayout(Math.round(screenW * 0.90f), WindowManager.LayoutParams.WRAP_CONTENT);
+            w.setGravity(Gravity.CENTER);
+        }
+        dlg.show();
+    }
 }
