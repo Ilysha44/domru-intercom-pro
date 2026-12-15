@@ -323,7 +323,8 @@ class SettingsModal(ctk.CTkToplevel):
     """Categorized two-column settings & account manager with instant live search."""
 
     SECTIONS = [
-        ("accounts", "Аккаунты"),
+        ("accounts", "Домофоны"),
+        ("appearance", "Вид и масштаб"),
         ("sms", "Вход по SMS"),
         ("connection", "Подключение"),
         ("system", "Система и трей"),
@@ -502,6 +503,7 @@ class SettingsModal(ctk.CTkToplevel):
 
         # Build all section widgets once (registered for category switching & live search!)
         self._build_accounts_section()
+        self._build_appearance_section(cfg)
         self._build_sms_section()
         self._build_connection_section()
         self._build_system_section(cfg)
@@ -604,6 +606,142 @@ class SettingsModal(ctk.CTkToplevel):
             command=lambda: self._select_section("connection"),
         ).pack(side="left")
         self._register_item("accounts", "аккаунт настроить подключить второй домофон", hint_card)
+
+    def _build_appearance_section(self, cfg: Dict[str, Any]) -> None:
+        self._pending_scale = max(0.80, min(1.30, float(cfg.get("ui_scale", 1.0))))
+        self._pending_light = bool(cfg.get("light_stream", False))
+
+        sc_card = self._card(border_color=C_ARCHIVE)
+        hdr = ctk.CTkFrame(sc_card, fg_color="transparent")
+        hdr.pack(fill="x", padx=14, pady=(12, 6))
+        ctk.CTkLabel(
+            hdr, text="Масштаб интерфейса", font=(FONT_FAMILY, 13, "bold"), text_color=C_TEXT, anchor="w"
+        ).pack(side="left")
+        self.scale_badge = ctk.CTkLabel(
+            hdr,
+            text=f"{int(round(self._pending_scale * 100))}%",
+            fg_color=C_ARCHIVE_BG,
+            text_color="#93c5fd",
+            corner_radius=8,
+            font=("Consolas", 12, "bold"),
+            padx=10,
+            pady=3,
+        )
+        self.scale_badge.pack(side="right")
+
+        self.scale_slider = ctk.CTkSlider(
+            sc_card,
+            from_=80,
+            to=130,
+            number_of_steps=10,
+            height=16,
+            fg_color="#252d40",
+            progress_color=C_ARCHIVE,
+            button_color="#93c5fd",
+            button_hover_color="#ffffff",
+            command=self._on_scale_slider,
+        )
+        self.scale_slider.set(round(self._pending_scale * 100))
+        self.scale_slider.pack(fill="x", padx=14, pady=(6, 4))
+
+        bounds = ctk.CTkFrame(sc_card, fg_color="transparent")
+        bounds.pack(fill="x", padx=14, pady=(0, 8))
+        ctk.CTkLabel(bounds, text="80%", font=(FONT_FAMILY, 10), text_color=C_TEXT_MUTED).pack(side="left")
+        ctk.CTkLabel(bounds, text="100%", font=(FONT_FAMILY, 10), text_color=C_TEXT_SUB).pack(side="left", expand=True)
+        ctk.CTkLabel(bounds, text="130%", font=(FONT_FAMILY, 10), text_color=C_TEXT_MUTED).pack(side="right")
+
+        self.scale_presets = ctk.CTkSegmentedButton(
+            sc_card,
+            values=["Мелкий 85%", "Обычный 100%", "Крупный 115%"],
+            fg_color=C_CARD,
+            selected_color=C_ARCHIVE,
+            selected_hover_color="#2563eb",
+            unselected_color=C_CARD,
+            unselected_hover_color=C_CARD_HOVER,
+            font=(FONT_FAMILY, 11, "bold"),
+            command=self._on_scale_preset,
+        )
+        self.scale_presets.pack(fill="x", padx=14, pady=(0, 10))
+
+        # Live visual preview card
+        prev = ctk.CTkFrame(sc_card, fg_color=C_VOID, corner_radius=10, border_width=1, border_color=C_BORDER)
+        prev.pack(fill="x", padx=14, pady=(0, 12))
+        self.prev_title = ctk.CTkLabel(
+            prev, text="Подъезд 1 • Предпросмотр масштаба", font=(FONT_FAMILY, 13, "bold"), text_color=C_TEXT, anchor="w"
+        )
+        self.prev_title.pack(fill="x", padx=12, pady=(10, 6))
+        self.prev_btn = ctk.CTkButton(
+            prev, text="Открыть дверь", height=36, corner_radius=10,
+            fg_color=C_DOOR, hover_color=C_DOOR, text_color="#ffffff",
+            font=(FONT_FAMILY, 12, "bold"),
+        )
+        self.prev_btn.pack(fill="x", padx=12, pady=(0, 10))
+
+        self._refresh_scale_preview()
+        self._register_item(
+            "appearance",
+            "масштаб интерфейс размер шрифт кнопки ползунок крупнее мельче вид ui scale zoom",
+            sc_card,
+        )
+
+        # Default stream quality card
+        q_card = self._card()
+        q_row = ctk.CTkFrame(q_card, fg_color="transparent")
+        q_row.pack(fill="x", padx=14, pady=12)
+        q_txt = ctk.CTkFrame(q_row, fg_color="transparent")
+        q_txt.pack(side="left", fill="x", expand=True, padx=(0, 10))
+        ctk.CTkLabel(
+            q_txt, text="Качество видеопотока по умолчанию", font=(FONT_FAMILY, 12, "bold"), text_color=C_TEXT, anchor="w"
+        ).pack(fill="x")
+        ctk.CTkLabel(
+            q_txt, text="HD — 1080p чётко; SD — быстрее старт и меньше нагрузка",
+            font=(FONT_FAMILY, 10), text_color=C_TEXT_MUTED, anchor="w",
+        ).pack(fill="x")
+        self.quality_seg = ctk.CTkSegmentedButton(
+            q_row,
+            values=["HD", "SD"],
+            fg_color=C_CARD,
+            selected_color=C_ARCHIVE,
+            selected_hover_color="#2563eb",
+            unselected_color=C_CARD,
+            unselected_hover_color=C_CARD_HOVER,
+            font=(FONT_FAMILY, 11, "bold"),
+        )
+        self.quality_seg.set("SD" if self._pending_light else "HD")
+        self.quality_seg.pack(side="right")
+        self._register_item("appearance", "видео качество поток hd sd lightstream чёткость", q_card)
+
+    def _on_scale_slider(self, val: float) -> None:
+        pct = int(round(val / 5.0) * 5)
+        self._pending_scale = max(0.80, min(1.30, pct / 100.0))
+        self._refresh_scale_preview()
+
+    def _on_scale_preset(self, label: str) -> None:
+        if "85%" in label:
+            self._pending_scale = 0.85
+        elif "115%" in label:
+            self._pending_scale = 1.15
+        else:
+            self._pending_scale = 1.00
+        self.scale_slider.set(round(self._pending_scale * 100))
+        self._refresh_scale_preview()
+
+    def _refresh_scale_preview(self) -> None:
+        pct = int(round(self._pending_scale * 100))
+        self.scale_badge.configure(text=f"{pct}%")
+        if pct == 85:
+            self.scale_presets.set("Мелкий 85%")
+        elif pct == 100:
+            self.scale_presets.set("Обычный 100%")
+        elif pct == 115:
+            self.scale_presets.set("Крупный 115%")
+        else:
+            self.scale_presets.set("")
+        ts = max(10, int(round(13 * self._pending_scale)))
+        bs = max(10, int(round(12 * self._pending_scale)))
+        bh = max(28, int(round(36 * self._pending_scale)))
+        self.prev_title.configure(font=(FONT_FAMILY, ts, "bold"))
+        self.prev_btn.configure(font=(FONT_FAMILY, bs, "bold"), height=bh)
 
     def _build_sms_section(self) -> None:
         sms_card = self._card()
@@ -736,10 +874,18 @@ class SettingsModal(ctk.CTkToplevel):
         )
         self._register_item("system", "трей сворачивать закрытие умный сон фон cpu tray minimize", c1)
 
+        c1b = self._card()
+        self.sw_start_tray = self._switch_row(
+            c1b, "Запускать свёрнутым в трей (при старте)",
+            "Если выключено — при каждом запуске окно сразу открывается на экране",
+            bool(cfg.get("start_in_tray", False)),
+        )
+        self._register_item("system", "запуск трей старт свёрнутым тихий старт start tray hidden", c1b)
+
         c2 = self._card()
         self.sw_autostart = self._switch_row(
-            c2, "Автозапуск с Windows (в трее)",
-            "Запускает мониторинг звонков при старте системы без лишних окон",
+            c2, "Автозапуск с Windows",
+            "Запускает приложение автоматически при входе в систему",
             is_windows_autostart_enabled(),
         )
         self._register_item("system", "автозапуск windows старт загрузка системы autostart startup", c2)
@@ -944,7 +1090,9 @@ class SettingsModal(ctk.CTkToplevel):
                     self.apply_upd_btn.pack_forget()
                     if self._on_restart:
                         self.restart_upd_btn.pack(side="left", padx=(0, 8))
-                    self.upd_status.configure(text="✓ " + msg, text_color=C_SUCCESS)
+                    self.upd_status.configure(text="✓ " + msg + " Автоперезапуск...", text_color=C_SUCCESS)
+                    if self._on_restart:
+                        self.after(950, self._restart_after_update)
                 else:
                     self.apply_upd_btn.configure(text="⬇ Повторить")
                     self.upd_status.configure(text="✕ " + msg, text_color=C_DOOR)
@@ -955,9 +1103,16 @@ class SettingsModal(ctk.CTkToplevel):
 
     def _restart_after_update(self) -> None:
         cb = self._on_restart
-        self.destroy()
+        try:
+            self.destroy()
+        except Exception:
+            pass
         if cb:
-            cb()
+            # In frozen EXE mode, _apply_update.cmd handles relaunching the swapped EXE!
+            if getattr(sys, "frozen", False):
+                cb(relaunch_self=False)
+            else:
+                cb()
 
     # ------------------------------------------------------------------ NAVIGATION & SEARCH
     def _select_section(self, key: str) -> None:
@@ -1124,6 +1279,9 @@ class SettingsModal(ctk.CTkToplevel):
         if cfg.get("active_account_id") not in ids:
             cfg["active_account_id"] = self._accounts[self._cur_idx]["id"]
         cfg["minimize_to_tray"] = bool(self.sw_tray.get())
+        cfg["start_in_tray"] = bool(self.sw_start_tray.get())
+        cfg["ui_scale"] = round(float(self._pending_scale), 2)
+        cfg["light_stream"] = (self.quality_seg.get() == "SD")
         cfg["confirm_open"] = bool(self.sw_confirm.get())
         cfg["sound_on_call"] = bool(self.sw_sound.get())
         cfg["toast_on_call"] = bool(self.sw_toast.get())
@@ -1274,7 +1432,11 @@ class SettingsModal(ctk.CTkToplevel):
 
     def _handle_save(self) -> None:
         new_cfg = self._build_candidate_cfg()
-        set_windows_autostart(bool(self.sw_autostart.get()), self._script_path)
+        set_windows_autostart(
+            bool(self.sw_autostart.get()),
+            self._script_path,
+            start_in_tray=bool(new_cfg.get("start_in_tray", False)),
+        )
         creds_changed = new_cfg.get("accounts") != self._orig_cfg.get("accounts")
         self.destroy()
         self._on_save(new_cfg, creds_changed)

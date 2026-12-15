@@ -6,7 +6,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
-APP_VERSION = "2.2.1"
+APP_VERSION = "1.8.0"
 GITHUB_REPO = "Ilysha44/domru-intercom-pro"
 GITHUB_BRANCH = "main"
 GITHUB_REPO_URL = f"https://github.com/{GITHUB_REPO}"
@@ -196,21 +196,26 @@ def download_and_apply_update(app_dir: str, remote_sha: str) -> Tuple[bool, str,
                     os.remove(new_exe)
                     return False, "Скачанный файл не является Windows EXE.", []
 
-            # Spawn tiny helper batch that swaps the EXE as soon as this process exits
+            # Spawn resilient helper batch that waits for process exit, swaps EXE, and relaunches
             bat_path = os.path.join(app_dir, "_apply_update.cmd")
             bat = (
                 "@echo off\r\n"
-                "ping 127.0.0.1 -n 3 > nul\r\n"
-                f'move /Y "{new_exe}" "{cur_exe}" > nul\r\n'
+                "setlocal\r\n"
+                "for /L %%i in (1,1,25) do (\r\n"
+                f'  move /Y "{new_exe}" "{cur_exe}" >nul 2>&1\r\n'
+                "  if not errorlevel 1 goto launch\r\n"
+                "  ping 127.0.0.1 -n 2 >nul\r\n"
+                ")\r\n"
+                ":launch\r\n"
                 f'start "" "{cur_exe}"\r\n'
                 'del "%~f0"\r\n'
             )
             with open(bat_path, "w", encoding="utf-8") as f:
                 f.write(bat)
-            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
             subprocess.Popen(["cmd.exe", "/C", bat_path], cwd=app_dir, creationflags=creationflags)
             tag = str(rel.get("tag_name") or ref[:7])
-            return True, f"Скачан новый EXE ({tag}). Закройте окно — новая версия запустится сама!", [os.path.basename(cur_exe)]
+            return True, f"Скачан новый EXE ({tag}). Перезапускаю приложение...", [os.path.basename(cur_exe)]
         except Exception as e:
             return False, f"Ошибка обновления EXE: {e}", []
 

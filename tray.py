@@ -139,19 +139,20 @@ def is_windows_autostart_enabled() -> bool:
         return False
 
 
-def set_windows_autostart(enabled: bool, script_path: str) -> bool:
+def set_windows_autostart(enabled: bool, script_path: str, start_in_tray: bool = False) -> bool:
     if not HAS_WIN32 or sys.platform != "win32":
         return False
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY, 0, winreg.KEY_SET_VALUE) as key:
             if enabled:
+                tray_flag = " --tray" if start_in_tray else ""
                 if getattr(sys, "frozen", False):
-                    cmd = f'"{os.path.abspath(sys.executable)}" --tray'
+                    cmd = f'"{os.path.abspath(sys.executable)}"{tray_flag}'
                 else:
                     py_exe = sys.executable
                     pyw = os.path.join(os.path.dirname(py_exe), "pythonw.exe")
                     runner = pyw if os.path.exists(pyw) else py_exe
-                    cmd = f'"{runner}" "{os.path.abspath(script_path)}" --tray'
+                    cmd = f'"{runner}" "{os.path.abspath(script_path)}"{tray_flag}'
                 winreg.SetValueEx(key, AUTOSTART_NAME, 0, winreg.REG_SZ, cmd)
             else:
                 try:

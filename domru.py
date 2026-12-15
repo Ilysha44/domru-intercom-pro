@@ -1154,7 +1154,7 @@ class IntercomProApp:
         self.door_btn.pack(side="right", pady=14)
 
         self.dock_mid = ctk.CTkFrame(self.dock, fg_color="transparent")
-        self.dock_mid.pack(side="right", padx=6, fill="y")
+        self.dock_mid.pack(side="left", fill="both", expand=True, padx=6)
 
         self.folder_btn = self._icon_btn(
             self.dock_mid, "folder", "Открыть папку captures/", self.open_captures_folder, size=36, icon_size=16
@@ -1178,7 +1178,7 @@ class IntercomProApp:
         self.vol_wrap = ctk.CTkFrame(
             self.dock_mid, fg_color=C_CARD, corner_radius=10, border_width=1, border_color=C_BORDER, height=36
         )
-        self.vol_wrap.pack(side="right", padx=(0, 4), pady=17)
+        self.vol_wrap.pack(side="left", fill="x", expand=True, padx=(4, 6), pady=17)
         self.vol_wrap.pack_propagate(False)
 
         self.mute_btn = ctk.CTkButton(
@@ -1188,13 +1188,23 @@ class IntercomProApp:
         )
         self.mute_btn.pack(side="left", padx=(3, 0), pady=2)
 
+        self.vol_pct_label = ctk.CTkLabel(
+            self.vol_wrap,
+            text=f"{self.volume}%",
+            width=38,
+            anchor="e",
+            font=("Consolas", 11, "bold"),
+            text_color=C_TEXT_SUB,
+        )
+        self.vol_pct_label.pack(side="right", padx=(2, 8), pady=2)
+
         self.vol_slider = ctk.CTkSlider(
-            self.vol_wrap, from_=0, to=100, width=74, height=14, button_length=4,
+            self.vol_wrap, from_=0, to=100, height=14, button_length=4,
             fg_color="#252d40", progress_color=C_ARCHIVE, button_color=C_TEXT, button_hover_color="#ffffff",
             command=self._on_volume_change,
         )
         self.vol_slider.set(self.volume)
-        self.vol_slider.pack(side="left", padx=(2, 10), pady=2)
+        self.vol_slider.pack(side="left", fill="x", expand=True, padx=(2, 4), pady=2)
 
     def _build_sidebar(self) -> None:
         sb_top = ctk.CTkFrame(self.sidebar, fg_color="transparent", height=52)
@@ -2405,6 +2415,11 @@ class IntercomProApp:
         self.mute_btn.configure(
             image=self.icons.get("volume_off" if self.is_muted else "volume_on", 16, C_DOOR if self.is_muted else C_TEXT)
         )
+        if hasattr(self, "vol_pct_label"):
+            self.vol_pct_label.configure(
+                text="0%" if self.is_muted else f"{self.volume}%",
+                text_color=C_DOOR if self.is_muted else C_TEXT_SUB,
+            )
 
     def _on_volume_change(self, val: float) -> None:
         self.volume = int(round(val))
@@ -2413,6 +2428,11 @@ class IntercomProApp:
             self.player.audio_set_mute(False)
             self.mute_btn.configure(image=self.icons.get("volume_on", 16, C_TEXT))
         self.player.audio_set_volume(self.volume)
+        if hasattr(self, "vol_pct_label"):
+            self.vol_pct_label.configure(
+                text="0%" if self.is_muted else f"{self.volume}%",
+                text_color=C_DOOR if self.is_muted else C_TEXT_SUB,
+            )
 
     def toggle_pause(self) -> None:
         self.is_paused = not self.is_paused
@@ -2703,8 +2723,8 @@ class IntercomProApp:
             on_restart=self.restart_app,
         )
 
-    def restart_app(self) -> None:
-        """Cleanly release single-instance mutex and relaunch the updated app."""
+    def restart_app(self, relaunch_self: bool = True) -> None:
+        """Cleanly release single-instance mutex, optionally relaunch, and force-exit cleanly."""
         exe_path = os.path.join(self.base_dir, "DomruIntercom.exe")
         if getattr(sys, "frozen", False):
             cmd = [sys.executable]
@@ -2722,18 +2742,25 @@ class IntercomProApp:
                 self.instance_guard = None
         except Exception:
             pass
-        try:
-            creationflags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            subprocess.Popen(cmd, cwd=self.base_dir, creationflags=creationflags)
-        except Exception:
-            pass
+        if relaunch_self:
+            try:
+                creationflags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                subprocess.Popen(cmd, cwd=self.base_dir, creationflags=creationflags)
+            except Exception:
+                pass
         self.quit_app()
 
     def _apply_settings(self, new_cfg: Dict[str, Any], creds_changed: bool) -> None:
+        old_scale = float(self.cfg.get("ui_scale", 1.0))
+        new_scale = float(new_cfg.get("ui_scale", 1.0))
         self.cfg = new_cfg
         save_config(self.cfg)
         self._rebuild_api_registry()
         self._refresh_account_switcher_ui()
+        if abs(new_scale - old_scale) >= 0.01:
+            self.show_toast(f"Масштаб {int(round(new_scale * 100))}% — перезапускаю окно...", accent=C_ARCHIVE)
+            self.root.after(250, self.restart_app)
+            return
         self.show_toast("Настройки и аккаунты сохранены", accent=C_SUCCESS)
         if creds_changed and is_config_ready(self.cfg):
             self.timeline.clear_preview_cache()
@@ -2818,7 +2845,10 @@ class IntercomProApp:
             self.folder_btn.pack_forget()
             self.rec_btn.pack_forget()
             self.vol_slider.pack_forget()
+            self.vol_pct_label.pack_forget()
+            self.vol_wrap.pack_forget()
             self.vol_wrap.configure(width=38)
+            self.vol_wrap.pack(side="right", padx=(0, 4), pady=9)
             self.dock.configure(height=54)
             self.door_btn.configure(width=118, height=34, text="Открыть")
 
@@ -2844,8 +2874,10 @@ class IntercomProApp:
             self.dock.configure(height=70)
             self.door_btn.configure(width=162, height=42, text="Открыть дверь")
             self.dock_left.pack(side="left", padx=(14, 6), fill="y")
-            self.vol_slider.pack(side="left", padx=(2, 10), pady=2)
-            self.vol_wrap.configure(width=118)
+            self.vol_wrap.pack_forget()
+            self.vol_wrap.pack(side="left", fill="x", expand=True, padx=(4, 6), pady=17)
+            self.vol_pct_label.pack(side="right", padx=(2, 8), pady=2)
+            self.vol_slider.pack(side="left", fill="x", expand=True, padx=(2, 4), pady=2)
             self.rec_btn.pack(side="right", padx=3, pady=17)
             self.folder_btn.pack(side="right", padx=2, pady=17)
             self.timeline_bar.pack(side="bottom", fill="x", before=self.video_outer)
@@ -3031,8 +3063,11 @@ class IntercomProApp:
             save_config(self.cfg)
         except Exception:
             pass
+        # Stop VLC on a daemon thread with short timeout so libVLC can NEVER deadlock shutdown!
         try:
-            self.player.stop()
+            t_stop = threading.Thread(target=self.player.stop, daemon=True)
+            t_stop.start()
+            t_stop.join(timeout=0.35)
         except Exception:
             pass
         try:
@@ -3040,7 +3075,12 @@ class IntercomProApp:
             self.preview_executor.shutdown(wait=False, cancel_futures=True)
         except Exception:
             pass
-        self.root.destroy()
+        try:
+            self.root.quit()
+            self.root.destroy()
+        except Exception:
+            pass
+        os._exit(0)
 
 
 def main() -> None:
@@ -3062,9 +3102,13 @@ def main() -> None:
     if not guard.acquire_or_wake_existing():
         return
 
-    start_in_tray = "--tray" in sys.argv
+    pre_cfg = load_config()
+    ui_scale = max(0.80, min(1.30, float(pre_cfg.get("ui_scale", 1.0))))
+    start_in_tray = bool(pre_cfg.get("start_in_tray", False)) or ("--tray" in sys.argv)
+
     ctk.set_appearance_mode("dark")
     ctk.set_default_color_theme("dark-blue")
+    ctk.set_widget_scaling(ui_scale)
     root = ctk.CTk()
     root.withdraw()  # Build entire UI off-screen for instant 1-frame reveal!
     app = IntercomProApp(root, start_in_tray=start_in_tray)

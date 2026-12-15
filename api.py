@@ -45,6 +45,8 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "light_stream": False,
     "confirm_open": False,
     "minimize_to_tray": True,
+    "start_in_tray": False,
+    "ui_scale": 1.0,
     "poll_interval_sec": 5,
     "sound_on_call": True,
     "toast_on_call": True,
