@@ -28,6 +28,7 @@ import android.widget.Button;
 import android.widget.EditText;
 import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.ScrollView;
 import android.widget.Spinner;
 import android.widget.Switch;
@@ -46,7 +47,7 @@ import java.util.List;
 import java.util.Locale;
 
 public final class SettingsActivity extends Activity {
-    public static final String APP_VERSION = "1.5.0";
+    public static final String APP_VERSION = "1.6.0";
     public static final String GITHUB_REPO = "Ilysha44/domru-intercom-pro";
     private static final int REQ_LOC_PERM = 77;
     private static final int REQ_BG_LOC_PERM = 78;
@@ -87,11 +88,23 @@ public final class SettingsActivity extends Activity {
     private EditText eLabel, ePhone, eSms, eToken, ePlace, eDoor, eCam, eOp, eHomeLat, eHomeLon;
     private Switch swConfirmOpen, swLightStream, swSoundCall, swVibrateCall, swDnd, swUpdOnStart, swProxEnabled;
     private Button checkUpdBtn, dlApkBtn, grabLocBtn;
+    private ProgressBar updProgressBar;
     private boolean pendingGrabAfterPerm = false;
 
     private final BroadcastReceiver proxReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
+            if (InAppUpdater.ACTION_UPDATE_PROGRESS.equals(intent.getAction())) {
+                boolean ok = intent.getBooleanExtra("ok", false);
+                String txt = intent.getStringExtra("text");
+                if (updProgressBar != null) updProgressBar.setVisibility(View.GONE);
+                if (dlApkBtn != null) dlApkBtn.setEnabled(true);
+                if (updStatusLbl != null && txt != null) {
+                    updStatusLbl.setText(txt);
+                    updStatusLbl.setTextColor(Color.parseColor(ok ? "#34d399" : "#f59e0b"));
+                }
+                return;
+            }
             String st = intent.getStringExtra("status");
             float x = intent.getFloatExtra("x", 0f);
             float y = intent.getFloatExtra("y", 0f);
@@ -786,23 +799,27 @@ public final class SettingsActivity extends Activity {
             Prefs.isCheckUpdatesOnStart(this));
 
         updStatusLbl = new TextView(this);
-        updStatusLbl.setText("Нажмите «Проверить обновления», чтобы сверить версию с GitHub Releases");
+        updStatusLbl.setText("Обновления скачиваются и устанавливаются прямо внутри приложения — без папки «Загрузки» и с автоудалением временного пакета");
         updStatusLbl.setTextColor(Color.parseColor("#94a3b8"));
         updStatusLbl.setTextSize(12);
         updStatusLbl.setPadding(0, dp(4), 0, dp(8));
         card.addView(updStatusLbl);
 
+        updProgressBar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        updProgressBar.setMax(100);
+        updProgressBar.setProgress(0);
+        updProgressBar.setVisibility(View.GONE);
+        LinearLayout.LayoutParams pbLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(10));
+        pbLp.bottomMargin = dp(8);
+        card.addView(updProgressBar, pbLp);
+
         checkUpdBtn = btn(card, "Проверить обновления", Color.parseColor("#112240"), Color.parseColor("#93c5fd"));
-        dlApkBtn = btn(card, "⬇ Скачать новый APK", Color.parseColor("#10b981"), Color.WHITE);
+        dlApkBtn = btn(card, "⬇ Установить обновление", Color.parseColor("#10b981"), Color.WHITE);
         dlApkBtn.setVisibility(View.GONE);
-        Button ghBtn = btn(card, "Открыть GitHub Releases", Color.parseColor("#161b26"), Color.parseColor("#f1f5f9"));
+        Button ghBtn = btn(card, "Открыть GitHub Releases (браузер)", Color.parseColor("#161b26"), Color.parseColor("#f1f5f9"));
 
         checkUpdBtn.setOnClickListener(v -> doCheckUpdates());
-        dlApkBtn.setOnClickListener(v -> {
-            if (!latestApkUrl.isEmpty()) {
-                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(latestApkUrl)));
-            }
-        });
+        dlApkBtn.setOnClickListener(v -> startInAppUpdate());
         ghBtn.setOnClickListener(v ->
             startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/" + GITHUB_REPO + "/releases")))
         );
@@ -992,7 +1009,9 @@ public final class SettingsActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        IntentFilter f = new IntentFilter(SipForegroundService.ACTION_PROX_STATUS);
+        IntentFilter f = new IntentFilter();
+        f.addAction(SipForegroundService.ACTION_PROX_STATUS);
+        f.addAction(InAppUpdater.ACTION_UPDATE_PROGRESS);
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(proxReceiver, f, Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(proxReceiver, f);
         ProximityGyroController.Telemetry t = SipForegroundService.getLastTelemetry();
@@ -1372,12 +1391,12 @@ public final class SettingsActivity extends Activity {
                     if (newer) {
                         updStatusLbl.setText("★ Доступно обновление: " + tag + " (у вас v" + APP_VERSION + ")");
                         updStatusLbl.setTextColor(Color.parseColor("#93c5fd"));
-                        dlApkBtn.setText("⬇ Скачать APK (" + tag + ")");
+                        dlApkBtn.setText("⬇ Установить " + tag + " прямо здесь");
                         dlApkBtn.setVisibility(View.VISIBLE);
                     } else {
                         updStatusLbl.setText("✓ Установлена актуальная версия (" + tag + ")");
                         updStatusLbl.setTextColor(Color.parseColor("#34d399"));
-                        dlApkBtn.setText("⬇ Перескачать APK (" + tag + ")");
+                        dlApkBtn.setText("⬇ Переустановить " + tag + " (in-app)");
                         dlApkBtn.setVisibility(View.VISIBLE);
                     }
                 });
@@ -1390,5 +1409,50 @@ public final class SettingsActivity extends Activity {
                 });
             }
         }, "AndroidUpdCheck").start();
+    }
+
+    private void startInAppUpdate() {
+        if (latestApkUrl == null || latestApkUrl.isEmpty()) return;
+        dlApkBtn.setEnabled(false);
+        updProgressBar.setVisibility(View.VISIBLE);
+        updProgressBar.setIndeterminate(true);
+        updStatusLbl.setText("Подготовка к скачиванию...");
+        updStatusLbl.setTextColor(Color.parseColor("#fcd34d"));
+
+        InAppUpdater.downloadAndInstall(this, latestApkUrl, new InAppUpdater.Listener() {
+            @Override
+            public void onProgress(String text, int percent) {
+                ui.post(() -> {
+                    updStatusLbl.setText(text);
+                    updStatusLbl.setTextColor(Color.parseColor("#93c5fd"));
+                    if (percent >= 0) {
+                        updProgressBar.setIndeterminate(false);
+                        updProgressBar.setProgress(percent);
+                    } else {
+                        updProgressBar.setIndeterminate(true);
+                    }
+                });
+            }
+
+            @Override
+            public void onWaitingUserConfirm(String text) {
+                ui.post(() -> {
+                    updProgressBar.setIndeterminate(false);
+                    updProgressBar.setProgress(100);
+                    updStatusLbl.setText(text);
+                    updStatusLbl.setTextColor(Color.parseColor("#34d399"));
+                });
+            }
+
+            @Override
+            public void onError(String errText) {
+                ui.post(() -> {
+                    updProgressBar.setVisibility(View.GONE);
+                    dlApkBtn.setEnabled(true);
+                    updStatusLbl.setText(errText);
+                    updStatusLbl.setTextColor(Color.parseColor("#fb7185"));
+                });
+            }
+        });
     }
 }

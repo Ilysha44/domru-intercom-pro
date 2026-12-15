@@ -62,7 +62,15 @@ public final class MainActivity extends Activity {
     private final BroadcastReceiver sipReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
-            if (SipForegroundService.ACTION_PROX_STATUS.equals(intent.getAction())) {
+            if (InAppUpdater.ACTION_UPDATE_PROGRESS.equals(intent.getAction())) {
+                String txt = intent.getStringExtra("text");
+                boolean ok = intent.getBooleanExtra("ok", false);
+                if (txt != null && updateBanner != null) {
+                    updateBanner.setText(txt);
+                    updateBanner.setTextColor(Color.parseColor(ok ? "#34d399" : "#fcd34d"));
+                    updateBanner.setVisibility(View.VISIBLE);
+                }
+            } else if (SipForegroundService.ACTION_PROX_STATUS.equals(intent.getAction())) {
                 updateProxBanner(
                     intent.getStringExtra("status"),
                     intent.getBooleanExtra("in_zone", false)
@@ -86,6 +94,10 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
+
+        // Clean up any temporary APK left over after an in-app self-update!
+        InAppUpdater.cleanupCachedApks(this);
+        InAppUpdater.cleanupStaleSessions(this);
 
         lightStream = Prefs.isLightStream(this);
         lastAccountId = Prefs.getActiveAccount(this).id;
@@ -143,8 +155,30 @@ public final class MainActivity extends Activity {
         updateBanner.setPadding(dp(12), dp(7), dp(12), dp(7));
         updateBanner.setVisibility(View.GONE);
         updateBanner.setOnClickListener(v -> {
-            if (!pendingUpdateUrl.isEmpty()) {
-                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(pendingUpdateUrl)));
+            if (!pendingUpdateUrl.isEmpty() && !InAppUpdater.isBusy()) {
+                InAppUpdater.downloadAndInstall(this, pendingUpdateUrl, new InAppUpdater.Listener() {
+                    @Override
+                    public void onProgress(String text, int percent) {
+                        ui.post(() -> {
+                            updateBanner.setText("⬇ " + text);
+                            updateBanner.setTextColor(Color.parseColor("#93c5fd"));
+                        });
+                    }
+                    @Override
+                    public void onWaitingUserConfirm(String text) {
+                        ui.post(() -> {
+                            updateBanner.setText(text);
+                            updateBanner.setTextColor(Color.parseColor("#34d399"));
+                        });
+                    }
+                    @Override
+                    public void onError(String errText) {
+                        ui.post(() -> {
+                            updateBanner.setText("⚠ " + errText + " (нажмите снова)");
+                            updateBanner.setTextColor(Color.parseColor("#fb7185"));
+                        });
+                    }
+                });
             }
         });
         root.addView(updateBanner, new LinearLayout.LayoutParams(
@@ -428,6 +462,7 @@ public final class MainActivity extends Activity {
         IntentFilter f = new IntentFilter();
         f.addAction(SipForegroundService.ACTION_SIP_STATUS);
         f.addAction(SipForegroundService.ACTION_PROX_STATUS);
+        f.addAction(InAppUpdater.ACTION_UPDATE_PROGRESS);
         if (Build.VERSION.SDK_INT >= 33) registerReceiver(sipReceiver, f, Context.RECEIVER_NOT_EXPORTED);
         else registerReceiver(sipReceiver, f);
 
@@ -499,7 +534,7 @@ public final class MainActivity extends Activity {
                 final String dlUrl = url;
                 ui.post(() -> {
                     pendingUpdateUrl = dlUrl;
-                    updateBanner.setText("★ Доступно обновление " + tag + " — нажмите, чтобы скачать APK");
+                    updateBanner.setText("★ Доступно обновление " + tag + " — нажмите, чтобы установить");
                     updateBanner.setVisibility(View.VISIBLE);
                 });
             } catch (Exception ignored) {}
