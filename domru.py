@@ -333,8 +333,9 @@ class ArchiveTimeline(tk.Canvas):
         self._preview_req_bucket: Optional[int] = None
         self._preview_cache: OrderedDict[int, ImageTk.PhotoImage] = OrderedDict()
         self._preview_placeholder = self._make_preview_placeholder()
+        self._last_cfg_size: Tuple[int, int] = (0, 0)
 
-        self.bind("<Configure>", lambda e: self.redraw())
+        self.bind("<Configure>", self._on_configure)
         self.bind("<Motion>", self._on_motion)
         self.bind("<Leave>", self._on_leave)
         self.bind("<Button-1>", self._on_press)
@@ -344,6 +345,12 @@ class ArchiveTimeline(tk.Canvas):
     def clear_preview_cache(self) -> None:
         self._preview_cache.clear()
         self._preview_req_bucket = None
+
+    def _on_configure(self, event) -> None:
+        sz = (event.width, event.height)
+        if sz != self._last_cfg_size:
+            self._last_cfg_size = sz
+            self.redraw()
 
     def _make_preview_placeholder(self) -> ImageTk.PhotoImage:
         img = Image.new("RGB", (176, 100), (14, 18, 28))
@@ -598,11 +605,13 @@ class VmemVideoRenderer:
         self._buf_h = 0
         self._vis_w = 0
         self._vis_h = 0
+        self._vis_resolved = False
         self._vlc_idx = 0
         self._latest_idx = -1
         self._read_idx = -1
         self._frame_seq = 0
         self._detaching = False
+        self.frame_event = threading.Event()
 
         # Keep strong references to ctypes callbacks for the lifetime of the player
         self._cb_fmt = self.FMT_CB_TYPE(self._on_format)
@@ -642,7 +651,8 @@ class VmemVideoRenderer:
             self._buf_w = w
             self._buf_h = h
             self._vis_w = w
-            self._vis_h = h
+            self._vis_h = 1080 if (w == 1920 and 1080 < h <= 1096) else h
+            self._vis_resolved = False
             self._vlc_idx = 0
             self._latest_idx = -1
             self._read_idx = -1
@@ -686,6 +696,7 @@ class VmemVideoRenderer:
                 return
             self._latest_idx = self._vlc_idx
             self._frame_seq += 1
+        self.frame_event.set()
 
     def _on_display(self, _opaque, _picture) -> None:
         pass
@@ -703,20 +714,22 @@ class VmemVideoRenderer:
             seq = self._frame_seq
             bw = self._buf_w
             bh = self._buf_h
+            vw = self._vis_w
+            vh = self._vis_h
+            resolved = self._vis_resolved
             buf_ref = self._bufs[idx]
 
-        # Query visible stream dimensions (strips codec 16px alignment padding like 1920x1090 -> 1920x1080)
-        vw, vh = bw, bh
-        try:
-            sz = self.player.video_get_size(0)
-            if sz and sz[0] > 0 and sz[1] > 0 and sz[0] <= bw and sz[1] <= bh:
-                vw, vh = int(sz[0]), int(sz[1])
-            elif bw == 1920 and 1080 < bh <= 1096:
-                vh = 1080
-        except Exception:
-            if bw == 1920 and 1080 < bh <= 1096:
-                vh = 1080
-        self._vis_w, self._vis_h = vw, vh
+        # Resolve visible stream dimensions ONCE per format change (avoids VLC mutex every frame!)
+        if not resolved:
+            try:
+                sz = self.player.video_get_size(0)
+                if sz and sz[0] > 0 and sz[1] > 0 and sz[0] <= bw and sz[1] <= bh:
+                    vw, vh = int(sz[0]), int(sz[1])
+                    with self._lock:
+                        self._vis_w, self._vis_h = vw, vh
+                        self._vis_resolved = True
+            except Exception:
+                pass
         return seq, bw, bh, vw, vh, buf_ref
 
     def release_read(self) -> None:
@@ -831,16 +844,16 @@ class ZoomMinimapPanel(ctk.CTkFrame):
         self._on_pan(px, py)
 
     def update_live_frame(self, pil_thumb: Image.Image) -> None:
-        """Update the minimap background directly from the live vmem frame (zero flicker)."""
+        """Update the minimap background in-place using PhotoImage.paste (zero allocation churn)."""
         if not self._visible:
             return
         try:
-            self._photo_ref = ImageTk.PhotoImage(pil_thumb)
-            if self._bg_item is None:
+            if self._photo_ref is None:
+                self._photo_ref = ImageTk.PhotoImage(pil_thumb)
                 self._bg_item = self._canvas.create_image(0, 0, anchor="nw", image=self._photo_ref)
                 self._canvas.tag_lower(self._bg_item)
             else:
-                self._canvas.itemconfigure(self._bg_item, image=self._photo_ref)
+                self._photo_ref.paste(pil_thumb)
         except Exception:
             pass
 
@@ -930,13 +943,20 @@ class IntercomProApp:
         self._last_anim_ts = time.monotonic()
         self._last_vzoom_lbl = "1x"
         self._vid_photo_ref: Optional[ImageTk.PhotoImage] = None
+        self._vid_photo_size: Tuple[int, int] = (0, 0)
         self._vid_canvas_item: Optional[int] = None
+        self._vid_canvas_center: Tuple[int, int] = (0, 0)
+        self._vid_canvas_size: Tuple[int, int] = (0, 0)
         self._vid_last_seq = -1
         self._vid_dirty = True
         self._last_render_ts = 0.0
         self._vid_disp_rect: Tuple[int, int, int, int] = (0, 0, 1, 1)  # (ox, oy, disp_w, disp_h)
         self._last_minimap_frame_ts = 0.0
         self._vid_drag_origin: Optional[Tuple[int, int, float, float]] = None
+        self._win_last_pos: Tuple[int, int] = (-9999, -9999)
+        self._win_dragging_until: float = 0.0
+        self._ready_frame_lock = threading.Lock()
+        self._ready_frame: Optional[Tuple[int, int, int, int, int, Image.Image, Optional[Image.Image]]] = None
         self.light_stream = bool(self.cfg.get("light_stream", False))
         self.is_muted = False
         self.volume = int(self.cfg.get("default_volume", 85))
@@ -1018,8 +1038,10 @@ class IntercomProApp:
         self._build_ui()
         self._bind_hotkeys()
         self.root.bind_all("<Control-MouseWheel>", self._on_ctrl_wheel_zoom)
+        self.root.bind("<Configure>", self._on_root_configure)
 
         self.root.update_idletasks()
+        threading.Thread(target=self._video_composer_worker, daemon=True).start()
         self.root.after(16, self._video_render_loop)
 
         # Single-instance wake listener (clicking pinned taskbar icon wakes tray/hidden window!)
@@ -2829,11 +2851,112 @@ class IntercomProApp:
         else:
             self.show_toast(f"Скорость {lbl} применится при просмотре архива", accent=C_ARCHIVE)
 
-    def _on_video_canvas_configure(self, _event=None) -> None:
+    def _on_root_configure(self, event) -> None:
+        """Detect active window drag/move so Tkinter pauses Canvas pastes for 200fps OS dragging!"""
+        if event.widget is not self.root:
+            return
+        pos = (event.x, event.y)
+        if self._win_last_pos != (-9999, -9999) and pos != self._win_last_pos:
+            self._win_dragging_until = time.monotonic() + 0.14
+        self._win_last_pos = pos
+
+    def _on_video_canvas_configure(self, event=None) -> None:
+        if event is not None:
+            sz = (event.width, event.height)
+            if sz == self._vid_canvas_size:
+                return
+            self._vid_canvas_size = sz
         self._vid_dirty = True
+        self.video_renderer.frame_event.set()
+
+    def _video_composer_worker(self) -> None:
+        """Background thread: runs 1080p PIL crop+resize completely OFF the Tkinter UI thread!"""
+        last_composed_seq = -1
+        last_composed_key: Optional[Tuple[int, int, float, float, float]] = None
+        ev = self.video_renderer.frame_event
+        while self.running:
+            ev.wait(timeout=0.04)
+            ev.clear()
+
+            if not self.running or self.is_sleeping:
+                time.sleep(0.06)
+                continue
+
+            # Skip composing during active OS window drag so CPU & GIL stay 100% free for WM_MOVE!
+            if time.monotonic() < self._win_dragging_until:
+                time.sleep(0.03)
+                continue
+
+            cw, ch = self._vid_canvas_size
+            if cw < 24 or ch < 24:
+                continue
+
+            zoom = self.video_zoom
+            pan_x = self.zoom_pan_x
+            pan_y = self.zoom_pan_y
+            seq = self.video_renderer.get_frame_seq()
+            key = (cw, ch, round(zoom, 4), round(pan_x, 5), round(pan_y, 5))
+            if seq == last_composed_seq and key == last_composed_key and not self._vid_dirty:
+                continue
+
+            frame = self.video_renderer.acquire_latest_frame()
+            if frame is None:
+                continue
+
+            try:
+                fseq, bw, bh, vw, vh, buf_ref = frame
+                if bw <= 0 or bh <= 0 or vw <= 0 or vh <= 0:
+                    continue
+
+                aspect = vw / float(vh)
+                if cw / float(ch) > aspect:
+                    disp_h = ch
+                    disp_w = max(2, int(round(ch * aspect)))
+                else:
+                    disp_w = cw
+                    disp_h = max(2, int(round(cw / aspect)))
+                ox = (cw - disp_w) // 2
+                oy = (ch - disp_h) // 2
+                self._vid_disp_rect = (ox, oy, disp_w, disp_h)
+
+                if zoom <= 1.01:
+                    crop_box = (0.0, 0.0, float(vw), float(vh))
+                else:
+                    crop_w = vw / zoom
+                    crop_h = vh / zoom
+                    half_x = 0.5 / zoom
+                    half_y = 0.5 / zoom
+                    px = max(half_x, min(1.0 - half_x, pan_x))
+                    py = max(half_y, min(1.0 - half_y, pan_y))
+                    x0 = max(0.0, min(vw - crop_w, px * vw - crop_w * 0.5))
+                    y0 = max(0.0, min(vh - crop_h, py * vh - crop_h * 0.5))
+                    crop_box = (x0, y0, x0 + crop_w, y0 + crop_h)
+
+                src = Image.frombuffer("RGB", (bw, bh), buf_ref, "raw", "BGRX", 0, 1)
+                rendered = src.resize((disp_w, disp_h), resample=Image.Resampling.BILINEAR, box=crop_box)
+
+                mini_img: Optional[Image.Image] = None
+                now = time.monotonic()
+                if zoom > 1.01 and (now - self._last_minimap_frame_ts >= 0.14):
+                    self._last_minimap_frame_ts = now
+                    mini_img = src.resize(
+                        (ZoomMinimapPanel.MAP_W, ZoomMinimapPanel.MAP_H),
+                        resample=Image.Resampling.BILINEAR,
+                        box=(0.0, 0.0, float(vw), float(vh)),
+                    )
+
+                with self._ready_frame_lock:
+                    self._ready_frame = (fseq, cw, ch, disp_w, disp_h, rendered, mini_img)
+                last_composed_seq = fseq
+                last_composed_key = key
+                self._vid_dirty = False
+            except Exception:
+                pass
+            finally:
+                self.video_renderer.release_read()
 
     def _video_render_loop(self) -> None:
-        """60fps smooth direct Canvas video renderer (live vmem frames + eased sub-pixel bilinear zoom/pan)."""
+        """Ultra-lightweight main-thread blitter: PhotoImage.paste (~1ms) + 0ms during window drag!"""
         if not self.running:
             return
         if self.is_sleeping:
@@ -2844,12 +2967,21 @@ class IntercomProApp:
         dt = min(0.05, max(0.008, now - self._last_anim_ts))
         self._last_anim_ts = now
 
+        # Ensure canvas size is known on first tick
+        if self._vid_canvas_size == (0, 0):
+            cw = self.video_canvas.winfo_width()
+            ch = self.video_canvas.winfo_height()
+            if cw >= 24 and ch >= 24:
+                self._vid_canvas_size = (cw, ch)
+                self.video_renderer.frame_event.set()
+
         # Smooth exponential easing toward target zoom & pan (silky 60fps glide!)
+        animating = False
         dz = self._target_zoom - self.video_zoom
         dx = self._target_pan_x - self.zoom_pan_x
         dy = self._target_pan_y - self.zoom_pan_y
         if abs(dz) > 0.0025 or abs(dx) > 0.0004 or abs(dy) > 0.0004:
-            # Frame-rate-independent damping (~0.24 per 16ms frame: crisp, zero overshoot)
+            animating = True
             alpha = 1.0 - (0.0004 ** dt)
             self.video_zoom += dz * alpha
             self.zoom_pan_x += dx * alpha
@@ -2866,87 +2998,55 @@ class IntercomProApp:
             self.zoom_pan_y = max(half_y, min(1.0 - half_y, self.zoom_pan_y))
             self._sync_zoom_ui()
             self._vid_dirty = True
+            self.video_renderer.frame_event.set()
 
-        seq = self.video_renderer.get_frame_seq()
-        if seq != self._vid_last_seq or self._vid_dirty:
-            self._render_video_frame_now()
+        # Zero main-thread Canvas work while user is actively dragging the window!
+        if now >= self._win_dragging_until:
+            ready = None
+            with self._ready_frame_lock:
+                if self._ready_frame is not None:
+                    ready = self._ready_frame
+                    self._ready_frame = None
+            if ready is not None:
+                self._blit_ready_frame(ready)
+        else:
+            # Keep event armed so the moment dragging stops, latest frame pops in immediately
+            self.video_renderer.frame_event.set()
 
-        self.root.after(16, self._video_render_loop)
+        self.root.after(16 if animating else 24, self._video_render_loop)
 
-    def _render_video_frame_now(self) -> None:
-        cw = self.video_canvas.winfo_width()
-        ch = self.video_canvas.winfo_height()
-        if cw < 24 or ch < 24:
-            return
-
-        frame = self.video_renderer.acquire_latest_frame()
-        if frame is None:
-            return
-
+    def _blit_ready_frame(
+        self, ready: Tuple[int, int, int, int, int, Image.Image, Optional[Image.Image]]
+    ) -> None:
         try:
-            seq, bw, bh, vw, vh, buf_ref = frame
-            if bw <= 0 or bh <= 0 or vw <= 0 or vh <= 0:
-                return
-
-            # Compute letterboxed display rectangle preserving true stream aspect ratio
-            aspect = vw / float(vh)
-            if cw / float(ch) > aspect:
-                disp_h = ch
-                disp_w = max(2, int(round(ch * aspect)))
-            else:
-                disp_w = cw
-                disp_h = max(2, int(round(cw / aspect)))
-            ox = (cw - disp_w) // 2
-            oy = (ch - disp_h) // 2
-            self._vid_disp_rect = (ox, oy, disp_w, disp_h)
-
-            zoom = self.video_zoom
-            if zoom <= 1.01:
-                crop_box = (0.0, 0.0, float(vw), float(vh))
-            else:
-                crop_w = vw / zoom
-                crop_h = vh / zoom
-                half_x = 0.5 / zoom
-                half_y = 0.5 / zoom
-                self.zoom_pan_x = max(half_x, min(1.0 - half_x, self.zoom_pan_x))
-                self.zoom_pan_y = max(half_y, min(1.0 - half_y, self.zoom_pan_y))
-                x0 = max(0.0, min(vw - crop_w, self.zoom_pan_x * vw - crop_w * 0.5))
-                y0 = max(0.0, min(vh - crop_h, self.zoom_pan_y * vh - crop_h * 0.5))
-                crop_box = (x0, y0, x0 + crop_w, y0 + crop_h)
-
-            # Single-pass C-level sub-pixel crop + bilinear resize directly from triple-buffered RV32 memory!
-            src = Image.frombuffer("RGB", (bw, bh), buf_ref, "raw", "BGRX", 0, 1)
-            rendered = src.resize((disp_w, disp_h), resample=Image.Resampling.BILINEAR, box=crop_box)
-
-            # Update live miniature preview in bottom-right HUD (~7 FPS when zoomed, zero network calls!)
-            now = time.monotonic()
-            if zoom > 1.01 and hasattr(self, "zoom_panel") and self.zoom_panel._visible:
-                if now - self._last_minimap_frame_ts >= 0.14:
-                    self._last_minimap_frame_ts = now
-                    mini = src.resize(
-                        (ZoomMinimapPanel.MAP_W, ZoomMinimapPanel.MAP_H),
-                        resample=Image.Resampling.BILINEAR,
-                        box=(0.0, 0.0, float(vw), float(vh)),
-                    )
-                    self.zoom_panel.update_live_frame(mini)
-
-            photo = ImageTk.PhotoImage(rendered)
-            self._vid_photo_ref = photo
+            fseq, cw, ch, disp_w, disp_h, rendered, mini_img = ready
             cx = cw // 2
             cy = ch // 2
-            if self._vid_canvas_item is None:
-                self._vid_canvas_item = self.video_canvas.create_image(cx, cy, anchor="center", image=photo)
+            if self._vid_photo_ref is None or self._vid_photo_size != (disp_w, disp_h):
+                self._vid_photo_ref = ImageTk.PhotoImage(rendered)
+                self._vid_photo_size = (disp_w, disp_h)
+                if self._vid_canvas_item is None:
+                    self._vid_canvas_item = self.video_canvas.create_image(
+                        cx, cy, anchor="center", image=self._vid_photo_ref
+                    )
+                else:
+                    self.video_canvas.itemconfigure(self._vid_canvas_item, image=self._vid_photo_ref)
+                    self.video_canvas.coords(self._vid_canvas_item, cx, cy)
+                self._vid_canvas_center = (cx, cy)
             else:
-                self.video_canvas.itemconfigure(self._vid_canvas_item, image=photo)
-                self.video_canvas.coords(self._vid_canvas_item, cx, cy)
+                # Fast in-place pixel blit (~1.1ms, zero Tcl allocation/GC churn!)
+                self._vid_photo_ref.paste(rendered)
+                if self._vid_canvas_center != (cx, cy) and self._vid_canvas_item is not None:
+                    self.video_canvas.coords(self._vid_canvas_item, cx, cy)
+                    self._vid_canvas_center = (cx, cy)
 
-            self._vid_last_seq = seq
-            self._vid_dirty = False
+            if mini_img is not None and hasattr(self, "zoom_panel") and self.zoom_panel._visible:
+                self.zoom_panel.update_live_frame(mini_img)
+
+            self._vid_last_seq = fseq
             self._last_render_ts = time.monotonic()
         except Exception:
             pass
-        finally:
-            self.video_renderer.release_read()
 
     def _on_video_drag_start(self, event) -> None:
         if self.video_zoom <= 1.01:
@@ -3022,12 +3122,12 @@ class IntercomProApp:
             self.zoom_pan_y = self._target_pan_y
             self._sync_zoom_ui()
             self._vid_dirty = True
-            if time.monotonic() - self._last_render_ts >= 0.015:
-                self._render_video_frame_now()
+            self.video_renderer.frame_event.set()
         else:
             self._last_anim_ts = time.monotonic()
             self._sync_zoom_ui()
             self._vid_dirty = True
+            self.video_renderer.frame_event.set()
 
     def _set_zoom_pan(self, px: float, py: float) -> None:
         if self.video_zoom <= 1.01 and self._target_zoom <= 1.01:
@@ -3044,8 +3144,7 @@ class IntercomProApp:
         if hasattr(self, "zoom_panel"):
             self.zoom_panel.show_state(self.video_zoom, self.zoom_pan_x, self.zoom_pan_y)
         self._vid_dirty = True
-        if time.monotonic() - self._last_render_ts >= 0.015:
-            self._render_video_frame_now()
+        self.video_renderer.frame_event.set()
 
     def reset_video_zoom(self) -> None:
         self.set_video_zoom(1.0, animate=True)

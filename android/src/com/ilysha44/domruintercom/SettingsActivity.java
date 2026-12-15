@@ -48,13 +48,20 @@ import java.util.List;
 import java.util.Locale;
 
 public final class SettingsActivity extends Activity {
-    public static final String APP_VERSION = "2.0.3";
+    public static final String APP_VERSION = "2.1.0";
     public static final String GITHUB_REPO = "Ilysha44/domru-intercom-pro";
     public static final String EXTRA_ADD_ACCOUNT = "add_account";
 
     private static final int REQ_LOC_PERM = 77;
     private static final int REQ_BG_LOC_PERM = 78;
     private static final int REQ_ACT_PERM = 79;
+    private static final int REQ_RF_PERMS = 80;
+    private static final int[] MODE_VALUES = {
+        Prefs.PROX_MODE_RF_FUSION,
+        Prefs.PROX_MODE_IMU_ANCHOR,
+        Prefs.PROX_MODE_HYBRID,
+        Prefs.PROX_MODE_GPS_GYRO
+    };
 
     private static final String[] TAB_NAMES = {
         "🏠 Домофоны", "🎨 Вид", "🔔 Звонки", "🧪 Датчики", "⬇ Обновления"
@@ -165,7 +172,17 @@ public final class SettingsActivity extends Activity {
             boolean armed = intent.getBooleanExtra("armed", false);
             boolean anchored = intent.getBooleanExtra("anchored", false);
             boolean hasBaro = intent.getBooleanExtra("has_baro", false);
-            updateImuUi(st, x, y, z, heading, steps, inZone, armed, anchored, hasBaro);
+            float gpsDist = intent.getFloatExtra("gps_dist", -1f);
+            boolean rfMode = intent.getBooleanExtra("rf_mode", false);
+            boolean calibrating = intent.getBooleanExtra("calibrating", false);
+            int rfPct = intent.getIntExtra("rf_pct", 0);
+            int rfThresh = intent.getIntExtra("rf_thresh", 72);
+            int bleM = intent.getIntExtra("ble_m", 0);
+            int bleT = intent.getIntExtra("ble_t", 0);
+            int wifiM = intent.getIntExtra("wifi_m", 0);
+            int wifiT = intent.getIntExtra("wifi_t", 0);
+            updateImuUi(st, x, y, z, heading, steps, inZone, armed, anchored, hasBaro,
+                gpsDist, rfMode, calibrating, rfPct, rfThresh, bleM, bleT, wifiM, wifiT);
         }
     };
 
@@ -1021,11 +1038,11 @@ public final class SettingsActivity extends Activity {
     // TAB 3: INTERNAL SENSORS & 2D IMU RADAR
     // =========================================================================
     private void buildSensorsTab(LinearLayout body) {
-        LinearLayout card = makeCard(body, 3, "🧪 Внутренние датчики: позиция (X, Y, Z)",
-            "эксперимент датчики imu pdr позиция якорь координаты шаги компас барометр этаж gps приближение автооткрытие радар");
+        LinearLayout card = makeCard(body, 3, "🧪 Умное автооткрытие: RF-отпечаток (BLE + Wi-Fi) и датчики",
+            "эксперимент датчики ble bluetooth wifi wi-fi отпечаток rf imu pdr позиция якорь координаты шаги компас барометр этаж gps приближение автооткрытие радар");
 
         TextView discBanner = new TextView(this);
-        discBanner.setText("⚠ Экспериментальная функция (в тестировании): возможно самопроизвольное открытие двери из-за погрешности датчиков.");
+        discBanner.setText("⚠ Экспериментальная функция: возможно самопроизвольное открытие двери. RF-режим (BLE + Wi-Fi + GPS + шаги + барометр) работает даже в кармане без привязки к повороту телефона.");
         discBanner.setTextColor(Color.parseColor("#fcd34d"));
         discBanner.setTextSize(sp(11));
         discBanner.setTypeface(null, Typeface.BOLD);
@@ -1049,25 +1066,25 @@ public final class SettingsActivity extends Activity {
         card.addView(proxLiveStatusLbl, stLp);
 
         imuRadarView = new ImuRadarView(this);
-        LinearLayout.LayoutParams radLp = new LinearLayout.LayoutParams(dp(196), dp(196));
+        LinearLayout.LayoutParams radLp = new LinearLayout.LayoutParams(dp(204), dp(204));
         radLp.gravity = Gravity.CENTER_HORIZONTAL;
         radLp.bottomMargin = dp(6);
         card.addView(imuRadarView, radLp);
 
         proxCoordsLbl = new TextView(this);
-        proxCoordsLbl.setText("X: 0.0 м • Y: 0.0 м • Z: — • Курс: 0° • Шаги: 0");
+        proxCoordsLbl.setText("Встаньте у подъезда и нажмите «Запомнить подъезд»");
         proxCoordsLbl.setTextColor(Color.parseColor("#cbd5e1"));
         proxCoordsLbl.setTextSize(sp(11));
         proxCoordsLbl.setGravity(Gravity.CENTER);
         proxCoordsLbl.setPadding(0, 0, 0, dp(8));
         card.addView(proxCoordsLbl);
 
-        Button anchorBtn = btn(card, "📍 Запомнить позицию здесь (Точка 0,0,0)", "#10b981", "#34d399", "#ffffff");
+        Button anchorBtn = btn(card, "📍 Запомнить подъезд (3с скан BLE + Wi-Fi + GPS)", "#10b981", "#34d399", "#ffffff");
         anchorBtn.setOnClickListener(v -> anchorPhonePositionHere());
 
         swProxEnabled = switchRow(card,
-            "Включить навигацию по датчикам",
-            "Отслеживает (X, Y, Z) от запомненной позиции через компас, шаги и барометр",
+            "Включить автооткрытие при подходе",
+            "Открывает подъезд сам при возвращении (RF BLE+Wi-Fi, шаги и уровень этажа)",
             Prefs.isProxEnabled(this));
         swProxEnabled.setOnCheckedChangeListener((btnView, isChecked) -> {
             if (suppressProxSwitch || suppressAutoSave) return;
@@ -1081,6 +1098,7 @@ public final class SettingsActivity extends Activity {
                         suppressProxSwitch = true;
                         swProxEnabled.setChecked(true);
                         suppressProxSwitch = false;
+                        requestAllRfPermissions(false);
                         scheduleAutoSave();
                     },
                     () -> {}
@@ -1094,12 +1112,18 @@ public final class SettingsActivity extends Activity {
         proxModeSpinner = new Spinner(this);
         proxModeSpinner.setBackground(UiKit.boxHex(this, "#161c2a", "#253047", 10));
         String[] modes = {
-            "Внутренние датчики: возврат к точке (0,0,0)",
-            "Гибрид: GPS дома + внутренние датчики и этаж",
+            "RF-отпечаток: BLE + Wi-Fi + GPS + Шаги ★",
+            "Внутренние датчики (PCA): точка (0,0,0)",
+            "Гибрид: GPS дома + внутренние датчики",
             "GPS + жест гироскопом (двойной поворот)"
         };
         proxModeSpinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, modes));
-        proxModeSpinner.setSelection(Math.max(0, Math.min(modes.length - 1, Prefs.getProxMode(this))));
+        int curMode = Prefs.getProxMode(this);
+        int modeIdx = 0;
+        for (int i = 0; i < MODE_VALUES.length; i++) {
+            if (MODE_VALUES[i] == curMode) { modeIdx = i; break; }
+        }
+        proxModeSpinner.setSelection(modeIdx);
         bindAutoSaveSpinner(proxModeSpinner);
         LinearLayout.LayoutParams mLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42));
         mLp.bottomMargin = dp(8);
@@ -1171,10 +1195,10 @@ public final class SettingsActivity extends Activity {
 
         LinearLayout colSens = new LinearLayout(this);
         colSens.setOrientation(LinearLayout.VERTICAL);
-        hintLabel(colSens, "Чувствит. жеста:");
+        hintLabel(colSens, "Порог RF / жест:");
         proxSensSpinner = new Spinner(this);
         proxSensSpinner.setBackground(UiKit.boxHex(this, "#161c2a", "#253047", 10));
-        String[] sensOpts = {"Низкая", "Средняя", "Высокая"};
+        String[] sensOpts = {"Строгий (82%)", "Оптим. (72%)", "Чувств. (62%)"};
         proxSensSpinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, sensOpts));
         proxSensSpinner.setSelection(Math.max(0, Math.min(2, Prefs.getProxGyroSensitivity(this))));
         bindAutoSaveSpinner(proxSensSpinner);
@@ -1217,8 +1241,8 @@ public final class SettingsActivity extends Activity {
         grabLocBtn = btn(card, "📡 Записать GPS-точку (опционально)", "#112240", "#3b82f6", "#93c5fd");
         grabLocBtn.setOnClickListener(v -> grabCurrentLocation());
 
-        Button actPermBtn = btn(card, "👟 Разрешить аппаратный шагомер", "#172033", "#2b3b5c", "#cbd5e1");
-        actPermBtn.setOnClickListener(v -> requestActivityPerm());
+        Button actPermBtn = btn(card, "📶 Выдать права (Bluetooth + GPS + Шаги)", "#172033", "#2b3b5c", "#cbd5e1");
+        actPermBtn.setOnClickListener(v -> requestAllRfPermissions(true));
     }
 
     // =========================================================================
@@ -1356,17 +1380,15 @@ public final class SettingsActivity extends Activity {
         int aIdx = Math.max(0, Math.min(AWAY_OPTS.length - 1, proxAwaySpinner.getSelectedItemPosition()));
         int sIdx = Math.max(0, Math.min(STEP_OPTS.length - 1, proxStepSpinner.getSelectedItemPosition()));
         boolean proxOn = swProxEnabled.isChecked();
-        int proxMode = proxModeSpinner.getSelectedItemPosition();
+        int mPos = Math.max(0, Math.min(MODE_VALUES.length - 1, proxModeSpinner.getSelectedItemPosition()));
+        int proxMode = MODE_VALUES[mPos];
         Prefs.saveProxSettings(
             this, proxOn, RADIUS_OPTS[rIdx], AWAY_OPTS[aIdx], STEP_OPTS[sIdx],
             proxMode, proxSensSpinner.getSelectedItemPosition()
         );
         hasUnsaved = false;
-        if (proxOn && proxMode == Prefs.PROX_MODE_GPS_GYRO && !ProximityGyroController.hasLocationPermission(this)) {
-            requestPermissions(new String[]{
-                Manifest.permission.ACCESS_FINE_LOCATION,
-                Manifest.permission.ACCESS_COARSE_LOCATION
-            }, REQ_LOC_PERM);
+        if (proxOn && (proxMode == Prefs.PROX_MODE_RF_FUSION || proxMode == Prefs.PROX_MODE_GPS_GYRO)) {
+            requestAllRfPermissions(false);
         }
         SipForegroundService.startOrRefresh(this);
         statusLbl.setText("✓ Сохранено автоматически");
@@ -1401,42 +1423,76 @@ public final class SettingsActivity extends Activity {
     }
 
     private void doAnchorNow() {
+        if (!ProximityGyroController.hasFineLocationPermission(this) || !ProximityGyroController.hasBleScanPermission(this)) {
+            requestAllRfPermissions(true);
+        }
         commitAutoSave();
         SipForegroundService.anchorCurrentPositionNow(this);
-        Toast.makeText(this, "Позиция телефона (0, 0, 0) запомнена!", Toast.LENGTH_SHORT).show();
+        Toast.makeText(this, "Сканирую BLE + Wi-Fi подъезда (3 сек)...", Toast.LENGTH_SHORT).show();
     }
 
-    private void requestActivityPerm() {
+    private void requestAllRfPermissions(boolean showAlreadyToast) {
+        List<String> needed = new ArrayList<>();
+        if (checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.ACCESS_FINE_LOCATION);
+        }
+        if (checkSelfPermission(Manifest.permission.ACCESS_COARSE_LOCATION) != PackageManager.PERMISSION_GRANTED) {
+            needed.add(Manifest.permission.ACCESS_COARSE_LOCATION);
+        }
+        if (Build.VERSION.SDK_INT >= 31) {
+            if (checkSelfPermission(Manifest.permission.BLUETOOTH_SCAN) != PackageManager.PERMISSION_GRANTED) {
+                needed.add(Manifest.permission.BLUETOOTH_SCAN);
+            }
+            if (checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
+                needed.add(Manifest.permission.BLUETOOTH_CONNECT);
+            }
+        }
         if (Build.VERSION.SDK_INT >= 29) {
             if (checkSelfPermission(Manifest.permission.ACTIVITY_RECOGNITION) != PackageManager.PERMISSION_GRANTED) {
-                requestPermissions(new String[]{Manifest.permission.ACTIVITY_RECOGNITION}, REQ_ACT_PERM);
-            } else {
-                Toast.makeText(this, "Аппаратный шагомер уже разрешён ✓", Toast.LENGTH_SHORT).show();
+                needed.add(Manifest.permission.ACTIVITY_RECOGNITION);
             }
-        } else {
-            Toast.makeText(this, "Шагомер уже активен ✓", Toast.LENGTH_SHORT).show();
+        }
+        if (!needed.isEmpty()) {
+            requestPermissions(needed.toArray(new String[0]), REQ_RF_PERMS);
+        } else if (showAlreadyToast) {
+            Toast.makeText(this, "Все права (Bluetooth + GPS + Шаги) уже выданы ✓", Toast.LENGTH_SHORT).show();
         }
     }
 
     private void updateImuUi(
         String st, float x, float y, float z, float heading, int steps,
-        boolean inZone, boolean armed, boolean anchored, boolean hasBaro
+        boolean inZone, boolean armed, boolean anchored, boolean hasBaro,
+        float gpsDist, boolean rfMode, boolean calibrating, int rfPct, int rfThresh,
+        int bleM, int bleT, int wifiM, int wifiT
     ) {
         if (proxLiveStatusLbl != null && st != null && !st.isEmpty()) {
             proxLiveStatusLbl.setText("Статус: " + st);
-            proxLiveStatusLbl.setTextColor(Color.parseColor(armed ? "#f59e0b" : (inZone ? "#34d399" : "#93c5fd")));
+            proxLiveStatusLbl.setTextColor(Color.parseColor(
+                calibrating ? "#fcd34d" : (inZone ? "#34d399" : (armed ? "#f59e0b" : "#93c5fd"))
+            ));
         }
         if (proxCoordsLbl != null) {
             String zStr = hasBaro ? String.format(Locale.US, "%+.1f м", z) : "нет баро";
-            proxCoordsLbl.setText(String.format(
-                Locale.US, "X: %+.1f м • Y: %+.1f м • Z: %s • Курс: %.0f° • Шаги: %d",
-                x, y, zStr, heading, steps
-            ));
+            if (rfMode || calibrating) {
+                String gStr = (gpsDist >= 0f) ? (Math.round(gpsDist) + " м") : "—";
+                proxCoordsLbl.setText(String.format(
+                    Locale.US, "BLE: %d/%d • Wi-Fi: %d/%d • GPS: %s • Этаж: %s • Шаги: %d",
+                    bleM, bleT, wifiM, wifiT, gStr, zStr, steps
+                ));
+            } else {
+                proxCoordsLbl.setText(String.format(
+                    Locale.US, "X: %+.1f м • Y: %+.1f м • Z: %s • Курс: %.0f° • Шаги: %d",
+                    x, y, zStr, heading, steps
+                ));
+            }
         }
         if (imuRadarView != null) {
             int rIdx = Math.max(0, Math.min(RADIUS_OPTS.length - 1, proxRadiusSpinner.getSelectedItemPosition()));
             int aIdx = Math.max(0, Math.min(AWAY_OPTS.length - 1, proxAwaySpinner.getSelectedItemPosition()));
-            imuRadarView.updateState(x, y, heading, RADIUS_OPTS[rIdx], AWAY_OPTS[aIdx], inZone, armed, anchored);
+            imuRadarView.updateStateFull(
+                x, y, heading, RADIUS_OPTS[rIdx], AWAY_OPTS[aIdx], inZone, armed, anchored,
+                rfMode, calibrating, rfPct, rfThresh, bleM, bleT, wifiM, wifiT
+            );
         }
     }
 
@@ -1450,7 +1506,12 @@ public final class SettingsActivity extends Activity {
         else registerReceiver(proxReceiver, f);
         ProximityGyroController.Telemetry t = SipForegroundService.getLastTelemetry();
         if (t != null) {
-            updateImuUi(t.statusText, t.posX, t.posY, t.posZ, t.headingDeg, t.steps, t.inZone, t.armedForReturn, t.anchored, t.hasBarometer);
+            updateImuUi(
+                t.statusText, t.posX, t.posY, t.posZ, t.headingDeg, t.steps,
+                t.inZone, t.armedForReturn, t.anchored, t.hasBarometer,
+                t.gpsDistMeters, t.rfMode, t.calibrating, t.rfMatchPct, t.rfThresholdPct,
+                t.bleMatched, t.bleTotal, t.wifiMatched, t.wifiTotal
+            );
         }
     }
 
@@ -1532,9 +1593,9 @@ public final class SettingsActivity extends Activity {
             }
         } else if (requestCode == REQ_BG_LOC_PERM) {
             Toast.makeText(this, "Настройки фонового GPS обновлены", Toast.LENGTH_SHORT).show();
-        } else if (requestCode == REQ_ACT_PERM) {
+        } else if (requestCode == REQ_ACT_PERM || requestCode == REQ_RF_PERMS) {
             SipForegroundService.startOrRefresh(this);
-            Toast.makeText(this, "Аппаратный шагомер обновлён ✓", Toast.LENGTH_SHORT).show();
+            Toast.makeText(this, "Права Bluetooth / GPS / Шаги обновлены ✓", Toast.LENGTH_SHORT).show();
         }
     }
 

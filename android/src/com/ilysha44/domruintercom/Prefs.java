@@ -25,6 +25,7 @@ public final class Prefs {
         public double homeLon;
         public float anchorPressure; // hPa at entrance (barometer floor check)
         public float anchorMagNorm;  // uT magnetic field magnitude at entrance
+        public String rfFingerprintJson; // Calibrated BLE + Wi-Fi BSSID/RSSI signature at entrance door
 
         public Account() {
             id = "acc_" + UUID.randomUUID().toString().substring(0, 6);
@@ -40,6 +41,7 @@ public final class Prefs {
             homeLon = Double.NaN;
             anchorPressure = 0f;
             anchorMagNorm = 0f;
+            rfFingerprintJson = "";
         }
 
         public boolean hasHomeLocation() {
@@ -71,6 +73,9 @@ public final class Prefs {
                 }
                 if (anchorPressure > 100f) o.put("anchor_pressure", anchorPressure);
                 if (anchorMagNorm > 1f) o.put("anchor_mag", anchorMagNorm);
+                if (rfFingerprintJson != null && !rfFingerprintJson.isEmpty()) {
+                    o.put("rf_fingerprint", rfFingerprintJson);
+                }
             } catch (Exception ignored) {}
             return o;
         }
@@ -93,6 +98,7 @@ public final class Prefs {
             }
             a.anchorPressure = (float) o.optDouble("anchor_pressure", 0.0);
             a.anchorMagNorm = (float) o.optDouble("anchor_mag", 0.0);
+            a.rfFingerprintJson = o.optString("rf_fingerprint", "");
             return a;
         }
     }
@@ -190,11 +196,27 @@ public final class Prefs {
         saveAccounts(ctx, list, aid);
     }
 
+    public static void updateActiveRfFingerprint(Context ctx, String fpJson) {
+        List<Account> list = getAccounts(ctx);
+        String aid = getActiveAccount(ctx).id;
+        for (Account a : list) {
+            if (a.id.equals(aid)) {
+                a.rfFingerprintJson = fpJson != null ? fpJson : "";
+            }
+        }
+        saveAccounts(ctx, list, aid);
+    }
+
     public static double getHomeLat(Context ctx) { return getActiveAccount(ctx).homeLat; }
     public static double getHomeLon(Context ctx) { return getActiveAccount(ctx).homeLon; }
     public static boolean hasHomeLocation(Context ctx) { return getActiveAccount(ctx).hasHomeLocation(); }
     public static float getAnchorPressure(Context ctx) { return getActiveAccount(ctx).anchorPressure; }
     public static float getAnchorMagNorm(Context ctx) { return getActiveAccount(ctx).anchorMagNorm; }
+    public static String getRfFingerprintJson(Context ctx) { return getActiveAccount(ctx).rfFingerprintJson; }
+    public static boolean hasRfFingerprint(Context ctx) {
+        String s = getRfFingerprintJson(ctx);
+        return s != null && s.length() > 10;
+    }
 
     // Convenience accessors delegating to active account
     public static String getToken(Context ctx) { return getActiveAccount(ctx).token; }
@@ -273,8 +295,9 @@ public final class Prefs {
         return h >= s || h < e;
     }
 
-    // Experimental: Internal Sensor (IMU PDR + Barometer + Mag) & GPS Proximity auto-open settings
-    public static final int PROX_MODE_IMU_ANCHOR = 0;   // Pure internal sensors: relative (X,Y,Z) from saved phone position (0,0,0)
+    // Experimental: Multi-Sensor RF Fingerprint (BLE + Wi-Fi + GPS + Baro + Steps) & IMU PDR auto-open
+    public static final int PROX_MODE_RF_FUSION = 3;    // Best: BLE + Wi-Fi BSSID/RSSI entrance fingerprint + GPS 100m wake + Baro + Steps
+    public static final int PROX_MODE_IMU_ANCHOR = 0;   // Pure internal sensors: relative (X,Y,Z) with PCA pocket heading
     public static final int PROX_MODE_HYBRID = 1;       // GPS coarse home check + internal IMU & barometer floor match
     public static final int PROX_MODE_GPS_GYRO = 2;     // GPS geofence + wrist twist gesture
 
@@ -282,7 +305,7 @@ public final class Prefs {
     public static int getProxRadiusMeters(Context ctx) { return sp(ctx).getInt("prox_radius_m", 3); }
     public static int getProxAwayMeters(Context ctx) { return sp(ctx).getInt("prox_away_m", 6); }
     public static float getProxStepMeters(Context ctx) { return sp(ctx).getFloat("prox_step_m", 0.72f); }
-    public static int getProxMode(Context ctx) { return sp(ctx).getInt("prox_mode", PROX_MODE_IMU_ANCHOR); }
+    public static int getProxMode(Context ctx) { return sp(ctx).getInt("prox_mode", PROX_MODE_RF_FUSION); }
     public static int getProxGyroSensitivity(Context ctx) { return sp(ctx).getInt("prox_gyro_sens", 1); }
 
     public static void saveProxSettings(

@@ -19,8 +19,9 @@ $javaFiles = @(Get-ChildItem "$root\src","$buildDir\gen" -Recurse -Filter "*.jav
 if ($LASTEXITCODE -ne 0) { throw "javac failed" }
 
 Write-Host "[3/5] Converting bytecode to DEX (d8)..."
-$classFiles = @(Get-ChildItem "$buildDir\classes" -Recurse -Filter "*.class" | ForEach-Object { $_.FullName })
-& "$bt\d8.bat" --min-api 26 --lib "$androidJar" --output "$buildDir\dex" @classFiles
+python -c "import os, zipfile; base = r'$buildDir\classes'; z = zipfile.ZipFile(r'$buildDir\classes.jar', 'w', zipfile.ZIP_DEFLATED); [z.write(os.path.join(r, f), os.path.relpath(os.path.join(r, f), base).replace('\\\\', '/')) for r, _, fs in os.walk(base) for f in fs if f.endswith('.class')]; z.close()"
+if ($LASTEXITCODE -ne 0) { throw "classes.jar packing failed" }
+& "$bt\d8.bat" --min-api 26 --lib "$androidJar" --output "$buildDir\dex" "$buildDir\classes.jar"
 if ($LASTEXITCODE -ne 0) { throw "d8 failed" }
 
 Write-Host "[4/5] Packing classes.dex and aligning APK..."

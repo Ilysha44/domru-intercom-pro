@@ -75,7 +75,7 @@ jobs:
             "android/DomruIntercomPro.apk" \
             "domru-intercom-pro-${GITHUB_REF_NAME}-source.zip" \
             --title "Дом.ру Интерком Pro ${GITHUB_REF_NAME}" \
-            --notes "## Что внутри ${GITHUB_REF_NAME}
-          - **💻 Windows Desktop (`DomruIntercomPro-Windows.exe`)**: готовый standalone `.exe` с фирменной иконкой — Python и `pip install` не нужны! Достаточно установленного [VLC 64-bit](https://www.videolan.org/vlc/). Поддерживает мгновенные SIP-вызовы (~0.1с), мультикамеру, архив 72ч с YouTube-превью, трей с умным сном и самообновление EXE с GitHub Releases.
-          - **📱 Android APK (`DomruIntercomPro.apk`)**: нативный клиент (~119 КБ, 0 зависимостей), аппаратный плеер H.264 (~200 мс), полноэкранный архив по квоте, 0 мс стоп вибрации при открытии, 2D IMU-радар `(X, Y, Z)` и встроенные in-app обновления с автоочисткой кэша.
+            --notes "## Что нового в ${GITHUB_REF_NAME}
+          - **💻 Windows Desktop (`DomruIntercomPro-Windows.exe`)**: вынесен ресайз 1080p-видео и миникарты в фоновый поток, переход на `PhotoImage.paste()` (0 аллокаций Tcl/Tk на кадр), защита от лагов при перетаскивании окна, плавный 60 FPS зум 1.0x–5.0x под курсором, мгновенные SIP-вызовы (~0.1с), мультикамера, архив 72ч и самообновление EXE с GitHub Releases. Python не нужен — достаточно [VLC 64-bit](https://www.videolan.org/vlc/).
+          - **📱 Android APK (`DomruIntercomPro.apk`)**: нативный клиент (~143 КБ, 0 зависимостей) — **новый сверхточный авто-трекер подъезда на RF-отпечатке (BLE + Wi-Fi BSSID/RSSI + макро-GPS + шаги + барометр)**, live-кольцо совпадения, защита от ложных срабатываний дома (этаж по барометру + детектор шагов + автомат У ДВЕРИ/ВЗВЕДЁН), 2D PCA-оценка направления ходьбы в кармане для IMU-режимов, аппаратный плеер H.264 (~200 мс) и in-app обновления с автоочисткой.
           - **📦 Исходный код**: чистый архив Desktop + Android прикреплён ниже."

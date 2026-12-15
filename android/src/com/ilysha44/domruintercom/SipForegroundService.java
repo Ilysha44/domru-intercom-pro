@@ -120,6 +120,15 @@ public final class SipForegroundService extends Service {
                 st.putExtra("armed", t.armedForReturn);
                 st.putExtra("anchored", t.anchored);
                 st.putExtra("has_baro", t.hasBarometer);
+                st.putExtra("gps_dist", t.gpsDistMeters);
+                st.putExtra("rf_mode", t.rfMode);
+                st.putExtra("calibrating", t.calibrating);
+                st.putExtra("rf_pct", t.rfMatchPct);
+                st.putExtra("rf_thresh", t.rfThresholdPct);
+                st.putExtra("ble_m", t.bleMatched);
+                st.putExtra("ble_t", t.bleTotal);
+                st.putExtra("wifi_m", t.wifiMatched);
+                st.putExtra("wifi_t", t.wifiTotal);
                 sendBroadcast(st);
             }
 
