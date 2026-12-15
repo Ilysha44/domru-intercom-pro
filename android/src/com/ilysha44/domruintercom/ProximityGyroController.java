@@ -60,6 +60,7 @@ public final class ProximityGyroController implements LocationListener, SensorEv
     private boolean imuActive = false;
     private boolean gyroGestureActive = false;
     private boolean usingHwStepDetector = false;
+    private boolean hasLinearAccel = false;
 
     // Internal IMU position relative to saved phone anchor (0, 0, 0)
     private boolean anchored = false;
@@ -67,9 +68,19 @@ public final class ProximityGyroController implements LocationListener, SensorEv
     private float posY = 0f; // North (+) / South (-) in meters
     private float posZ = 0f; // Altitude delta in meters (barometer)
     private int totalSteps = 0;
-    private float headingRad = 0f;
+    private float deviceHeadingRad = 0f;
     private float headingDeg = 0f;
     private boolean hasHeading = false;
+
+    // Orientation-independent walking direction estimator (world-frame R * linear_accel)
+    private float stepPushEast = 0f;
+    private float stepPushNorth = 0f;
+    private float stepPushWeight = 0f;
+    private float walkVecX = 0f;
+    private float walkVecY = 1f;
+    private boolean hasWalkVec = false;
+    private int reverseStepStreak = 0;
+    private long lastStepTimeMs = 0L;
 
     // Barometer & Magnetometer anchor
     private boolean hasBarometer = false;
@@ -170,6 +181,11 @@ public final class ProximityGyroController implements LocationListener, SensorEv
         anchored = true;
         armedForReturn = false;
         inZone = true;
+        stepPushEast = 0f;
+        stepPushNorth = 0f;
+        stepPushWeight = 0f;
+        hasWalkVec = false;
+        reverseStepStreak = 0;
 
         if (currentPressure > 100f) {
             anchorPressure = currentPressure;
@@ -204,20 +220,30 @@ public final class ProximityGyroController implements LocationListener, SensorEv
         if (sensorMgr == null || imuActive) return;
         imuActive = true;
 
-        // 1. Heading / Orientation (Rotation Vector = hardware gyro+accel+mag fusion)
+        // 1. Rotation matrix (device -> world [East, North, Up])
         Sensor rot = sensorMgr.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR);
         if (rot == null) rot = sensorMgr.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR);
         if (rot != null) {
-            sensorMgr.registerListener(this, rot, SensorManager.SENSOR_DELAY_UI);
+            sensorMgr.registerListener(this, rot, SensorManager.SENSOR_DELAY_GAME);
         }
 
-        // 2. Hardware Step Detector (if available & permitted), else software Accelerometer step detector
+        // 2. Linear acceleration (gravity-free) for orientation-independent travel direction!
+        Sensor linAcc = sensorMgr.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION);
+        hasLinearAccel = (linAcc != null);
+        if (linAcc != null) {
+            sensorMgr.registerListener(this, linAcc, SensorManager.SENSOR_DELAY_GAME);
+        }
+
+        // 3. Hardware Step Detector (if available & permitted), else software Accelerometer step detector
         Sensor hwStep = hasActivityPermission(ctx) ? sensorMgr.getDefaultSensor(Sensor.TYPE_STEP_DETECTOR) : null;
         if (hwStep != null) {
             usingHwStepDetector = true;
             sensorMgr.registerListener(this, hwStep, SensorManager.SENSOR_DELAY_FASTEST);
         } else {
             usingHwStepDetector = false;
+        }
+        // Always register Accelerometer if we need software steps OR fallback linear accel
+        if (!usingHwStepDetector || !hasLinearAccel) {
             Sensor acc = sensorMgr.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
             if (acc != null) {
                 sensorMgr.registerListener(this, acc, SensorManager.SENSOR_DELAY_GAME);
@@ -311,12 +337,19 @@ public final class ProximityGyroController implements LocationListener, SensorEv
         if (type == Sensor.TYPE_ROTATION_VECTOR || type == Sensor.TYPE_GAME_ROTATION_VECTOR) {
             SensorManager.getRotationMatrixFromVector(rotMat, event.values);
             SensorManager.getOrientation(rotMat, orient);
-            headingRad = orient[0]; // radians, 0 = North, +PI/2 = East
-            float deg = (float) Math.toDegrees(headingRad);
-            if (deg < 0f) deg += 360f;
-            headingDeg = deg;
+            deviceHeadingRad = orient[0]; // radians, 0 = North, +PI/2 = East
+            if (!hasWalkVec) {
+                float deg = (float) Math.toDegrees(deviceHeadingRad);
+                if (deg < 0f) deg += 360f;
+                headingDeg = deg;
+            }
             hasHeading = true;
             maybeEmitThrottled();
+            return;
+        }
+
+        if (type == Sensor.TYPE_LINEAR_ACCELERATION && event.values.length >= 3) {
+            accumulateWorldStepImpulse(event.values[0], event.values[1], event.values[2]);
             return;
         }
 
@@ -342,20 +375,29 @@ public final class ProximityGyroController implements LocationListener, SensorEv
             return;
         }
 
-        if (type == Sensor.TYPE_ACCELEROMETER && !usingHwStepDetector && event.values.length >= 3) {
+        if (type == Sensor.TYPE_ACCELEROMETER && event.values.length >= 3) {
             float ax = event.values[0], ay = event.values[1], az = event.values[2];
-            float mag = (float) Math.sqrt(ax * ax + ay * ay + az * az);
-            accelGravity = 0.90f * accelGravity + 0.10f * mag;
-            float dyn = mag - accelGravity;
-            long now = System.currentTimeMillis();
-            if (stepArmedHigh && dyn > 1.35f) {
-                if (now - lastStepMs >= 340L) {
-                    lastStepMs = now;
-                    stepArmedHigh = false;
-                    onStepDetected();
+            if (!hasLinearAccel && hasHeading) {
+                // Subtract rotated gravity vector g_dev = 9.81 * (R[6], R[7], R[8])
+                float lx = ax - 9.80665f * rotMat[6];
+                float ly = ay - 9.80665f * rotMat[7];
+                float lz = az - 9.80665f * rotMat[8];
+                accumulateWorldStepImpulse(lx, ly, lz);
+            }
+            if (!usingHwStepDetector) {
+                float mag = (float) Math.sqrt(ax * ax + ay * ay + az * az);
+                accelGravity = 0.90f * accelGravity + 0.10f * mag;
+                float dyn = mag - accelGravity;
+                long now = System.currentTimeMillis();
+                if (stepArmedHigh && dyn > 1.35f) {
+                    if (now - lastStepMs >= 340L) {
+                        lastStepMs = now;
+                        stepArmedHigh = false;
+                        onStepDetected();
+                    }
+                } else if (!stepArmedHigh && dyn < 0.50f) {
+                    stepArmedHigh = true;
                 }
-            } else if (!stepArmedHigh && dyn < 0.50f) {
-                stepArmedHigh = true;
             }
             return;
         }
@@ -365,15 +407,95 @@ public final class ProximityGyroController implements LocationListener, SensorEv
         }
     }
 
+    /**
+     * Projects device linear acceleration into Earth's world frame (East, North, Up)
+     * via the hardware rotation matrix R. During the push-off phase of a step (aUp > 0.35),
+     * horizontal acceleration points along the true walking direction REGARDLESS of how
+     * the phone is rotated in hand or pocket!
+     */
+    private void accumulateWorldStepImpulse(float lx, float ly, float lz) {
+        if (!hasHeading) return;
+        float aEast  = rotMat[0] * lx + rotMat[1] * ly + rotMat[2] * lz;
+        float aNorth = rotMat[3] * lx + rotMat[4] * ly + rotMat[5] * lz;
+        float aUp    = rotMat[6] * lx + rotMat[7] * ly + rotMat[8] * lz;
+
+        // Gentle exponential decay so old pre-walk jitter fades away
+        stepPushEast  *= 0.94f;
+        stepPushNorth *= 0.94f;
+        stepPushWeight *= 0.94f;
+
+        if (aUp > 0.35f) {
+            float w = Math.min(aUp, 5.0f);
+            stepPushEast  += aEast * w;
+            stepPushNorth += aNorth * w;
+            stepPushWeight += w;
+        }
+    }
+
     private void onStepDetected() {
         if (!anchored) return;
         int mode = Prefs.getProxMode(ctx);
         if (mode == Prefs.PROX_MODE_GPS_GYRO) return;
 
+        long nowMs = System.currentTimeMillis();
+        // If user paused walking for > 2.5s, allow immediate fresh direction lock on resume
+        if (lastStepTimeMs > 0L && (nowMs - lastStepTimeMs) > 2500L) {
+            reverseStepStreak = 0;
+        }
+        lastStepTimeMs = nowMs;
+
+        float pushMag = (float) Math.hypot(stepPushEast, stepPushNorth);
+        if (pushMag > 0.40f && stepPushWeight > 0.35f) {
+            float ux = stepPushEast / pushMag;
+            float uy = stepPushNorth / pushMag;
+            if (!hasWalkVec) {
+                walkVecX = ux;
+                walkVecY = uy;
+                hasWalkVec = true;
+                reverseStepStreak = 0;
+            } else {
+                float dot = walkVecX * ux + walkVecY * uy;
+                if (dot < -0.25f) {
+                    // Require 2 consecutive reverse impulses to confirm true U-turn vs arm swing
+                    reverseStepStreak++;
+                    if (reverseStepStreak >= 2) {
+                        walkVecX = ux;
+                        walkVecY = uy;
+                        reverseStepStreak = 0;
+                    }
+                } else {
+                    reverseStepStreak = 0;
+                    float nx = 0.55f * walkVecX + 0.45f * ux;
+                    float ny = 0.55f * walkVecY + 0.45f * uy;
+                    float nLen = (float) Math.hypot(nx, ny);
+                    if (nLen > 0.01f) {
+                        walkVecX = nx / nLen;
+                        walkVecY = ny / nLen;
+                    }
+                }
+            }
+        }
+        // Reset per-step impulse accumulator cleanly
+        stepPushEast *= 0.25f;
+        stepPushNorth *= 0.25f;
+        stepPushWeight *= 0.25f;
+
         float stepLen = Prefs.getProxStepMeters(ctx);
-        float h = hasHeading ? headingRad : 0f;
-        posX += (float) (stepLen * Math.sin(h));
-        posY += (float) (stepLen * Math.cos(h));
+        float dirX, dirY;
+        if (hasWalkVec) {
+            dirX = walkVecX;
+            dirY = walkVecY;
+            float deg = (float) Math.toDegrees(Math.atan2(dirX, dirY));
+            if (deg < 0f) deg += 360f;
+            headingDeg = deg;
+        } else {
+            float h = hasHeading ? deviceHeadingRad : 0f;
+            dirX = (float) Math.sin(h);
+            dirY = (float) Math.cos(h);
+        }
+
+        posX += stepLen * dirX;
+        posY += stepLen * dirY;
         totalSteps++;
 
         float dist = computeImuDistance();

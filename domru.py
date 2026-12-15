@@ -640,7 +640,7 @@ class ZoomMinimapOverlay:
         ctrl.pack(fill="x", padx=8, pady=(0, 8))
 
         self._slider = ctk.CTkSlider(
-            ctrl, from_=1.0, to=5.0, number_of_steps=16, height=14,
+            ctrl, from_=1.0, to=4.0, number_of_steps=12, height=14,
             fg_color="#252d40", progress_color=C_ARCHIVE, button_color="#93c5fd",
             button_hover_color="#ffffff", command=self._handle_slider,
         )
@@ -810,6 +810,8 @@ class IntercomProApp:
         self.zoom_pan_x = 0.5
         self.zoom_pan_y = 0.5
         self._last_zoom_snap_ts = 0.0
+        self._zoom_resize_after_id: Optional[str] = None
+        self._applied_zoom_size: Tuple[int, int] = (0, 0)
         self.light_stream = bool(self.cfg.get("light_stream", False))
         self.is_muted = False
         self.volume = int(self.cfg.get("default_volume", 85))
@@ -875,9 +877,14 @@ class IntercomProApp:
             pass
         self.root.after(20, self._apply_native_window_chrome)
 
-        # VLC Engine (shared instance spawns independent players per tile!)
+        # VLC Engine (disable built-in snapshot preview OSD so VLC never draws a mini-box top-left!)
         self.vlc_instance = vlc.Instance(
-            "--network-caching=320", "--rtsp-tcp", "--quiet", "--no-video-title-show"
+            "--network-caching=320",
+            "--rtsp-tcp",
+            "--quiet",
+            "--no-video-title-show",
+            "--no-snapshot-preview",
+            "--no-osd",
         )
         self.player = self.vlc_instance.media_player_new()
         try:
@@ -1601,7 +1608,7 @@ class IntercomProApp:
 
         self.primary_tile_title.configure(text=str(self.active_account.get("label") or self.device_info.name))
         if not self.primary_tile_hdr.winfo_ismapped():
-            self.primary_tile_hdr.pack(side="top", fill="x", padx=1, pady=(1, 0), before=self.video_surface)
+            self.primary_tile_hdr.pack(side="top", fill="x", padx=1, pady=(1, 0), before=self.video_clip_box)
         self.primary_tile.configure(border_color=C_ARCHIVE, border_width=2)
 
         total_slots = max(2, 1 + len(others))
@@ -2729,17 +2736,17 @@ class IntercomProApp:
         self.set_video_zoom(self.video_zoom + delta)
 
     def set_video_zoom(self, level: float) -> None:
-        self.video_zoom = max(1.0, min(5.0, round(level * 4.0) / 4.0))
+        self.video_zoom = max(1.0, min(4.0, round(level * 4.0) / 4.0))
         if self.video_zoom <= 1.01:
             self.video_zoom = 1.0
             self.zoom_pan_x = 0.5
             self.zoom_pan_y = 0.5
-        self._apply_video_zoom()
+        self._apply_video_zoom(size_changed=True)
 
     def _set_zoom_pan(self, px: float, py: float) -> None:
         self.zoom_pan_x = max(0.0, min(1.0, px))
         self.zoom_pan_y = max(0.0, min(1.0, py))
-        self._apply_video_zoom(refresh_minimap=False)
+        self._apply_video_zoom(refresh_minimap=False, size_changed=False)
 
     def reset_video_zoom(self) -> None:
         self.set_video_zoom(1.0)
@@ -2754,38 +2761,32 @@ class IntercomProApp:
         self.set_video_zoom(next_lvl)
 
     def _refresh_zoom_minimap_snapshot(self) -> None:
+        """Fetch full-frame JPEG via REST API in background — ZERO VLC stall, ZERO top-left OSD preview!"""
         now = time.time()
-        if now - self._last_zoom_snap_ts < 1.8:
+        if now - self._last_zoom_snap_ts < 4.0:
             return
         self._last_zoom_snap_ts = now
-        tmp_snap = os.path.join(self.thumb_cache_dir, "_zoom_minimap.png")
 
         def _worker():
-            img = None
             try:
-                ok = self.player.video_take_snapshot(0, tmp_snap, 320, 180)
-                if ok == 0 and os.path.exists(tmp_snap):
-                    img = Image.open(tmp_snap)
+                raw = self.api.get_live_snapshot()
+                if raw:
+                    img = Image.open(io.BytesIO(raw))
                     img.load()
+                    if self.running:
+                        self.root.after(0, lambda im=img: self.zoom_overlay.set_snapshot_image(im))
             except Exception:
-                img = None
-            if img is None:
-                try:
-                    raw = self.api.get_live_snapshot()
-                    if raw:
-                        img = Image.open(io.BytesIO(raw))
-                        img.load()
-                except Exception:
-                    img = None
-            if img is not None and self.running:
-                self.root.after(0, lambda im=img: self.zoom_overlay.set_snapshot_image(im))
+                pass
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _apply_video_zoom_layout(self) -> None:
-        """Hardware-clipped smooth 60fps zoom & pan via child HWND placement inside video_clip_box."""
+    def _apply_video_zoom_layout(self, allow_resize: bool = True) -> None:
+        """Hardware-clipped smooth zoom & pan via child HWND placement inside video_clip_box.
+        Pan-only moves NEVER change HWND width/height, avoiding Direct3D swapchain stalls!
+        """
         try:
             if self.video_zoom <= 1.01:
+                self._applied_zoom_size = (0, 0)
                 self.video_surface.place(x=0, y=0, width="", height="", relwidth=1.0, relheight=1.0)
                 return
             bw = self.video_clip_box.winfo_width()
@@ -2794,7 +2795,6 @@ class IntercomProApp:
                 return
             vw = int(round(bw * self.video_zoom))
             vh = int(round(bh * self.video_zoom))
-            # Clamp normalized pan so viewport stays strictly inside the zoomed frame
             half_x = 0.5 / self.video_zoom
             half_y = 0.5 / self.video_zoom
             self.zoom_pan_x = max(half_x, min(1.0 - half_x, self.zoom_pan_x))
@@ -2803,11 +2803,17 @@ class IntercomProApp:
             y = -int(round(self.zoom_pan_y * vh - bh / 2.0))
             x = max(bw - vw, min(0, x))
             y = max(bh - vh, min(0, y))
-            self.video_surface.place(x=x, y=y, width=vw, height=vh, relwidth="", relheight="")
+
+            if not allow_resize and self._applied_zoom_size == (vw, vh):
+                # Pure pan: only shift (x, y) — 60fps zero Direct3D rebuild!
+                self.video_surface.place(x=x, y=y)
+            else:
+                self._applied_zoom_size = (vw, vh)
+                self.video_surface.place(x=x, y=y, width=vw, height=vh, relwidth="", relheight="")
         except Exception:
             pass
 
-    def _apply_video_zoom(self, refresh_minimap: bool = True) -> None:
+    def _apply_video_zoom(self, refresh_minimap: bool = True, size_changed: bool = True) -> None:
         lbl = f"{self.video_zoom:.2g}x"
         active = self.video_zoom > 1.01
         self.vzoom_btn.configure(
@@ -2817,19 +2823,33 @@ class IntercomProApp:
             text_color="#93c5fd" if active else C_TEXT_SUB,
             image=self.icons.get("zoom", 13, "#93c5fd" if active else C_TEXT_SUB),
         )
-        # Clear any legacy VLC crop geometry — zooming is handled smoothly via clipped HWND!
-        try:
-            self.player.video_set_crop_geometry(None)
-        except Exception:
-            pass
-        self._apply_video_zoom_layout()
-        if hasattr(self, "zoom_overlay"):
-            if not active:
+        if not active:
+            if self._zoom_resize_after_id is not None:
+                try:
+                    self.root.after_cancel(self._zoom_resize_after_id)
+                except Exception:
+                    pass
+                self._zoom_resize_after_id = None
+            self._apply_video_zoom_layout(allow_resize=True)
+            if hasattr(self, "zoom_overlay"):
                 self.zoom_overlay.hide()
-            else:
-                self.zoom_overlay.show_state(self.video_zoom, self.zoom_pan_x, self.zoom_pan_y)
-                if refresh_minimap:
-                    self._refresh_zoom_minimap_snapshot()
+            return
+
+        if hasattr(self, "zoom_overlay"):
+            self.zoom_overlay.show_state(self.video_zoom, self.zoom_pan_x, self.zoom_pan_y)
+            if refresh_minimap:
+                self._refresh_zoom_minimap_snapshot()
+
+        if size_changed:
+            # Debounce VLC HWND resize slightly so fast Ctrl+wheel scrolls stay silky smooth!
+            if self._zoom_resize_after_id is not None:
+                try:
+                    self.root.after_cancel(self._zoom_resize_after_id)
+                except Exception:
+                    pass
+            self._zoom_resize_after_id = self.root.after(45, lambda: self._apply_video_zoom_layout(allow_resize=True))
+        else:
+            self._apply_video_zoom_layout(allow_resize=False)
 
     def toggle_quality(self) -> None:
         self.light_stream = not self.light_stream
