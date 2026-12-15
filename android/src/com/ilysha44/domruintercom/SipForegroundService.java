@@ -30,6 +30,7 @@ public final class SipForegroundService extends Service {
     public static final int NOTIF_AUTO_OPEN_ID = 303;
 
     public static final String ACTION_RESTART_SIP = "com.ilysha44.domruintercom.RESTART_SIP";
+    public static final String ACTION_ANCHOR_POS = "com.ilysha44.domruintercom.ANCHOR_POS";
     public static final String ACTION_RING_ENDED = "com.ilysha44.domruintercom.RING_ENDED";
     public static final String ACTION_SIP_STATUS = "com.ilysha44.domruintercom.SIP_STATUS";
     public static final String ACTION_PROX_STATUS = "com.ilysha44.domruintercom.PROX_STATUS";
@@ -37,8 +38,7 @@ public final class SipForegroundService extends Service {
     private static volatile SipForegroundService instance;
     private static volatile boolean sipRegistered = false;
     private static volatile boolean isRinging = false;
-    private static volatile String lastProxStatus = "";
-    private static volatile boolean lastProxInZone = false;
+    private static volatile ProximityGyroController.Telemetry lastTelemetry = new ProximityGyroController.Telemetry();
 
     private DomruSipClient sipClient;
     private ProximityGyroController proxController;
@@ -51,8 +51,22 @@ public final class SipForegroundService extends Service {
 
     public static boolean isSipRegistered() { return sipRegistered; }
     public static boolean isCurrentlyRinging() { return isRinging; }
-    public static String getLastProxStatus() { return lastProxStatus; }
-    public static boolean isLastProxInZone() { return lastProxInZone; }
+    public static String getLastProxStatus() { return lastTelemetry != null ? lastTelemetry.statusText : ""; }
+    public static boolean isLastProxInZone() { return lastTelemetry != null && lastTelemetry.inZone; }
+    public static ProximityGyroController.Telemetry getLastTelemetry() { return lastTelemetry; }
+
+    public static void anchorCurrentPositionNow(Context ctx) {
+        SipForegroundService svc = instance;
+        if (svc != null && svc.proxController != null) {
+            svc.proxController.anchorHere();
+            return;
+        }
+        if (!Prefs.isConfigured(ctx)) return;
+        Intent i = new Intent(ctx.getApplicationContext(), SipForegroundService.class);
+        i.setAction(ACTION_ANCHOR_POS);
+        if (Build.VERSION.SDK_INT >= 26) ctx.getApplicationContext().startForegroundService(i);
+        else ctx.getApplicationContext().startService(i);
+    }
 
     public static void startOrRefresh(Context ctx) {
         if (!Prefs.isConfigured(ctx)) return;
@@ -91,16 +105,21 @@ public final class SipForegroundService extends Service {
         registerNetworkCallback();
         proxController = new ProximityGyroController(this, new ProximityGyroController.Callback() {
             @Override
-            public void onProximityStatus(String statusText, float distanceMeters, boolean inZone, boolean gyroArmed, float lastOmega) {
-                lastProxStatus = statusText;
-                lastProxInZone = inZone;
+            public void onTelemetry(ProximityGyroController.Telemetry t) {
+                lastTelemetry = t;
                 Intent st = new Intent(ACTION_PROX_STATUS);
                 st.setPackage(getPackageName());
-                st.putExtra("status", statusText);
-                st.putExtra("distance", distanceMeters);
-                st.putExtra("in_zone", inZone);
-                st.putExtra("gyro_armed", gyroArmed);
-                st.putExtra("omega", lastOmega);
+                st.putExtra("status", t.statusText);
+                st.putExtra("x", t.posX);
+                st.putExtra("y", t.posY);
+                st.putExtra("z", t.posZ);
+                st.putExtra("distance", t.distanceMeters);
+                st.putExtra("heading", t.headingDeg);
+                st.putExtra("steps", t.steps);
+                st.putExtra("in_zone", t.inZone);
+                st.putExtra("armed", t.armedForReturn);
+                st.putExtra("anchored", t.anchored);
+                st.putExtra("has_baro", t.hasBarometer);
                 sendBroadcast(st);
             }
 
@@ -133,8 +152,16 @@ public final class SipForegroundService extends Service {
             return START_NOT_STICKY;
         }
         promoteForeground(sipRegistered);
-        if (proxController != null) proxController.startOrRefresh();
-        if (sipClient == null || (intent != null && ACTION_RESTART_SIP.equals(intent.getAction()))) {
+        String act = (intent != null) ? intent.getAction() : null;
+        if (ACTION_ANCHOR_POS.equals(act)) {
+            if (proxController != null) {
+                proxController.startOrRefresh();
+                proxController.anchorHere();
+            }
+        } else if (proxController != null) {
+            proxController.startOrRefresh();
+        }
+        if (sipClient == null || ACTION_RESTART_SIP.equals(act)) {
             connectSipAsync();
         }
         return START_STICKY;

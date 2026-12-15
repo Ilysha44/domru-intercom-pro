@@ -23,6 +23,8 @@ public final class Prefs {
         public long quotaSeconds;
         public double homeLat;
         public double homeLon;
+        public float anchorPressure; // hPa at entrance (barometer floor check)
+        public float anchorMagNorm;  // uT magnetic field magnitude at entrance
 
         public Account() {
             id = "acc_" + UUID.randomUUID().toString().substring(0, 6);
@@ -36,6 +38,8 @@ public final class Prefs {
             quotaSeconds = 259200L; // 72h default
             homeLat = Double.NaN;
             homeLon = Double.NaN;
+            anchorPressure = 0f;
+            anchorMagNorm = 0f;
         }
 
         public boolean hasHomeLocation() {
@@ -65,6 +69,8 @@ public final class Prefs {
                     o.put("home_lat", homeLat);
                     o.put("home_lon", homeLon);
                 }
+                if (anchorPressure > 100f) o.put("anchor_pressure", anchorPressure);
+                if (anchorMagNorm > 1f) o.put("anchor_mag", anchorMagNorm);
             } catch (Exception ignored) {}
             return o;
         }
@@ -85,6 +91,8 @@ public final class Prefs {
                 a.homeLat = o.optDouble("home_lat", Double.NaN);
                 a.homeLon = o.optDouble("home_lon", Double.NaN);
             }
+            a.anchorPressure = (float) o.optDouble("anchor_pressure", 0.0);
+            a.anchorMagNorm = (float) o.optDouble("anchor_mag", 0.0);
             return a;
         }
     }
@@ -170,9 +178,23 @@ public final class Prefs {
         saveAccounts(ctx, list, aid);
     }
 
+    public static void updateActiveSensorAnchor(Context ctx, float pressureHpa, float magNormUt) {
+        List<Account> list = getAccounts(ctx);
+        String aid = getActiveAccount(ctx).id;
+        for (Account a : list) {
+            if (a.id.equals(aid)) {
+                if (pressureHpa > 100f) a.anchorPressure = pressureHpa;
+                if (magNormUt > 1f) a.anchorMagNorm = magNormUt;
+            }
+        }
+        saveAccounts(ctx, list, aid);
+    }
+
     public static double getHomeLat(Context ctx) { return getActiveAccount(ctx).homeLat; }
     public static double getHomeLon(Context ctx) { return getActiveAccount(ctx).homeLon; }
     public static boolean hasHomeLocation(Context ctx) { return getActiveAccount(ctx).hasHomeLocation(); }
+    public static float getAnchorPressure(Context ctx) { return getActiveAccount(ctx).anchorPressure; }
+    public static float getAnchorMagNorm(Context ctx) { return getActiveAccount(ctx).anchorMagNorm; }
 
     // Convenience accessors delegating to active account
     public static String getToken(Context ctx) { return getActiveAccount(ctx).token; }
@@ -234,20 +256,26 @@ public final class Prefs {
         return h >= s || h < e;
     }
 
-    // Experimental: Proximity (GPS) + Gyroscope auto-open settings
-    public static final int PROX_MODE_GPS_GYRO = 0;     // Inside geofence + wrist twist gesture
-    public static final int PROX_MODE_GPS_AUTO = 1;     // Auto open on entering geofence after being away (motion verified)
-    public static final int PROX_MODE_GYRO_ONLY = 2;    // Wrist twist gesture anywhere (testing / quick open)
+    // Experimental: Internal Sensor (IMU PDR + Barometer + Mag) & GPS Proximity auto-open settings
+    public static final int PROX_MODE_IMU_ANCHOR = 0;   // Pure internal sensors: relative (X,Y,Z) from saved phone position (0,0,0)
+    public static final int PROX_MODE_HYBRID = 1;       // GPS coarse home check + internal IMU & barometer floor match
+    public static final int PROX_MODE_GPS_GYRO = 2;     // GPS geofence + wrist twist gesture
 
     public static boolean isProxEnabled(Context ctx) { return sp(ctx).getBoolean("prox_enabled", false); }
-    public static int getProxRadiusMeters(Context ctx) { return sp(ctx).getInt("prox_radius_m", 30); }
-    public static int getProxMode(Context ctx) { return sp(ctx).getInt("prox_mode", PROX_MODE_GPS_GYRO); }
+    public static int getProxRadiusMeters(Context ctx) { return sp(ctx).getInt("prox_radius_m", 3); }
+    public static int getProxAwayMeters(Context ctx) { return sp(ctx).getInt("prox_away_m", 6); }
+    public static float getProxStepMeters(Context ctx) { return sp(ctx).getFloat("prox_step_m", 0.72f); }
+    public static int getProxMode(Context ctx) { return sp(ctx).getInt("prox_mode", PROX_MODE_IMU_ANCHOR); }
     public static int getProxGyroSensitivity(Context ctx) { return sp(ctx).getInt("prox_gyro_sens", 1); }
 
-    public static void saveProxSettings(Context ctx, boolean enabled, int radiusMeters, int mode, int gyroSensitivity) {
+    public static void saveProxSettings(
+        Context ctx, boolean enabled, int radiusMeters, int awayMeters, float stepMeters, int mode, int gyroSensitivity
+    ) {
         sp(ctx).edit()
             .putBoolean("prox_enabled", enabled)
-            .putInt("prox_radius_m", Math.max(10, Math.min(200, radiusMeters)))
+            .putInt("prox_radius_m", Math.max(1, Math.min(200, radiusMeters)))
+            .putInt("prox_away_m", Math.max(3, Math.min(200, awayMeters)))
+            .putFloat("prox_step_m", Math.max(0.45f, Math.min(1.1f, stepMeters)))
             .putInt("prox_mode", mode)
             .putInt("prox_gyro_sens", Math.max(0, Math.min(2, gyroSensitivity)))
             .apply();
