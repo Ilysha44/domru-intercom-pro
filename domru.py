@@ -654,6 +654,17 @@ class ZoomMinimapOverlay:
         ).pack(side="right")
 
         self._win = w
+        w.bind("<Control-MouseWheel>", lambda e: self._on_zoom(
+            self._zoom + (0.25 if getattr(e, "delta", 0) > 0 else -0.25)
+        ))
+
+    def is_widget_mine(self, widget) -> bool:
+        if not widget or not self._win or not self._win.winfo_exists():
+            return False
+        try:
+            return widget.winfo_toplevel() == self._win
+        except Exception:
+            return False
 
     def _handle_slider(self, val: float) -> None:
         if self._suppress_slider:
@@ -714,6 +725,19 @@ class ZoomMinimapOverlay:
         if self._win:
             self._win.deiconify()
             self._win.lift()
+
+    def set_temporarily_hidden(self, hidden: bool) -> None:
+        if not self._visible or not self._win or not self._win.winfo_exists():
+            return
+        try:
+            if hidden:
+                self._win.withdraw()
+            else:
+                self.reposition()
+                self._win.deiconify()
+                self._win.lift()
+        except Exception:
+            pass
 
     def reposition(self) -> None:
         if not self._visible or not self._win or not self._win.winfo_exists():
@@ -866,7 +890,7 @@ class IntercomProApp:
         self._build_ui()
         self.zoom_overlay = ZoomMinimapOverlay(
             self.root,
-            self.video_surface,
+            self.video_clip_box,
             on_zoom_change=self.set_video_zoom,
             on_pan_change=self._set_zoom_pan,
             on_reset=self.reset_video_zoom,
@@ -874,7 +898,9 @@ class IntercomProApp:
         self._bind_hotkeys()
         self.root.bind_all("<Control-MouseWheel>", self._on_ctrl_wheel_zoom)
         self.root.bind("<Configure>", lambda _e: self.zoom_overlay.reposition())
-        self.root.bind("<Unmap>", lambda _e: self.zoom_overlay.hide())
+        self.root.bind("<Unmap>", lambda _e: self.zoom_overlay.set_temporarily_hidden(True))
+        self.root.bind("<FocusOut>", lambda _e: self.root.after(80, self._check_zoom_overlay_focus))
+        self.root.bind("<FocusIn>", lambda _e: self.zoom_overlay.set_temporarily_hidden(False))
 
         self.root.update_idletasks()
         self.player.set_hwnd(self.video_surface.winfo_id())
@@ -1242,8 +1268,16 @@ class IntercomProApp:
             command=self.on_open_door,
         ).pack(side="right", padx=2, pady=5)
 
-        self.video_surface = tk.Frame(self.primary_tile, bg="#050608", highlightthickness=0, bd=0)
-        self.video_surface.pack(side="top", fill="both", expand=True, padx=1, pady=1)
+        self.video_clip_box = tk.Frame(self.primary_tile, bg="#050608", highlightthickness=0, bd=0)
+        self.video_clip_box.pack(side="top", fill="both", expand=True, padx=1, pady=1)
+        self.video_clip_box.bind("<Configure>", lambda _e: self._apply_video_zoom_layout())
+
+        self.video_surface = tk.Frame(self.video_clip_box, bg="#050608", highlightthickness=0, bd=0)
+        self.video_surface.place(x=0, y=0, relwidth=1.0, relheight=1.0)
+        self._vid_drag_origin: Optional[Tuple[int, int, float, float]] = None
+        self.video_surface.bind("<ButtonPress-1>", self._on_video_drag_start)
+        self.video_surface.bind("<B1-Motion>", self._on_video_drag_move)
+        self.video_surface.bind("<Double-Button-1>", lambda _e: self.reset_video_zoom())
 
         self.primary_tile.grid(row=0, column=0, sticky="nsew")
         self.video_outer.grid_rowconfigure(0, weight=1)
@@ -2660,6 +2694,34 @@ class IntercomProApp:
         else:
             self.show_toast(f"Скорость {lbl} применится при просмотре архива", accent=C_ARCHIVE)
 
+    def _check_zoom_overlay_focus(self) -> None:
+        if not hasattr(self, "zoom_overlay") or not self.zoom_overlay._visible:
+            return
+        try:
+            focused = self.root.focus_displayof()
+            if focused is None:
+                self.zoom_overlay.set_temporarily_hidden(True)
+            else:
+                self.zoom_overlay.set_temporarily_hidden(False)
+        except Exception:
+            pass
+
+    def _on_video_drag_start(self, event) -> None:
+        if self.video_zoom <= 1.01:
+            self._vid_drag_origin = None
+            return
+        self._vid_drag_origin = (event.x_root, event.y_root, self.zoom_pan_x, self.zoom_pan_y)
+
+    def _on_video_drag_move(self, event) -> None:
+        if not self._vid_drag_origin or self.video_zoom <= 1.01:
+            return
+        ox, oy, px0, py0 = self._vid_drag_origin
+        bw = max(1, self.video_clip_box.winfo_width())
+        bh = max(1, self.video_clip_box.winfo_height())
+        dx = (event.x_root - ox) / (bw * self.video_zoom)
+        dy = (event.y_root - oy) / (bh * self.video_zoom)
+        self._set_zoom_pan(px0 - dx, py0 - dy)
+
     def _on_ctrl_wheel_zoom(self, event) -> None:
         if self.is_sleeping or self.view_mode == "grid":
             return
@@ -2693,23 +2755,57 @@ class IntercomProApp:
 
     def _refresh_zoom_minimap_snapshot(self) -> None:
         now = time.time()
-        if now - self._last_zoom_snap_ts < 1.5:
+        if now - self._last_zoom_snap_ts < 1.8:
             return
         self._last_zoom_snap_ts = now
         tmp_snap = os.path.join(self.thumb_cache_dir, "_zoom_minimap.png")
 
         def _worker():
+            img = None
             try:
                 ok = self.player.video_take_snapshot(0, tmp_snap, 320, 180)
                 if ok == 0 and os.path.exists(tmp_snap):
                     img = Image.open(tmp_snap)
                     img.load()
-                    if self.running:
-                        self.root.after(0, lambda im=img: self.zoom_overlay.set_snapshot_image(im))
             except Exception:
-                pass
+                img = None
+            if img is None:
+                try:
+                    raw = self.api.get_live_snapshot()
+                    if raw:
+                        img = Image.open(io.BytesIO(raw))
+                        img.load()
+                except Exception:
+                    img = None
+            if img is not None and self.running:
+                self.root.after(0, lambda im=img: self.zoom_overlay.set_snapshot_image(im))
 
         threading.Thread(target=_worker, daemon=True).start()
+
+    def _apply_video_zoom_layout(self) -> None:
+        """Hardware-clipped smooth 60fps zoom & pan via child HWND placement inside video_clip_box."""
+        try:
+            if self.video_zoom <= 1.01:
+                self.video_surface.place(x=0, y=0, width="", height="", relwidth=1.0, relheight=1.0)
+                return
+            bw = self.video_clip_box.winfo_width()
+            bh = self.video_clip_box.winfo_height()
+            if bw < 60 or bh < 60:
+                return
+            vw = int(round(bw * self.video_zoom))
+            vh = int(round(bh * self.video_zoom))
+            # Clamp normalized pan so viewport stays strictly inside the zoomed frame
+            half_x = 0.5 / self.video_zoom
+            half_y = 0.5 / self.video_zoom
+            self.zoom_pan_x = max(half_x, min(1.0 - half_x, self.zoom_pan_x))
+            self.zoom_pan_y = max(half_y, min(1.0 - half_y, self.zoom_pan_y))
+            x = -int(round(self.zoom_pan_x * vw - bw / 2.0))
+            y = -int(round(self.zoom_pan_y * vh - bh / 2.0))
+            x = max(bw - vw, min(0, x))
+            y = max(bh - vh, min(0, y))
+            self.video_surface.place(x=x, y=y, width=vw, height=vh, relwidth="", relheight="")
+        except Exception:
+            pass
 
     def _apply_video_zoom(self, refresh_minimap: bool = True) -> None:
         lbl = f"{self.video_zoom:.2g}x"
@@ -2721,28 +2817,19 @@ class IntercomProApp:
             text_color="#93c5fd" if active else C_TEXT_SUB,
             image=self.icons.get("zoom", 13, "#93c5fd" if active else C_TEXT_SUB),
         )
+        # Clear any legacy VLC crop geometry — zooming is handled smoothly via clipped HWND!
         try:
-            if not active:
-                self.player.video_set_crop_geometry(None)
-                if hasattr(self, "zoom_overlay"):
-                    self.zoom_overlay.hide()
-            else:
-                w, h = self.player.video_get_size(0)
-                if not w or not h:
-                    w, h = 1920, 1080
-                cw = max(160, int(w / self.video_zoom))
-                ch = max(90, int(h / self.video_zoom))
-                max_x = max(0, w - cw)
-                max_y = max(0, h - ch)
-                cx = max(0, min(max_x, int(round(self.zoom_pan_x * w - cw / 2.0))))
-                cy = max(0, min(max_y, int(round(self.zoom_pan_y * h - ch / 2.0))))
-                self.player.video_set_crop_geometry(f"{cw}x{ch}+{cx}+{cy}")
-                if hasattr(self, "zoom_overlay"):
-                    self.zoom_overlay.show_state(self.video_zoom, self.zoom_pan_x, self.zoom_pan_y)
-                    if refresh_minimap:
-                        self._refresh_zoom_minimap_snapshot()
+            self.player.video_set_crop_geometry(None)
         except Exception:
             pass
+        self._apply_video_zoom_layout()
+        if hasattr(self, "zoom_overlay"):
+            if not active:
+                self.zoom_overlay.hide()
+            else:
+                self.zoom_overlay.show_state(self.video_zoom, self.zoom_pan_x, self.zoom_pan_y)
+                if refresh_minimap:
+                    self._refresh_zoom_minimap_snapshot()
 
     def toggle_quality(self) -> None:
         self.light_stream = not self.light_stream
