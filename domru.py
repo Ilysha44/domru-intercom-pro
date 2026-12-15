@@ -2763,20 +2763,30 @@ class IntercomProApp:
     def _refresh_zoom_minimap_snapshot(self) -> None:
         """Fetch full-frame JPEG via REST API in background — ZERO VLC stall, ZERO top-left OSD preview!"""
         now = time.time()
-        if now - self._last_zoom_snap_ts < 4.0:
+        if now - self._last_zoom_snap_ts < 3.0:
             return
         self._last_zoom_snap_ts = now
+        ts_arg = None if self.is_live else self.archive_ts
 
         def _worker():
+            img = None
             try:
-                raw = self.api.get_live_snapshot()
+                raw = self.api.get_snapshot(timestamp=ts_arg)
                 if raw:
                     img = Image.open(io.BytesIO(raw))
                     img.load()
-                    if self.running:
-                        self.root.after(0, lambda im=img: self.zoom_overlay.set_snapshot_image(im))
             except Exception:
-                pass
+                img = None
+            if img is None:
+                try:
+                    raw = self.api.get_snapshot(timestamp=None)
+                    if raw:
+                        img = Image.open(io.BytesIO(raw))
+                        img.load()
+                except Exception:
+                    img = None
+            if img is not None and self.running:
+                self.root.after(0, lambda im=img: self.zoom_overlay.set_snapshot_image(im))
 
         threading.Thread(target=_worker, daemon=True).start()
 
