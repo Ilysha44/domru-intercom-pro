@@ -8,8 +8,8 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.graphics.PorterDuff;
 import android.graphics.Typeface;
-import android.graphics.drawable.GradientDrawable;
 import android.location.Location;
 import android.location.LocationListener;
 import android.location.LocationManager;
@@ -22,7 +22,6 @@ import android.text.Editable;
 import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.View;
-import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.EditText;
@@ -30,6 +29,7 @@ import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
+import android.widget.SeekBar;
 import android.widget.Spinner;
 import android.widget.Switch;
 import android.widget.TextView;
@@ -47,14 +47,16 @@ import java.util.List;
 import java.util.Locale;
 
 public final class SettingsActivity extends Activity {
-    public static final String APP_VERSION = "1.6.1";
+    public static final String APP_VERSION = "1.7.0";
     public static final String GITHUB_REPO = "Ilysha44/domru-intercom-pro";
+    public static final String EXTRA_ADD_ACCOUNT = "add_account";
+
     private static final int REQ_LOC_PERM = 77;
     private static final int REQ_BG_LOC_PERM = 78;
     private static final int REQ_ACT_PERM = 79;
 
     private static final String[] TAB_NAMES = {
-        "Аккаунты", "Вход по SMS", "Подключение", "Поведение", "Звонки", "🧪 Эксперименты", "Обновления"
+        "🏠 Домофоны", "🎨 Вид", "🔔 Звонки", "🧪 Датчики", "⬇ Обновления"
     };
     private static final int[] COURIER_OPTS = {5, 15, 30, 60};
     private static final int[] RADIUS_OPTS = {2, 3, 5, 8, 12, 25};
@@ -74,22 +76,56 @@ public final class SettingsActivity extends Activity {
 
     private final List<SettingCard> cards = new ArrayList<>();
     private final List<Button> tabButtons = new ArrayList<>();
-    private int activeTab = 1; // Default to SMS if not configured, else Accounts/Connection
+    private int activeTab = 0;
 
     private List<Prefs.Account> accounts;
     private int currentAccIdx = 0;
-    private boolean suppressAccSpinner = false;
 
-    private TextView statusLbl, smsStatusLbl, connStatusLbl, updStatusLbl, accSummaryLbl, emptySearchLbl, proxLiveStatusLbl, proxCoordsLbl;
-    private ImuRadarView imuRadarView;
+    // UI Scale live preview state (80% .. 130%, step 5% => 0..10)
+    private float pendingUiScale = 1.0f;
+    private boolean pendingLightStream = false;
+    private int pendingCourierMin = 15;
+    private boolean manualConnExpanded = false;
+
+    private TextView statusLbl, emptySearchLbl;
     private EditText searchEt;
-    private Spinner accSpinner, addrSpinner, courierSpinner, dndStartSpinner, dndEndSpinner;
+
+    // Tab 0: Intercoms + SMS + Collapsible Manual
+    private LinearLayout accountsListBox, manualConnBody;
+    private TextView smsTargetLbl, smsStatusLbl, connStatusLbl, manualToggleLbl;
+    private EditText eLabel, ePhone, eSms, eToken, ePlace, eDoor, eCam, eOp;
+    private Spinner addrSpinner;
+
+    // Tab 1: Appearance & Behavior
+    private TextView scaleBadgeLbl, previewTitleLbl, previewSubLbl, previewEvLbl;
+    private Button previewOpenBtn, scaleSmallBtn, scaleNormBtn, scaleLargeBtn;
+    private Button qualHdBtn, qualSdBtn;
+    private final List<Button> courierChipBtns = new ArrayList<>();
+    private SeekBar scaleSeek;
+    private Switch swConfirmOpen;
+
+    // Tab 2: Calls
+    private Switch swSoundCall, swVibrateCall, swDnd;
+    private Spinner dndStartSpinner, dndEndSpinner;
+
+    // Tab 3: Sensors / IMU Radar
+    private TextView proxLiveStatusLbl, proxCoordsLbl;
+    private ImuRadarView imuRadarView;
+    private Switch swProxEnabled;
     private Spinner proxModeSpinner, proxRadiusSpinner, proxAwaySpinner, proxStepSpinner, proxSensSpinner;
-    private EditText eLabel, ePhone, eSms, eToken, ePlace, eDoor, eCam, eOp, eHomeLat, eHomeLon;
-    private Switch swConfirmOpen, swLightStream, swSoundCall, swVibrateCall, swDnd, swUpdOnStart, swProxEnabled;
-    private Button checkUpdBtn, dlApkBtn, grabLocBtn;
-    private ProgressBar updProgressBar;
+    private EditText eHomeLat, eHomeLon;
+    private Button grabLocBtn;
     private boolean pendingGrabAfterPerm = false;
+
+    // Tab 4: Updates
+    private Switch swUpdOnStart;
+    private TextView updStatusLbl;
+    private ProgressBar updProgressBar;
+    private Button checkUpdBtn, dlApkBtn;
+    private String latestApkUrl = "";
+
+    private final List<JSONObject> contracts = new ArrayList<>();
+    private final Handler ui = new Handler(Looper.getMainLooper());
 
     private final BroadcastReceiver proxReceiver = new BroadcastReceiver() {
         @Override
@@ -119,39 +155,30 @@ public final class SettingsActivity extends Activity {
         }
     };
 
-    private String latestApkUrl = "";
-    private final List<JSONObject> contracts = new ArrayList<>();
-    private final Handler ui = new Handler(Looper.getMainLooper());
-
-    private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
-
-    private GradientDrawable box(int bg, int stroke, int radiusDp) {
-        GradientDrawable gd = new GradientDrawable();
-        gd.setColor(bg);
-        gd.setCornerRadius(dp(radiusDp));
-        if (stroke != 0) gd.setStroke(dp(1), stroke);
-        return gd;
-    }
+    private int dp(float v) { return UiKit.dp(this, v); }
+    private float sp(float v) { return UiKit.sp(this, v); }
 
     private LinearLayout makeCard(LinearLayout parent, int tabIdx, String title, String keywords) {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackground(box(Color.parseColor("#11151f"), Color.parseColor("#232a3b"), 12));
-        card.setPadding(dp(14), dp(12), dp(14), dp(12));
+        card.setBackground(UiKit.boxHex(this, "#111622", "#222b3e", 14));
+        card.setPadding(dp(14), dp(13), dp(14), dp(13));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         lp.bottomMargin = dp(10);
 
-        TextView tv = new TextView(this);
-        tv.setText(title);
-        tv.setTextColor(Color.parseColor("#93c5fd"));
-        tv.setTextSize(13);
-        tv.setTypeface(null, Typeface.BOLD);
-        tv.setPadding(0, 0, 0, dp(8));
-        card.addView(tv);
+        if (title != null && !title.isEmpty()) {
+            TextView tv = new TextView(this);
+            tv.setText(title);
+            tv.setTextColor(Color.parseColor("#93c5fd"));
+            tv.setTextSize(sp(13));
+            tv.setTypeface(null, Typeface.BOLD);
+            tv.setPadding(0, 0, 0, dp(8));
+            card.addView(tv);
+        }
 
         parent.addView(card, lp);
-        cards.add(new SettingCard(tabIdx, title + " " + keywords, card));
+        cards.add(new SettingCard(tabIdx, (title != null ? title : "") + " " + keywords, card));
         return card;
     }
 
@@ -161,9 +188,9 @@ public final class SettingsActivity extends Activity {
         et.setText(val);
         et.setHintTextColor(Color.parseColor("#5d6a82"));
         et.setTextColor(Color.parseColor("#f1f5f9"));
-        et.setTextSize(14);
+        et.setTextSize(sp(13.5f));
         et.setSingleLine(true);
-        et.setBackground(box(Color.parseColor("#161b26"), Color.parseColor("#232a3b"), 9));
+        et.setBackground(UiKit.boxHex(this, "#161c2a", "#253047", 10));
         et.setPadding(dp(12), dp(10), dp(12), dp(10));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -176,20 +203,20 @@ public final class SettingsActivity extends Activity {
         TextView tv = new TextView(this);
         tv.setText(text);
         tv.setTextColor(Color.parseColor("#94a3b8"));
-        tv.setTextSize(11);
+        tv.setTextSize(sp(11.5f));
         tv.setPadding(dp(2), dp(2), dp(2), dp(4));
         parent.addView(tv);
         return tv;
     }
 
-    private Button btn(LinearLayout parent, String text, int bg, int fg) {
+    private Button btn(LinearLayout parent, String text, String bgHex, String strokeHex, String fgHex) {
         Button b = new Button(this);
         b.setText(text);
-        b.setTextColor(fg);
-        b.setTextSize(13);
+        b.setTextColor(Color.parseColor(fgHex));
+        b.setTextSize(sp(13));
         b.setTypeface(null, Typeface.BOLD);
         b.setAllCaps(false);
-        b.setBackground(box(bg, 0, 10));
+        b.setBackground(UiKit.boxHex(this, bgHex, strokeHex, 11));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, dp(42));
         lp.bottomMargin = dp(8);
@@ -209,7 +236,7 @@ public final class SettingsActivity extends Activity {
         TextView t = new TextView(this);
         t.setText(title);
         t.setTextColor(Color.parseColor("#f1f5f9"));
-        t.setTextSize(14);
+        t.setTextSize(sp(13.5f));
         t.setTypeface(null, Typeface.BOLD);
         col.addView(t);
 
@@ -217,7 +244,7 @@ public final class SettingsActivity extends Activity {
             TextView s = new TextView(this);
             s.setText(subtitle);
             s.setTextColor(Color.parseColor("#94a3b8"));
-            s.setTextSize(11);
+            s.setTextSize(sp(11));
             col.addView(s);
         }
         row.addView(col, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
@@ -241,81 +268,91 @@ public final class SettingsActivity extends Activity {
                 break;
             }
         }
-        activeTab = Prefs.isConfigured(this) ? 0 : 1;
+        pendingUiScale = Prefs.getUiScale(this);
+        pendingLightStream = Prefs.isLightStream(this);
+        pendingCourierMin = Prefs.getCourierMinutes(this);
+
+        if (getIntent() != null && getIntent().getBooleanExtra(EXTRA_ADD_ACCOUNT, false)) {
+            Prefs.Account na = new Prefs.Account();
+            na.label = "Подъезд " + (accounts.size() + 1);
+            accounts.add(na);
+            currentAccIdx = accounts.size() - 1;
+            activeTab = 0;
+        }
 
         LinearLayout outer = new LinearLayout(this);
         outer.setOrientation(LinearLayout.VERTICAL);
-        outer.setBackgroundColor(Color.parseColor("#090b10"));
+        outer.setBackgroundColor(Color.parseColor("#080b11"));
 
-        // --- TOP HEADER ---
+        // --- CLEAN MODERN HEADER ---
         LinearLayout hdr = new LinearLayout(this);
         hdr.setOrientation(LinearLayout.HORIZONTAL);
         hdr.setGravity(Gravity.CENTER_VERTICAL);
-        hdr.setBackgroundColor(Color.parseColor("#0f121a"));
+        hdr.setBackgroundColor(Color.parseColor("#0e121c"));
         hdr.setPadding(dp(14), dp(12), dp(14), dp(10));
 
         LinearLayout hdrCol = new LinearLayout(this);
         hdrCol.setOrientation(LinearLayout.VERTICAL);
         TextView title = new TextView(this);
-        title.setText("Настройки Дом.ру Pro");
+        title.setText("Настройки");
         title.setTextColor(Color.parseColor("#f1f5f9"));
-        title.setTextSize(17);
+        title.setTextSize(sp(18));
         title.setTypeface(null, Typeface.BOLD);
         hdrCol.addView(title);
 
         statusLbl = new TextView(this);
-        statusLbl.setText("v" + APP_VERSION + " • Выберите раздел или воспользуйтесь поиском");
+        statusLbl.setText("Дом.ру Интерком Pro v" + APP_VERSION);
         statusLbl.setTextColor(Color.parseColor("#94a3b8"));
-        statusLbl.setTextSize(11);
+        statusLbl.setTextSize(sp(11));
         hdrCol.addView(statusLbl);
 
         hdr.addView(hdrCol, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
-        Button closeBtn = new Button(this);
-        closeBtn.setText("Назад");
-        closeBtn.setTextColor(Color.parseColor("#f1f5f9"));
-        closeBtn.setTextSize(12);
-        closeBtn.setAllCaps(false);
-        closeBtn.setBackground(box(Color.parseColor("#161b26"), Color.parseColor("#232a3b"), 8));
-        closeBtn.setPadding(dp(12), 0, dp(12), 0);
-        closeBtn.setOnClickListener(v -> finish());
-        hdr.addView(closeBtn, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(34)));
+        Button backBtn = new Button(this);
+        backBtn.setText("Закрыть");
+        backBtn.setTextColor(Color.parseColor("#cbd5e1"));
+        backBtn.setTextSize(sp(12));
+        backBtn.setTypeface(null, Typeface.BOLD);
+        backBtn.setAllCaps(false);
+        backBtn.setBackground(UiKit.boxHex(this, "#161c2a", "#253047", 9));
+        backBtn.setPadding(dp(12), 0, dp(12), 0);
+        backBtn.setOnClickListener(v -> finish());
+        hdr.addView(backBtn, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(34)));
         outer.addView(hdr);
 
-        // --- SEARCH BAR ---
-        LinearLayout searchWrap = new LinearLayout(this);
-        searchWrap.setOrientation(LinearLayout.VERTICAL);
-        searchWrap.setBackgroundColor(Color.parseColor("#0f121a"));
-        searchWrap.setPadding(dp(14), 0, dp(14), dp(8));
+        // --- SEARCH + 5 CLEAN ICON PILL TABS ---
+        LinearLayout navWrap = new LinearLayout(this);
+        navWrap.setOrientation(LinearLayout.VERTICAL);
+        navWrap.setBackgroundColor(Color.parseColor("#0e121c"));
+        navWrap.setPadding(dp(14), 0, dp(14), dp(10));
 
         searchEt = new EditText(this);
-        searchEt.setHint("🔍 Поиск настроек (SMS, звук, курьер, ночь, HD...)");
+        searchEt.setHint("🔍 Поиск (масштаб, SMS, курьер, звук, радар...)");
         searchEt.setHintTextColor(Color.parseColor("#64748b"));
         searchEt.setTextColor(Color.parseColor("#f1f5f9"));
-        searchEt.setTextSize(13);
+        searchEt.setTextSize(sp(12.5f));
         searchEt.setSingleLine(true);
-        searchEt.setBackground(box(Color.parseColor("#161b26"), Color.parseColor("#232a3b"), 10));
-        searchEt.setPadding(dp(12), dp(9), dp(12), dp(9));
+        searchEt.setBackground(UiKit.boxHex(this, "#151b28", "#232d42", 11));
+        searchEt.setPadding(dp(12), dp(8), dp(12), dp(8));
         searchEt.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) { applyFilter(); }
             @Override public void afterTextChanged(Editable s) {}
         });
-        searchWrap.addView(searchEt, new LinearLayout.LayoutParams(
+        navWrap.addView(searchEt, new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        // --- HORIZONTAL CATEGORY TABS ---
         HorizontalScrollView hsv = new HorizontalScrollView(this);
         hsv.setHorizontalScrollBarEnabled(false);
         LinearLayout tabRow = new LinearLayout(this);
         tabRow.setOrientation(LinearLayout.HORIZONTAL);
-        tabRow.setPadding(0, dp(8), 0, dp(2));
+        tabRow.setPadding(0, dp(8), 0, 0);
 
         for (int i = 0; i < TAB_NAMES.length; i++) {
             final int idx = i;
             Button tb = new Button(this);
             tb.setText(TAB_NAMES[i]);
-            tb.setTextSize(12);
+            tb.setTextSize(sp(12));
             tb.setTypeface(null, Typeface.BOLD);
             tb.setAllCaps(false);
             tb.setPadding(dp(12), 0, dp(12), 0);
@@ -327,253 +364,515 @@ public final class SettingsActivity extends Activity {
                 applyFilter();
             });
             LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, dp(34));
+                LinearLayout.LayoutParams.WRAP_CONTENT, dp(35));
             if (i < TAB_NAMES.length - 1) tLp.rightMargin = dp(6);
             tabRow.addView(tb, tLp);
             tabButtons.add(tb);
         }
         hsv.addView(tabRow);
-        searchWrap.addView(hsv);
-        outer.addView(searchWrap);
+        navWrap.addView(hsv);
+        outer.addView(navWrap);
 
-        // --- SCROLLABLE CARDS CONTAINER ---
+        // --- SCROLLABLE BODY ---
         ScrollView sv = new ScrollView(this);
         LinearLayout body = new LinearLayout(this);
         body.setOrientation(LinearLayout.VERTICAL);
         body.setPadding(dp(14), dp(10), dp(14), dp(16));
 
         emptySearchLbl = new TextView(this);
-        emptySearchLbl.setText("По вашему запросу ничего не найдено");
+        emptySearchLbl.setText("Ничего не найдено");
         emptySearchLbl.setTextColor(Color.parseColor("#64748b"));
-        emptySearchLbl.setTextSize(13);
+        emptySearchLbl.setTextSize(sp(13));
         emptySearchLbl.setGravity(Gravity.CENTER);
         emptySearchLbl.setPadding(0, dp(24), 0, dp(24));
         emptySearchLbl.setVisibility(View.GONE);
         body.addView(emptySearchLbl);
 
-        buildAccountsTab(body);
-        buildSmsTab(body);
-        buildConnectionTab(body);
-        buildBehaviorTab(body);
+        buildIntercomsTab(body);
+        buildAppearanceTab(body);
         buildCallsTab(body);
-        buildExperimentsTab(body);
+        buildSensorsTab(body);
         buildUpdatesTab(body);
 
         sv.addView(body);
         outer.addView(sv, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        // --- STICKY BOTTOM SAVE BAR ---
+        // --- STICKY SAVE BAR ---
         LinearLayout footer = new LinearLayout(this);
         footer.setOrientation(LinearLayout.VERTICAL);
-        footer.setBackgroundColor(Color.parseColor("#0f121a"));
+        footer.setBackgroundColor(Color.parseColor("#0e121c"));
         footer.setPadding(dp(14), dp(10), dp(14), dp(12));
 
         Button saveBtn = new Button(this);
         saveBtn.setText("СОХРАНИТЬ И ПРИМЕНИТЬ");
         saveBtn.setTextColor(Color.WHITE);
-        saveBtn.setTextSize(14);
+        saveBtn.setTextSize(sp(14));
         saveBtn.setTypeface(null, Typeface.BOLD);
         saveBtn.setAllCaps(false);
-        saveBtn.setBackground(box(Color.parseColor("#3b82f6"), 0, 11));
+        saveBtn.setBackground(UiKit.boxHex(this, "#2563eb", "#3b82f6", 12));
         saveBtn.setOnClickListener(v -> saveAllAndClose());
         footer.addView(saveBtn, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(46)));
         outer.addView(footer);
 
         setContentView(outer);
 
-        refreshAccountSpinner();
         loadAccountToUi(accounts.get(currentAccIdx));
+        rebuildAccountCards();
+        refreshScalePreview(pendingUiScale);
+        refreshQualityChips();
+        refreshCourierChips();
         applyFilter();
     }
 
-    private void buildAccountsTab(LinearLayout body) {
-        LinearLayout card = makeCard(body, 0, "Управление аккаунтами и подъездами",
-            "аккаунт мультиаккаунт добавить удалить подъезд название переключить камера");
+    // =========================================================================
+    // TAB 0: INTERCOMS (Visual Cards + Step-by-step SMS + Collapsible Manual)
+    // =========================================================================
+    private void buildIntercomsTab(LinearLayout body) {
+        // 1. Visual Account Cards
+        LinearLayout accCard = makeCard(body, 0, "Мои домофоны и подъезды",
+            "аккаунт подъезд домофон выбрать переключить добавить удалить мультиаккаунт");
 
-        hintLabel(card, "Активный аккаунт для редактирования:");
-        accSpinner = new Spinner(this);
-        accSpinner.setBackground(box(Color.parseColor("#161b26"), Color.parseColor("#232a3b"), 9));
-        LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(44));
-        spLp.bottomMargin = dp(8);
-        card.addView(accSpinner, spLp);
-        accSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-            @Override
-            public void onItemSelected(AdapterView<?> parent, View view, int pos, long id) {
-                if (suppressAccSpinner || pos == currentAccIdx || pos < 0 || pos >= accounts.size()) return;
-                syncUiToCurrentAccount();
-                currentAccIdx = pos;
-                loadAccountToUi(accounts.get(currentAccIdx));
-            }
-            @Override public void onNothingSelected(AdapterView<?> parent) {}
-        });
+        accountsListBox = new LinearLayout(this);
+        accountsListBox.setOrientation(LinearLayout.VERTICAL);
+        accCard.addView(accountsListBox);
 
-        LinearLayout btnRow = new LinearLayout(this);
-        btnRow.setOrientation(LinearLayout.HORIZONTAL);
-        Button addBtn = new Button(this);
-        addBtn.setText("+ Добавить аккаунт");
-        addBtn.setTextColor(Color.parseColor("#93c5fd"));
-        addBtn.setTextSize(12);
-        addBtn.setTypeface(null, Typeface.BOLD);
-        addBtn.setAllCaps(false);
-        addBtn.setBackground(box(Color.parseColor("#112240"), Color.parseColor("#3b82f6"), 9));
+        Button addBtn = btn(accCard, "+ Добавить новый подъезд", "#112240", "#3b82f6", "#93c5fd");
         addBtn.setOnClickListener(v -> {
             syncUiToCurrentAccount();
             Prefs.Account na = new Prefs.Account();
-            na.label = "Домофон #" + (accounts.size() + 1);
+            na.label = "Подъезд " + (accounts.size() + 1);
             accounts.add(na);
             currentAccIdx = accounts.size() - 1;
-            refreshAccountSpinner();
             loadAccountToUi(na);
-            setStatus("Создан новый профиль — войдите по SMS или вставьте токен", Color.parseColor("#93c5fd"));
+            rebuildAccountCards();
+            setSmsStatus("Создан «" + na.label + "» — введите номер телефона ниже", Color.parseColor("#93c5fd"));
         });
-        LinearLayout.LayoutParams lp1 = new LinearLayout.LayoutParams(0, dp(40), 1f);
-        lp1.rightMargin = dp(6);
-        btnRow.addView(addBtn, lp1);
 
-        Button delBtn = new Button(this);
-        delBtn.setText("Удалить");
-        delBtn.setTextColor(Color.parseColor("#fca5a5"));
-        delBtn.setTextSize(12);
-        delBtn.setTypeface(null, Typeface.BOLD);
-        delBtn.setAllCaps(false);
-        delBtn.setBackground(box(Color.parseColor("#2b1218"), Color.parseColor("#ef4444"), 9));
-        delBtn.setOnClickListener(v -> {
-            if (accounts.size() <= 1) {
-                Toast.makeText(this, "Нельзя удалить последний аккаунт", Toast.LENGTH_SHORT).show();
-                return;
-            }
-            accounts.remove(currentAccIdx);
-            if (currentAccIdx >= accounts.size()) currentAccIdx = accounts.size() - 1;
-            refreshAccountSpinner();
-            loadAccountToUi(accounts.get(currentAccIdx));
-            setStatus("Аккаунт удалён", Color.parseColor("#f59e0b"));
-        });
-        btnRow.addView(delBtn, new LinearLayout.LayoutParams(0, dp(40), 0.7f));
-        LinearLayout.LayoutParams brLp = new LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        brLp.bottomMargin = dp(10);
-        card.addView(btnRow, brLp);
+        // 2. Clean Step-by-Step SMS Login
+        LinearLayout smsCard = makeCard(body, 0, "Вход по номеру телефона (SMS)",
+            "вход смс sms телефон логин авторизация договор адрес код подключить");
 
-        hintLabel(card, "Название подъезда (отображается в шапке и уведомлениях):");
-        eLabel = input(card, "Например: Подъезд 1", "");
-
-        accSummaryLbl = new TextView(this);
-        accSummaryLbl.setTextColor(Color.parseColor("#94a3b8"));
-        accSummaryLbl.setTextSize(11);
-        card.addView(accSummaryLbl);
-    }
-
-    private void buildSmsTab(LinearLayout body) {
-        LinearLayout card = makeCard(body, 1, "Быстрый вход по номеру телефона и SMS",
-            "вход смс sms телефон логин авторизация договор адрес код");
+        smsTargetLbl = new TextView(this);
+        smsTargetLbl.setTextColor(Color.parseColor("#e2e8f0"));
+        smsTargetLbl.setTextSize(sp(12));
+        smsTargetLbl.setTypeface(null, Typeface.BOLD);
+        smsTargetLbl.setPadding(0, 0, 0, dp(4));
+        smsCard.addView(smsTargetLbl);
 
         smsStatusLbl = new TextView(this);
-        smsStatusLbl.setText("Введите номер телефона, привязанный к «Умный Дом.ру»");
+        smsStatusLbl.setText("Шаг 1: введите телефон, привязанный к «Умный Дом.ру»");
         smsStatusLbl.setTextColor(Color.parseColor("#94a3b8"));
-        smsStatusLbl.setTextSize(12);
+        smsStatusLbl.setTextSize(sp(11.5f));
         smsStatusLbl.setPadding(0, 0, 0, dp(8));
-        card.addView(smsStatusLbl);
+        smsCard.addView(smsStatusLbl);
 
-        ePhone = input(card, "Телефон (+7 900 ...)", "");
-        Button findBtn = btn(card, "1. Найти аккаунт и адреса", Color.parseColor("#112240"), Color.parseColor("#93c5fd"));
+        ePhone = input(smsCard, "Телефон (+7 900 ...)", "");
+        Button findBtn = btn(smsCard, "1. Найти аккаунт и адреса", "#172033", "#2b3b5c", "#93c5fd");
 
-        hintLabel(card, "Выберите адрес / договор:");
+        hintLabel(smsCard, "Выберите адрес / договор:");
         addrSpinner = new Spinner(this);
-        addrSpinner.setBackground(box(Color.parseColor("#161b26"), Color.parseColor("#232a3b"), 9));
-        LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(44));
+        addrSpinner.setBackground(UiKit.boxHex(this, "#161c2a", "#253047", 10));
+        LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42));
         spLp.bottomMargin = dp(8);
-        card.addView(addrSpinner, spLp);
+        smsCard.addView(addrSpinner, spLp);
 
-        Button smsBtn = btn(card, "2. Отправить код по SMS", Color.parseColor("#1e2536"), Color.WHITE);
-        eSms = input(card, "Код из SMS", "");
-        Button loginBtn = btn(card, "3. Войти и автоопределить ID", Color.parseColor("#10b981"), Color.WHITE);
+        Button smsBtn = btn(smsCard, "2. Отправить код по SMS", "#1c2436", "#2c3852", "#f1f5f9");
+        eSms = input(smsCard, "Код из SMS", "");
+        Button loginBtn = btn(smsCard, "3. Войти и подключить домофон", "#10b981", "#34d399", "#ffffff");
 
         findBtn.setOnClickListener(v -> doLookup());
         smsBtn.setOnClickListener(v -> doSendSms());
         loginBtn.setOnClickListener(v -> doConfirmSms());
-    }
 
-    private void buildConnectionTab(LinearLayout body) {
-        LinearLayout card = makeCard(body, 2, "Параметры подключения и ID",
-            "токен token bearer place door camera operator автоопределение проверить подключение");
+        // 3. Collapsible Advanced / Manual Token & IDs (hidden by default for clean UI!)
+        LinearLayout manCard = makeCard(body, 0, null,
+            "токен token bearer place door camera operator автоопределение проверить вручную название переименовать");
+
+        manualToggleLbl = new TextView(this);
+        manualToggleLbl.setText("▸ Название подъезда, токен и ID вручную");
+        manualToggleLbl.setTextColor(Color.parseColor("#94a3b8"));
+        manualToggleLbl.setTextSize(sp(13));
+        manualToggleLbl.setTypeface(null, Typeface.BOLD);
+        manualToggleLbl.setPadding(0, dp(2), 0, dp(2));
+        manualToggleLbl.setOnClickListener(v -> {
+            manualConnExpanded = !manualConnExpanded;
+            manualConnBody.setVisibility(manualConnExpanded ? View.VISIBLE : View.GONE);
+            manualToggleLbl.setText((manualConnExpanded ? "▾ " : "▸ ") + "Название подъезда, токен и ID вручную");
+            manualToggleLbl.setTextColor(Color.parseColor(manualConnExpanded ? "#93c5fd" : "#94a3b8"));
+        });
+        manCard.addView(manualToggleLbl);
+
+        manualConnBody = new LinearLayout(this);
+        manualConnBody.setOrientation(LinearLayout.VERTICAL);
+        manualConnBody.setPadding(0, dp(10), 0, 0);
+        manualConnBody.setVisibility(View.GONE);
 
         connStatusLbl = new TextView(this);
-        connStatusLbl.setText("Заполняется автоматически после входа по SMS");
+        connStatusLbl.setText("Обычно заполняется автоматически после входа по SMS");
         connStatusLbl.setTextColor(Color.parseColor("#94a3b8"));
-        connStatusLbl.setTextSize(12);
+        connStatusLbl.setTextSize(sp(11.5f));
         connStatusLbl.setPadding(0, 0, 0, dp(8));
-        card.addView(connStatusLbl);
+        manualConnBody.addView(connStatusLbl);
 
-        hintLabel(card, "Bearer Token:");
-        eToken = input(card, "Bearer Token", "");
+        hintLabel(manualConnBody, "Название подъезда:");
+        eLabel = input(manualConnBody, "Например: Подъезд 1", "");
 
-        Button autoBtn = btn(card, "Автоопределить ID по токену", Color.parseColor("#112240"), Color.parseColor("#93c5fd"));
-        autoBtn.setOnClickListener(v -> {
-            String tok = eToken.getText().toString().trim();
-            String op = eOp.getText().toString().trim();
-            String pid = ePlace.getText().toString().trim();
-            doAutoDiscoverWithValues(tok, op, pid);
+        hintLabel(manualConnBody, "Bearer Token:");
+        eToken = input(manualConnBody, "Bearer Token", "");
+
+        Button autoBtn = btn(manualConnBody, "Автоопределить ID по токену", "#112240", "#3b82f6", "#93c5fd");
+        autoBtn.setOnClickListener(v -> doAutoDiscoverWithValues(
+            eToken.getText().toString().trim(),
+            eOp.getText().toString().trim(),
+            ePlace.getText().toString().trim()
+        ));
+
+        hintLabel(manualConnBody, "Place ID:");
+        ePlace = input(manualConnBody, "Place ID", "");
+        hintLabel(manualConnBody, "Door ID:");
+        eDoor = input(manualConnBody, "Door ID", "");
+        hintLabel(manualConnBody, "Camera ID:");
+        eCam = input(manualConnBody, "Camera ID", "");
+        hintLabel(manualConnBody, "Operator ID:");
+        eOp = input(manualConnBody, "Operator ID (обычно 2)", "2");
+
+        Button testBtn = btn(manualConnBody, "Проверить подключение и квоту", "#172033", "#2b3b5c", "#34d399");
+        testBtn.setOnClickListener(v -> doTestConnection());
+
+        manCard.addView(manualConnBody);
+    }
+
+    private void rebuildAccountCards() {
+        accountsListBox.removeAllViews();
+        for (int i = 0; i < accounts.size(); i++) {
+            final int idx = i;
+            Prefs.Account a = accounts.get(i);
+            boolean selected = (i == currentAccIdx);
+
+            LinearLayout item = new LinearLayout(this);
+            item.setOrientation(LinearLayout.HORIZONTAL);
+            item.setGravity(Gravity.CENTER_VERTICAL);
+            item.setBackground(UiKit.boxHex(this,
+                selected ? "#10203a" : "#151b28",
+                selected ? "#3b82f6" : "#222b3e", 12));
+            item.setPadding(dp(12), dp(10), dp(10), dp(10));
+
+            TextView dot = new TextView(this);
+            dot.setText(a.isReady() ? "●" : "○");
+            dot.setTextColor(Color.parseColor(selected ? "#34d399" : (a.isReady() ? "#60a5fa" : "#64748b")));
+            dot.setTextSize(sp(14));
+            dot.setPadding(0, 0, dp(10), 0);
+            item.addView(dot);
+
+            LinearLayout col = new LinearLayout(this);
+            col.setOrientation(LinearLayout.VERTICAL);
+
+            TextView nm = new TextView(this);
+            nm.setText(a.label.isEmpty() ? ("Подъезд " + (i + 1)) : a.label);
+            nm.setTextColor(Color.parseColor("#f1f5f9"));
+            nm.setTextSize(sp(13.5f));
+            nm.setTypeface(null, Typeface.BOLD);
+            nm.setSingleLine(true);
+            col.addView(nm);
+
+            long hrs = Math.max(1L, Math.round(a.quotaSeconds / 3600.0));
+            TextView sub = new TextView(this);
+            sub.setText(a.isReady()
+                ? ("Готов • Архив " + hrs + "ч")
+                : "Не настроен — войдите по SMS ниже");
+            sub.setTextColor(Color.parseColor(a.isReady() ? "#94a3b8" : "#f59e0b"));
+            sub.setTextSize(sp(11));
+            col.addView(sub);
+
+            item.addView(col, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+            if (selected) {
+                TextView pill = new TextView(this);
+                pill.setText("Выбран");
+                pill.setTextColor(Color.parseColor("#34d399"));
+                pill.setTextSize(sp(10.5f));
+                pill.setTypeface(null, Typeface.BOLD);
+                pill.setBackground(UiKit.boxHex(this, "#0d2b22", "#10b981", 8));
+                pill.setPadding(dp(8), dp(4), dp(8), dp(4));
+                item.addView(pill);
+            }
+
+            if (accounts.size() > 1) {
+                Button del = new Button(this);
+                del.setText("🗑");
+                del.setTextColor(Color.parseColor("#fca5a5"));
+                del.setTextSize(sp(12));
+                del.setAllCaps(false);
+                del.setMinimumWidth(0);
+                del.setMinWidth(0);
+                del.setPadding(dp(8), 0, dp(8), 0);
+                del.setBackground(UiKit.boxHex(this, "#2a121a", "#7f1d1d", 8));
+                LinearLayout.LayoutParams dLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, dp(32));
+                dLp.leftMargin = dp(6);
+                del.setOnClickListener(v -> {
+                    syncUiToCurrentAccount();
+                    accounts.remove(idx);
+                    if (currentAccIdx >= accounts.size()) currentAccIdx = accounts.size() - 1;
+                    loadAccountToUi(accounts.get(currentAccIdx));
+                    rebuildAccountCards();
+                    setStatus("Домофон удалён", Color.parseColor("#f59e0b"));
+                });
+                item.addView(del, dLp);
+            }
+
+            item.setOnClickListener(v -> {
+                if (idx == currentAccIdx) return;
+                syncUiToCurrentAccount();
+                currentAccIdx = idx;
+                loadAccountToUi(accounts.get(currentAccIdx));
+                rebuildAccountCards();
+            });
+
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            lp.bottomMargin = dp(8);
+            accountsListBox.addView(item, lp);
+        }
+    }
+
+    // =========================================================================
+    // TAB 1: APPEARANCE (Live UI Scale Slider + Segmented Quality & Courier)
+    // =========================================================================
+    private void buildAppearanceTab(LinearLayout body) {
+        LinearLayout scaleCard = makeCard(body, 1, null,
+            "масштаб интерфейс размер шрифт кнопки крупнее мельче ползунок экран вид");
+
+        // Header row: title + live % pill
+        LinearLayout sHdr = new LinearLayout(this);
+        sHdr.setOrientation(LinearLayout.HORIZONTAL);
+        sHdr.setGravity(Gravity.CENTER_VERTICAL);
+        TextView sTitle = new TextView(this);
+        sTitle.setText("Масштаб интерфейса");
+        sTitle.setTextColor(Color.parseColor("#93c5fd"));
+        sTitle.setTextSize(sp(13));
+        sTitle.setTypeface(null, Typeface.BOLD);
+        sHdr.addView(sTitle, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        scaleBadgeLbl = new TextView(this);
+        scaleBadgeLbl.setTextColor(Color.parseColor("#93c5fd"));
+        scaleBadgeLbl.setTextSize(sp(12.5f));
+        scaleBadgeLbl.setTypeface(null, Typeface.BOLD);
+        scaleBadgeLbl.setBackground(UiKit.boxHex(this, "#112240", "#3b82f6", 9));
+        scaleBadgeLbl.setPadding(dp(10), dp(4), dp(10), dp(4));
+        sHdr.addView(scaleBadgeLbl);
+        scaleCard.addView(sHdr);
+
+        // Slider (80% .. 130%, step 5% => 0..10)
+        scaleSeek = new SeekBar(this);
+        scaleSeek.setMax(10);
+        int initStep = Math.max(0, Math.min(10, Math.round((pendingUiScale - 0.80f) / 0.05f)));
+        scaleSeek.setProgress(initStep);
+        if (scaleSeek.getProgressDrawable() != null) {
+            scaleSeek.getProgressDrawable().setColorFilter(Color.parseColor("#3b82f6"), PorterDuff.Mode.SRC_IN);
+        }
+        if (scaleSeek.getThumb() != null) {
+            scaleSeek.getThumb().setColorFilter(Color.parseColor("#93c5fd"), PorterDuff.Mode.SRC_IN);
+        }
+        LinearLayout.LayoutParams skLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        skLp.topMargin = dp(10);
+        skLp.bottomMargin = dp(4);
+        scaleCard.addView(scaleSeek, skLp);
+
+        // Bounds row
+        LinearLayout bRow = new LinearLayout(this);
+        bRow.setOrientation(LinearLayout.HORIZONTAL);
+        TextView bL = new TextView(this); bL.setText("80%"); bL.setTextColor(Color.parseColor("#64748b")); bL.setTextSize(sp(10.5f));
+        TextView bM = new TextView(this); bM.setText("100%"); bM.setTextColor(Color.parseColor("#94a3b8")); bM.setTextSize(sp(10.5f)); bM.setGravity(Gravity.CENTER);
+        TextView bR = new TextView(this); bR.setText("130%"); bR.setTextColor(Color.parseColor("#64748b")); bR.setTextSize(sp(10.5f)); bR.setGravity(Gravity.END);
+        bRow.addView(bL, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        bRow.addView(bM, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        bRow.addView(bR, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams bRowLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        bRowLp.bottomMargin = dp(10);
+        scaleCard.addView(bRow, bRowLp);
+
+        // 3 Preset Chips: Мелкий / Обычный / Крупный
+        LinearLayout preRow = new LinearLayout(this);
+        preRow.setOrientation(LinearLayout.HORIZONTAL);
+        scaleSmallBtn = chipBtn("Мелкий 85%");
+        scaleNormBtn = chipBtn("Обычный 100%");
+        scaleLargeBtn = chipBtn("Крупный 115%");
+        scaleSmallBtn.setOnClickListener(v -> setScaleSlider(0.85f));
+        scaleNormBtn.setOnClickListener(v -> setScaleSlider(1.00f));
+        scaleLargeBtn.setOnClickListener(v -> setScaleSlider(1.15f));
+        preRow.addView(scaleSmallBtn, chipLp(true));
+        preRow.addView(scaleNormBtn, chipLp(true));
+        preRow.addView(scaleLargeBtn, chipLp(false));
+        LinearLayout.LayoutParams preLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        preLp.bottomMargin = dp(12);
+        scaleCard.addView(preRow, preLp);
+
+        // Live Interactive Preview Box
+        LinearLayout prevBox = new LinearLayout(this);
+        prevBox.setOrientation(LinearLayout.VERTICAL);
+        prevBox.setBackground(UiKit.boxHex(this, "#0a0e16", "#232e45", 12));
+        prevBox.setPadding(dp(12), dp(10), dp(12), dp(10));
+
+        previewTitleLbl = new TextView(this);
+        previewTitleLbl.setText("Подъезд 1");
+        previewTitleLbl.setTextColor(Color.parseColor("#f1f5f9"));
+        previewTitleLbl.setTypeface(null, Typeface.BOLD);
+        prevBox.addView(previewTitleLbl);
+
+        previewSubLbl = new TextView(this);
+        previewSubLbl.setText("● SIP онлайн • Предпросмотр масштаба");
+        previewSubLbl.setTextColor(Color.parseColor("#10b981"));
+        previewSubLbl.setPadding(0, dp(2), 0, dp(8));
+        prevBox.addView(previewSubLbl);
+
+        previewOpenBtn = new Button(this);
+        previewOpenBtn.setText("ОТКРЫТЬ ДВЕРЬ");
+        previewOpenBtn.setTextColor(Color.WHITE);
+        previewOpenBtn.setTypeface(null, Typeface.BOLD);
+        previewOpenBtn.setAllCaps(false);
+        previewOpenBtn.setClickable(false);
+        previewOpenBtn.setBackground(UiKit.boxHex(this, "#e11d48", null, 11));
+        LinearLayout.LayoutParams poLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, dp(42));
+        poLp.bottomMargin = dp(7);
+        prevBox.addView(previewOpenBtn, poLp);
+
+        previewEvLbl = new TextView(this);
+        previewEvLbl.setText("Принят • Сегодня, 14:22 • ▶ Архив");
+        previewEvLbl.setTextColor(Color.parseColor("#cbd5e1"));
+        previewEvLbl.setBackground(UiKit.boxHex(this, "#151b28", "#232d42", 8));
+        previewEvLbl.setPadding(dp(10), dp(7), dp(10), dp(7));
+        prevBox.addView(previewEvLbl);
+
+        scaleCard.addView(prevBox);
+
+        scaleSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar sb, int progress, boolean fromUser) {
+                pendingUiScale = 0.80f + progress * 0.05f;
+                refreshScalePreview(pendingUiScale);
+            }
+            @Override public void onStartTrackingTouch(SeekBar sb) {}
+            @Override public void onStopTrackingTouch(SeekBar sb) {}
         });
 
-        hintLabel(card, "Place ID:");
-        ePlace = input(card, "Place ID", "");
-        hintLabel(card, "Door ID (AccessControl ID):");
-        eDoor = input(card, "Door ID", "");
-        hintLabel(card, "Camera ID (Forpost):");
-        eCam = input(card, "Camera ID", "");
-        hintLabel(card, "Operator ID (обычно 2):");
-        eOp = input(card, "Operator ID", "2");
+        // Behavior & Video card
+        LinearLayout behCard = makeCard(body, 1, "Видео и поведение кнопок",
+            "видео hd sd качество поток дверь подтверждение защита 2 клика курьер длительность минуты");
 
-        Button testBtn = btn(card, "Проверить подключение и квоту архива", Color.parseColor("#1e2536"), Color.parseColor("#34d399"));
-        testBtn.setOnClickListener(v -> doTestConnection());
-    }
+        hintLabel(behCard, "Качество видеопотока по умолчанию:");
+        LinearLayout qRow = new LinearLayout(this);
+        qRow.setOrientation(LinearLayout.HORIZONTAL);
+        qualHdBtn = chipBtn("HD (чётко)");
+        qualSdBtn = chipBtn("SD (быстрее / экономия)");
+        qualHdBtn.setOnClickListener(v -> { pendingLightStream = false; refreshQualityChips(); });
+        qualSdBtn.setOnClickListener(v -> { pendingLightStream = true; refreshQualityChips(); });
+        qRow.addView(qualHdBtn, chipLp(true));
+        qRow.addView(qualSdBtn, chipLp(false));
+        LinearLayout.LayoutParams qLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        qLp.bottomMargin = dp(10);
+        behCard.addView(qRow, qLp);
 
-    private void buildBehaviorTab(LinearLayout body) {
-        LinearLayout card = makeCard(body, 3, "Поведение и видеопоток",
-            "дверь подтверждение защита 2 клика курьер длительность минуты видео поток sd hd качество экономия");
-
-        swConfirmOpen = switchRow(card,
-            "Подтверждать открытие двери (2 клика)",
-            "Защита от случайного нажатия: нужно нажать кнопку дважды за 3 сек",
+        swConfirmOpen = switchRow(behCard,
+            "Защита открытия двери (2 клика)",
+            "Нужно нажать «Открыть» дважды за 3 секунды, чтобы не открыть случайно",
             Prefs.isConfirmOpen(this));
 
-        swLightStream = switchRow(card,
-            "Режим потока SD по умолчанию",
-            "Меньше трафика и быстрее старт на мобильном интернете (можно менять в плеере)",
-            Prefs.isLightStream(this));
-
-        hintLabel(card, "Длительность режима курьера (автооткрытие следующего звонка):");
-        courierSpinner = new Spinner(this);
-        courierSpinner.setBackground(box(Color.parseColor("#161b26"), Color.parseColor("#232a3b"), 9));
-        List<String> cLabels = new ArrayList<>();
-        int curMin = Prefs.getCourierMinutes(this);
-        int selIdx = 1;
+        hintLabel(behCard, "Длительность режима курьера (автооткрытие 1 звонка):");
+        LinearLayout cRow = new LinearLayout(this);
+        cRow.setOrientation(LinearLayout.HORIZONTAL);
+        courierChipBtns.clear();
         for (int i = 0; i < COURIER_OPTS.length; i++) {
-            cLabels.add(COURIER_OPTS[i] + " минут");
-            if (COURIER_OPTS[i] == curMin) selIdx = i;
+            final int mins = COURIER_OPTS[i];
+            Button cb = chipBtn(mins + " мин");
+            cb.setOnClickListener(v -> { pendingCourierMin = mins; refreshCourierChips(); });
+            cRow.addView(cb, chipLp(i < COURIER_OPTS.length - 1));
+            courierChipBtns.add(cb);
         }
-        courierSpinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, cLabels));
-        courierSpinner.setSelection(selIdx);
-        card.addView(courierSpinner, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(44)));
+        behCard.addView(cRow);
     }
 
+    private Button chipBtn(String text) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setTextSize(sp(11.5f));
+        b.setTypeface(null, Typeface.BOLD);
+        b.setAllCaps(false);
+        b.setMinimumWidth(0);
+        b.setMinWidth(0);
+        b.setPadding(dp(6), 0, dp(6), 0);
+        return b;
+    }
+
+    private LinearLayout.LayoutParams chipLp(boolean rightGap) {
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(38), 1f);
+        if (rightGap) lp.rightMargin = dp(6);
+        return lp;
+    }
+
+    private void setScaleSlider(float val) {
+        pendingUiScale = val;
+        int step = Math.max(0, Math.min(10, Math.round((val - 0.80f) / 0.05f)));
+        scaleSeek.setProgress(step);
+        refreshScalePreview(val);
+    }
+
+    private void refreshScalePreview(float sc) {
+        int pct = Math.round(sc * 100f);
+        scaleBadgeLbl.setText(pct + "%");
+        UiKit.styleChip(this, scaleSmallBtn, Math.abs(sc - 0.85f) < 0.02f);
+        UiKit.styleChip(this, scaleNormBtn, Math.abs(sc - 1.00f) < 0.02f);
+        UiKit.styleChip(this, scaleLargeBtn, Math.abs(sc - 1.15f) < 0.02f);
+
+        previewTitleLbl.setTextSize(15f * sc);
+        previewSubLbl.setTextSize(11f * sc);
+        previewOpenBtn.setTextSize(14.5f * sc);
+        previewEvLbl.setTextSize(12f * sc);
+        float factor = 0.65f + 0.35f * sc;
+        int btnH = Math.round(44 * factor * getResources().getDisplayMetrics().density);
+        LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) previewOpenBtn.getLayoutParams();
+        if (lp != null) {
+            lp.height = btnH;
+            previewOpenBtn.setLayoutParams(lp);
+        }
+    }
+
+    private void refreshQualityChips() {
+        UiKit.styleChip(this, qualHdBtn, !pendingLightStream);
+        UiKit.styleChip(this, qualSdBtn, pendingLightStream);
+    }
+
+    private void refreshCourierChips() {
+        for (int i = 0; i < COURIER_OPTS.length && i < courierChipBtns.size(); i++) {
+            UiKit.styleChip(this, courierChipBtns.get(i), COURIER_OPTS[i] == pendingCourierMin);
+        }
+    }
+
+    // =========================================================================
+    // TAB 2: CALLS & DND
+    // =========================================================================
     private void buildCallsTab(LinearLayout body) {
-        LinearLayout card = makeCard(body, 4, "Звонки, уведомления и ночной режим",
+        LinearLayout card = makeCard(body, 2, "Звонки, уведомления и тихие часы",
             "звонок звук рингтон мелодия вибрация тишина ночь не беспокоить dnd часы sip");
 
         swSoundCall = switchRow(card,
             "Звук звонка (рингтон)",
-            "Воспроизводить рингтон при входящем SIP-вызове с домофона",
+            "Проигрывать рингтон при входящем SIP-вызове с домофона",
             Prefs.isSoundOnCall(this));
 
         swVibrateCall = switchRow(card,
             "Вибрация при звонке",
-            "Вибрировать до момента открытия двери или сброса (0ms остановка)",
+            "Вибрировать до открытия двери или сброса (0 мс остановка)",
             Prefs.isVibrateOnCall(this));
 
         swDnd = switchRow(card,
             "Ночной режим «Не беспокоить»",
-            "Отключает звук, вибрацию и пробуждение экрана в указанные часы",
+            "Отключает звук, вибрацию и пробуждение экрана в выбранные часы",
             Prefs.isDndEnabled(this));
 
         List<String> hours = new ArrayList<>();
@@ -587,7 +886,7 @@ public final class SettingsActivity extends Activity {
         colStart.setOrientation(LinearLayout.VERTICAL);
         hintLabel(colStart, "Тишина с:");
         dndStartSpinner = new Spinner(this);
-        dndStartSpinner.setBackground(box(Color.parseColor("#161b26"), Color.parseColor("#232a3b"), 9));
+        dndStartSpinner.setBackground(UiKit.boxHex(this, "#161c2a", "#253047", 10));
         dndStartSpinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, hours));
         dndStartSpinner.setSelection(Math.max(0, Math.min(23, Prefs.getDndStartHour(this))));
         colStart.addView(dndStartSpinner, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42)));
@@ -599,7 +898,7 @@ public final class SettingsActivity extends Activity {
         colEnd.setOrientation(LinearLayout.VERTICAL);
         hintLabel(colEnd, "Тишина до:");
         dndEndSpinner = new Spinner(this);
-        dndEndSpinner.setBackground(box(Color.parseColor("#161b26"), Color.parseColor("#232a3b"), 9));
+        dndEndSpinner.setBackground(UiKit.boxHex(this, "#161c2a", "#253047", 10));
         dndEndSpinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, hours));
         dndEndSpinner.setSelection(Math.max(0, Math.min(23, Prefs.getDndEndHour(this))));
         colEnd.addView(dndEndSpinner, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42)));
@@ -608,25 +907,27 @@ public final class SettingsActivity extends Activity {
         card.addView(hRow);
     }
 
-    private void buildExperimentsTab(LinearLayout body) {
-        LinearLayout card = makeCard(body, 5, "🧪 Внутренние датчики телефона: позиция (X, Y, Z)",
+    // =========================================================================
+    // TAB 3: INTERNAL SENSORS & 2D IMU RADAR
+    // =========================================================================
+    private void buildSensorsTab(LinearLayout body) {
+        LinearLayout card = makeCard(body, 3, "🧪 Внутренние датчики: позиция (X, Y, Z)",
             "эксперимент датчики imu pdr позиция якорь координаты шаги компас барометр этаж gps приближение автооткрытие радар");
 
         proxLiveStatusLbl = new TextView(this);
         proxLiveStatusLbl.setText("Статус: " + (Prefs.isProxEnabled(this) ? "Ожидание..." : "Выключено"));
         proxLiveStatusLbl.setTextColor(Color.parseColor("#93c5fd"));
-        proxLiveStatusLbl.setTextSize(12);
+        proxLiveStatusLbl.setTextSize(sp(12));
         proxLiveStatusLbl.setTypeface(null, Typeface.BOLD);
-        proxLiveStatusLbl.setBackground(box(Color.parseColor("#0d1a30"), Color.parseColor("#233a63"), 8));
+        proxLiveStatusLbl.setBackground(UiKit.boxHex(this, "#0d1a30", "#233a63", 9));
         proxLiveStatusLbl.setPadding(dp(10), dp(8), dp(10), dp(8));
         LinearLayout.LayoutParams stLp = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         stLp.bottomMargin = dp(8);
         card.addView(proxLiveStatusLbl, stLp);
 
-        // Live 2D IMU Radar showing Door (0,0) and Phone (X,Y) + heading arrow
         imuRadarView = new ImuRadarView(this);
-        LinearLayout.LayoutParams radLp = new LinearLayout.LayoutParams(dp(200), dp(200));
+        LinearLayout.LayoutParams radLp = new LinearLayout.LayoutParams(dp(196), dp(196));
         radLp.gravity = Gravity.CENTER_HORIZONTAL;
         radLp.bottomMargin = dp(6);
         card.addView(imuRadarView, radLp);
@@ -634,43 +935,40 @@ public final class SettingsActivity extends Activity {
         proxCoordsLbl = new TextView(this);
         proxCoordsLbl.setText("X: 0.0 м • Y: 0.0 м • Z: — • Курс: 0° • Шаги: 0");
         proxCoordsLbl.setTextColor(Color.parseColor("#cbd5e1"));
-        proxCoordsLbl.setTextSize(11);
+        proxCoordsLbl.setTextSize(sp(11));
         proxCoordsLbl.setGravity(Gravity.CENTER);
         proxCoordsLbl.setPadding(0, 0, 0, dp(8));
         card.addView(proxCoordsLbl);
 
-        Button anchorBtn = btn(card, "📍 Запомнить позицию телефона здесь (Точка 0,0,0)", Color.parseColor("#10b981"), Color.WHITE);
+        Button anchorBtn = btn(card, "📍 Запомнить позицию здесь (Точка 0,0,0)", "#10b981", "#34d399", "#ffffff");
         anchorBtn.setOnClickListener(v -> anchorPhonePositionHere());
 
         swProxEnabled = switchRow(card,
-            "Включить навигацию по датчикам телефона",
-            "Отслеживает смещение (X, Y, Z) от запомненной позиции с помощью шагомера, компаса-гироскопа и барометра",
+            "Включить навигацию по датчикам",
+            "Отслеживает (X, Y, Z) от запомненной позиции через компас, шаги и барометр",
             Prefs.isProxEnabled(this));
 
         hintLabel(card, "Режим работы:");
         proxModeSpinner = new Spinner(this);
-        proxModeSpinner.setBackground(box(Color.parseColor("#161b26"), Color.parseColor("#232a3b"), 9));
+        proxModeSpinner.setBackground(UiKit.boxHex(this, "#161c2a", "#253047", 10));
         String[] modes = {
             "Внутренние датчики: возврат к точке (0,0,0)",
             "Гибрид: GPS дома + внутренние датчики и этаж",
-            "GPS + жест гироскопом (двойной поворот кистью)"
+            "GPS + жест гироскопом (двойной поворот)"
         };
         proxModeSpinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, modes));
-        int curMode = Prefs.getProxMode(this);
-        proxModeSpinner.setSelection(Math.max(0, Math.min(modes.length - 1, curMode)));
-        LinearLayout.LayoutParams mLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(44));
+        proxModeSpinner.setSelection(Math.max(0, Math.min(modes.length - 1, Prefs.getProxMode(this))));
+        LinearLayout.LayoutParams mLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42));
         mLp.bottomMargin = dp(8);
         card.addView(proxModeSpinner, mLp);
 
-        // Row 1: Trigger radius & Away distance
-        LinearLayout row1 = new LinearLayout(this);
-        row1.setOrientation(LinearLayout.HORIZONTAL);
-
+        LinearLayout r1 = new LinearLayout(this);
+        r1.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout colRad = new LinearLayout(this);
         colRad.setOrientation(LinearLayout.VERTICAL);
         hintLabel(colRad, "Радиус у двери:");
         proxRadiusSpinner = new Spinner(this);
-        proxRadiusSpinner.setBackground(box(Color.parseColor("#161b26"), Color.parseColor("#232a3b"), 9));
+        proxRadiusSpinner.setBackground(UiKit.boxHex(this, "#161c2a", "#253047", 10));
         List<String> rLbls = new ArrayList<>();
         int curRad = Prefs.getProxRadiusMeters(this);
         int rSel = 1;
@@ -683,13 +981,13 @@ public final class SettingsActivity extends Activity {
         colRad.addView(proxRadiusSpinner, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42)));
         LinearLayout.LayoutParams crLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         crLp.rightMargin = dp(8);
-        row1.addView(colRad, crLp);
+        r1.addView(colRad, crLp);
 
         LinearLayout colAway = new LinearLayout(this);
         colAway.setOrientation(LinearLayout.VERTICAL);
         hintLabel(colAway, "Отход для взвода:");
         proxAwaySpinner = new Spinner(this);
-        proxAwaySpinner.setBackground(box(Color.parseColor("#161b26"), Color.parseColor("#232a3b"), 9));
+        proxAwaySpinner.setBackground(UiKit.boxHex(this, "#161c2a", "#253047", 10));
         List<String> aLbls = new ArrayList<>();
         int curAway = Prefs.getProxAwayMeters(this);
         int aSel = 1;
@@ -700,23 +998,19 @@ public final class SettingsActivity extends Activity {
         proxAwaySpinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, aLbls));
         proxAwaySpinner.setSelection(aSel);
         colAway.addView(proxAwaySpinner, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42)));
-        row1.addView(colAway, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-
-        LinearLayout.LayoutParams r1Lp = new LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        r1.addView(colAway, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams r1Lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         r1Lp.bottomMargin = dp(8);
-        card.addView(row1, r1Lp);
+        card.addView(r1, r1Lp);
 
-        // Row 2: Step length & Gyro gesture sensitivity
-        LinearLayout row2 = new LinearLayout(this);
-        row2.setOrientation(LinearLayout.HORIZONTAL);
-
+        LinearLayout r2 = new LinearLayout(this);
+        r2.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout colStep = new LinearLayout(this);
         colStep.setOrientation(LinearLayout.VERTICAL);
         hintLabel(colStep, "Длина шага:");
         proxStepSpinner = new Spinner(this);
-        proxStepSpinner.setBackground(box(Color.parseColor("#161b26"), Color.parseColor("#232a3b"), 9));
-        String[] stepLbls = {"0.65 м (короткий)", "0.72 м (средний)", "0.80 м (широкий)"};
+        proxStepSpinner.setBackground(UiKit.boxHex(this, "#161c2a", "#253047", 10));
+        String[] stepLbls = {"0.65 м", "0.72 м", "0.80 м"};
         float curStep = Prefs.getProxStepMeters(this);
         int sSel = 1;
         for (int i = 0; i < STEP_OPTS.length; i++) {
@@ -727,81 +1021,73 @@ public final class SettingsActivity extends Activity {
         colStep.addView(proxStepSpinner, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42)));
         LinearLayout.LayoutParams csLp2 = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         csLp2.rightMargin = dp(8);
-        row2.addView(colStep, csLp2);
+        r2.addView(colStep, csLp2);
 
         LinearLayout colSens = new LinearLayout(this);
         colSens.setOrientation(LinearLayout.VERTICAL);
-        hintLabel(colSens, "Жест (для GPS-режима):");
+        hintLabel(colSens, "Чувствит. жеста:");
         proxSensSpinner = new Spinner(this);
-        proxSensSpinner.setBackground(box(Color.parseColor("#161b26"), Color.parseColor("#232a3b"), 9));
+        proxSensSpinner.setBackground(UiKit.boxHex(this, "#161c2a", "#253047", 10));
         String[] sensOpts = {"Низкая", "Средняя", "Высокая"};
         proxSensSpinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, sensOpts));
         proxSensSpinner.setSelection(Math.max(0, Math.min(2, Prefs.getProxGyroSensitivity(this))));
         colSens.addView(proxSensSpinner, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42)));
-        row2.addView(colSens, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-
-        LinearLayout.LayoutParams r2Lp = new LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        r2.addView(colSens, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams r2Lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         r2Lp.bottomMargin = dp(10);
-        card.addView(row2, r2Lp);
+        card.addView(r2, r2Lp);
 
-        hintLabel(card, "Опционально — GPS-точка дома (только для Гибрида и GPS-режима):");
+        hintLabel(card, "Опционально — GPS-точка (для Гибрида и GPS-режима):");
         LinearLayout coordRow = new LinearLayout(this);
         coordRow.setOrientation(LinearLayout.HORIZONTAL);
         eHomeLat = new EditText(this);
-        eHomeLat.setHint("Широта (lat)");
+        eHomeLat.setHint("Широта");
         eHomeLat.setHintTextColor(Color.parseColor("#5d6a82"));
         eHomeLat.setTextColor(Color.parseColor("#f1f5f9"));
-        eHomeLat.setTextSize(13);
+        eHomeLat.setTextSize(sp(12.5f));
         eHomeLat.setSingleLine(true);
-        eHomeLat.setBackground(box(Color.parseColor("#161b26"), Color.parseColor("#232a3b"), 9));
+        eHomeLat.setBackground(UiKit.boxHex(this, "#161c2a", "#253047", 9));
         eHomeLat.setPadding(dp(10), dp(9), dp(10), dp(9));
         LinearLayout.LayoutParams latLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
         latLp.rightMargin = dp(6);
         coordRow.addView(eHomeLat, latLp);
 
         eHomeLon = new EditText(this);
-        eHomeLon.setHint("Долгота (lon)");
+        eHomeLon.setHint("Долгота");
         eHomeLon.setHintTextColor(Color.parseColor("#5d6a82"));
         eHomeLon.setTextColor(Color.parseColor("#f1f5f9"));
-        eHomeLon.setTextSize(13);
+        eHomeLon.setTextSize(sp(12.5f));
         eHomeLon.setSingleLine(true);
-        eHomeLon.setBackground(box(Color.parseColor("#161b26"), Color.parseColor("#232a3b"), 9));
+        eHomeLon.setBackground(UiKit.boxHex(this, "#161c2a", "#253047", 9));
         eHomeLon.setPadding(dp(10), dp(9), dp(10), dp(9));
         coordRow.addView(eHomeLon, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-
-        LinearLayout.LayoutParams cRowLp = new LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        LinearLayout.LayoutParams cRowLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         cRowLp.bottomMargin = dp(8);
         card.addView(coordRow, cRowLp);
 
-        grabLocBtn = btn(card, "📡 Записать GPS-точку дома (опционально)", Color.parseColor("#112240"), Color.parseColor("#93c5fd"));
+        grabLocBtn = btn(card, "📡 Записать GPS-точку (опционально)", "#112240", "#3b82f6", "#93c5fd");
         grabLocBtn.setOnClickListener(v -> grabCurrentLocation());
 
-        Button actPermBtn = btn(card, "👟 Разрешить аппаратный шагомер", Color.parseColor("#1e2536"), Color.parseColor("#cbd5e1"));
+        Button actPermBtn = btn(card, "👟 Разрешить аппаратный шагомер", "#172033", "#2b3b5c", "#cbd5e1");
         actPermBtn.setOnClickListener(v -> requestActivityPerm());
-
-        TextView tip = new TextView(this);
-        tip.setText("💡 Как проверить: встаньте в нужную точку → нажмите зелёную кнопку «Запомнить позицию (0,0,0)» → отойдите за жёлтый круг (отход для взвода) → вернитесь в зелёный круг. Внутренние датчики (компас+гироскоп+шаги+барометр) отслеживают ваш путь без GPS!");
-        tip.setTextColor(Color.parseColor("#94a3b8"));
-        tip.setTextSize(11);
-        tip.setPadding(dp(2), dp(2), dp(2), 0);
-        card.addView(tip);
     }
 
+    // =========================================================================
+    // TAB 4: IN-APP UPDATES
+    // =========================================================================
     private void buildUpdatesTab(LinearLayout body) {
-        LinearLayout card = makeCard(body, 6, "Обновления с GitHub (v" + APP_VERSION + ")",
-            "обновление апдейт версия github apk скачать релиз проверить");
+        LinearLayout card = makeCard(body, 4, "Обновления с GitHub (v" + APP_VERSION + ")",
+            "обновление апдейт версия github apk скачать релиз проверить установить");
 
         swUpdOnStart = switchRow(card,
             "Проверять обновления при запуске",
-            "Тихо проверять наличие нового APK на GitHub при старте приложения",
+            "Тихо проверять наличие новой версии на GitHub при старте",
             Prefs.isCheckUpdatesOnStart(this));
 
         updStatusLbl = new TextView(this);
-        updStatusLbl.setText("Обновления скачиваются и устанавливаются прямо внутри приложения — без папки «Загрузки» и с автоудалением временного пакета");
+        updStatusLbl.setText("Обновления скачиваются и устанавливаются прямо внутри приложения с автоудалением временного APK");
         updStatusLbl.setTextColor(Color.parseColor("#94a3b8"));
-        updStatusLbl.setTextSize(12);
+        updStatusLbl.setTextSize(sp(11.5f));
         updStatusLbl.setPadding(0, dp(4), 0, dp(8));
         card.addView(updStatusLbl);
 
@@ -813,10 +1099,10 @@ public final class SettingsActivity extends Activity {
         pbLp.bottomMargin = dp(8);
         card.addView(updProgressBar, pbLp);
 
-        checkUpdBtn = btn(card, "Проверить обновления", Color.parseColor("#112240"), Color.parseColor("#93c5fd"));
-        dlApkBtn = btn(card, "⬇ Установить обновление", Color.parseColor("#10b981"), Color.WHITE);
+        checkUpdBtn = btn(card, "Проверить обновления", "#112240", "#3b82f6", "#93c5fd");
+        dlApkBtn = btn(card, "⬇ Установить обновление", "#10b981", "#34d399", "#ffffff");
         dlApkBtn.setVisibility(View.GONE);
-        Button ghBtn = btn(card, "Открыть GitHub Releases (браузер)", Color.parseColor("#161b26"), Color.parseColor("#f1f5f9"));
+        Button ghBtn = btn(card, "Открыть GitHub Releases (браузер)", "#161c2a", "#253047", "#cbd5e1");
 
         checkUpdBtn.setOnClickListener(v -> doCheckUpdates());
         dlApkBtn.setOnClickListener(v -> startInAppUpdate());
@@ -825,21 +1111,16 @@ public final class SettingsActivity extends Activity {
         );
     }
 
+    // =========================================================================
+    // FILTERING, SYNC & SAVE
+    // =========================================================================
     private void applyFilter() {
         String q = searchEt.getText().toString().trim().toLowerCase(Locale.ROOT);
         boolean searching = !q.isEmpty();
         int visibleCount = 0;
 
         for (int i = 0; i < tabButtons.size(); i++) {
-            Button tb = tabButtons.get(i);
-            boolean sel = !searching && (i == activeTab);
-            if (sel) {
-                tb.setTextColor(Color.parseColor("#93c5fd"));
-                tb.setBackground(box(Color.parseColor("#112240"), Color.parseColor("#3b82f6"), 9));
-            } else {
-                tb.setTextColor(Color.parseColor("#94a3b8"));
-                tb.setBackground(box(Color.parseColor("#161b26"), Color.parseColor("#232a3b"), 9));
-            }
+            UiKit.styleChip(this, tabButtons.get(i), !searching && (i == activeTab));
         }
 
         for (SettingCard sc : cards) {
@@ -850,24 +1131,11 @@ public final class SettingsActivity extends Activity {
         emptySearchLbl.setVisibility(visibleCount == 0 ? View.VISIBLE : View.GONE);
     }
 
-    private void refreshAccountSpinner() {
-        suppressAccSpinner = true;
-        List<String> labels = new ArrayList<>();
-        for (int i = 0; i < accounts.size(); i++) {
-            Prefs.Account a = accounts.get(i);
-            String mark = a.isReady() ? "✓ " : "○ ";
-            labels.add(mark + (i + 1) + ". " + (a.label.isEmpty() ? "Домофон" : a.label));
-        }
-        accSpinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, labels));
-        accSpinner.setSelection(Math.max(0, Math.min(currentAccIdx, accounts.size() - 1)));
-        suppressAccSpinner = false;
-    }
-
     private void syncUiToCurrentAccount() {
         if (currentAccIdx < 0 || currentAccIdx >= accounts.size()) return;
         Prefs.Account a = accounts.get(currentAccIdx);
         a.label = eLabel.getText().toString().trim();
-        if (a.label.isEmpty()) a.label = "Домофон Дом.ру";
+        if (a.label.isEmpty()) a.label = "Подъезд " + (currentAccIdx + 1);
         a.token = eToken.getText().toString().trim();
         a.placeId = ePlace.getText().toString().trim();
         a.doorId = eDoor.getText().toString().trim();
@@ -901,24 +1169,21 @@ public final class SettingsActivity extends Activity {
             eHomeLat.setText("");
             eHomeLon.setText("");
         }
-        long qh = Math.max(1L, Math.round(a.quotaSeconds / 3600.0));
-        accSummaryLbl.setText(a.isReady()
-            ? ("✓ Настроен • Place " + a.placeId + " • Door " + a.doorId + " • Архив " + qh + "ч")
-            : "○ Аккаунт ещё не настроен — перейдите в «Вход по SMS» или «Подключение»");
+        smsTargetLbl.setText("Настраивается: " + (a.label.isEmpty() ? "Домофон" : a.label));
     }
 
     private void saveAllAndClose() {
         syncUiToCurrentAccount();
         Prefs.Account activeAcc = accounts.get(currentAccIdx);
         Prefs.saveAccounts(this, accounts, activeAcc.id);
-        int cIdx = Math.max(0, Math.min(COURIER_OPTS.length - 1, courierSpinner.getSelectedItemPosition()));
+        Prefs.setUiScale(this, pendingUiScale);
         Prefs.saveGlobalSettings(
             this,
             swConfirmOpen.isChecked(),
-            swLightStream.isChecked(),
+            pendingLightStream,
             swSoundCall.isChecked(),
             swVibrateCall.isChecked(),
-            COURIER_OPTS[cIdx],
+            pendingCourierMin,
             swDnd.isChecked(),
             dndStartSpinner.getSelectedItemPosition(),
             dndEndSpinner.getSelectedItemPosition(),
@@ -930,13 +1195,8 @@ public final class SettingsActivity extends Activity {
         boolean proxOn = swProxEnabled.isChecked();
         int proxMode = proxModeSpinner.getSelectedItemPosition();
         Prefs.saveProxSettings(
-            this,
-            proxOn,
-            RADIUS_OPTS[rIdx],
-            AWAY_OPTS[aIdx],
-            STEP_OPTS[sIdx],
-            proxMode,
-            proxSensSpinner.getSelectedItemPosition()
+            this, proxOn, RADIUS_OPTS[rIdx], AWAY_OPTS[aIdx], STEP_OPTS[sIdx],
+            proxMode, proxSensSpinner.getSelectedItemPosition()
         );
         if (proxOn && proxMode == Prefs.PROX_MODE_GPS_GYRO && !ProximityGyroController.hasLocationPermission(this)) {
             requestPermissions(new String[]{
@@ -953,20 +1213,14 @@ public final class SettingsActivity extends Activity {
 
     private void anchorPhonePositionHere() {
         syncUiToCurrentAccount();
-        Prefs.Account activeAcc = accounts.get(currentAccIdx);
-        Prefs.saveAccounts(this, accounts, activeAcc.id);
+        Prefs.saveAccounts(this, accounts, accounts.get(currentAccIdx).id);
         swProxEnabled.setChecked(true);
         int rIdx = Math.max(0, Math.min(RADIUS_OPTS.length - 1, proxRadiusSpinner.getSelectedItemPosition()));
         int aIdx = Math.max(0, Math.min(AWAY_OPTS.length - 1, proxAwaySpinner.getSelectedItemPosition()));
         int sIdx = Math.max(0, Math.min(STEP_OPTS.length - 1, proxStepSpinner.getSelectedItemPosition()));
         Prefs.saveProxSettings(
-            this,
-            true,
-            RADIUS_OPTS[rIdx],
-            AWAY_OPTS[aIdx],
-            STEP_OPTS[sIdx],
-            proxModeSpinner.getSelectedItemPosition(),
-            proxSensSpinner.getSelectedItemPosition()
+            this, true, RADIUS_OPTS[rIdx], AWAY_OPTS[aIdx], STEP_OPTS[sIdx],
+            proxModeSpinner.getSelectedItemPosition(), proxSensSpinner.getSelectedItemPosition()
         );
         SipForegroundService.anchorCurrentPositionNow(this);
         Toast.makeText(this, "Позиция телефона (0, 0, 0) запомнена!", Toast.LENGTH_SHORT).show();
@@ -1036,11 +1290,8 @@ public final class SettingsActivity extends Activity {
             return;
         }
         LocationManager lm = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
-        if (lm == null) {
-            Toast.makeText(this, "GPS недоступен на устройстве", Toast.LENGTH_SHORT).show();
-            return;
-        }
-        proxLiveStatusLbl.setText("Статус: Определяю точные координаты GPS...");
+        if (lm == null) return;
+        proxLiveStatusLbl.setText("Статус: Определяю GPS...");
         proxLiveStatusLbl.setTextColor(Color.parseColor("#fcd34d"));
         grabLocBtn.setEnabled(false);
 
@@ -1048,7 +1299,6 @@ public final class SettingsActivity extends Activity {
         if (cached != null && (System.currentTimeMillis() - cached.getTime()) < 60_000L) {
             applyGrabbedLocation(cached);
         }
-
         final LocationListener oneShot = new LocationListener() {
             @Override
             public void onLocationChanged(Location loc) {
@@ -1070,17 +1320,12 @@ public final class SettingsActivity extends Activity {
                 lm.requestLocationUpdates(LocationManager.NETWORK_PROVIDER, 500L, 0f, oneShot, Looper.getMainLooper());
             }
         } catch (SecurityException ignored) {}
-
         ui.postDelayed(() -> {
             try { lm.removeUpdates(oneShot); } catch (Exception ignored) {}
             grabLocBtn.setEnabled(true);
             if (eHomeLat.getText().toString().trim().isEmpty()) {
-                Location fallback = ProximityGyroController.getBestLastKnown(lm);
-                if (fallback != null) applyGrabbedLocation(fallback);
-                else {
-                    proxLiveStatusLbl.setText("Статус: Не удалось получить GPS — включите геолокацию на телефоне");
-                    proxLiveStatusLbl.setTextColor(Color.parseColor("#fb7185"));
-                }
+                Location fb = ProximityGyroController.getBestLastKnown(lm);
+                if (fb != null) applyGrabbedLocation(fb);
             }
         }, 8000L);
     }
@@ -1090,27 +1335,8 @@ public final class SettingsActivity extends Activity {
         eHomeLon.setText(String.format(Locale.US, "%.6f", loc.getLongitude()));
         syncUiToCurrentAccount();
         int acc = Math.round(loc.hasAccuracy() ? loc.getAccuracy() : 0f);
-        proxLiveStatusLbl.setText("✓ Координаты записаны (точность ±" + acc + " м) — нажмите «СОХРАНИТЬ»");
+        proxLiveStatusLbl.setText("✓ GPS записан (±" + acc + " м)");
         proxLiveStatusLbl.setTextColor(Color.parseColor("#34d399"));
-    }
-
-    private void requestBackgroundLocationPerm() {
-        if (!ProximityGyroController.hasLocationPermission(this)) {
-            requestPermissions(new String[]{
-                Manifest.permission.ACCESS_FINE_LOCATION,
-                Manifest.permission.ACCESS_COARSE_LOCATION
-            }, REQ_LOC_PERM);
-            return;
-        }
-        if (Build.VERSION.SDK_INT >= 29) {
-            if (checkSelfPermission(Manifest.permission.ACCESS_BACKGROUND_LOCATION) != PackageManager.PERMISSION_GRANTED) {
-                requestPermissions(new String[]{Manifest.permission.ACCESS_BACKGROUND_LOCATION}, REQ_BG_LOC_PERM);
-            } else {
-                Toast.makeText(this, "Фоновый доступ к GPS уже разрешён ✓", Toast.LENGTH_SHORT).show();
-            }
-        } else {
-            Toast.makeText(this, "Доступ к GPS уже разрешён ✓", Toast.LENGTH_SHORT).show();
-        }
     }
 
     @Override
@@ -1121,7 +1347,7 @@ public final class SettingsActivity extends Activity {
                 pendingGrabAfterPerm = false;
                 grabCurrentLocation();
             } else {
-                Toast.makeText(this, "GPS разрешён! Нажмите «СОХРАНИТЬ» ещё раз.", Toast.LENGTH_SHORT).show();
+                Toast.makeText(this, "GPS разрешён! Нажмите «СОХРАНИТЬ».", Toast.LENGTH_SHORT).show();
             }
         } else if (requestCode == REQ_BG_LOC_PERM) {
             Toast.makeText(this, "Настройки фонового GPS обновлены", Toast.LENGTH_SHORT).show();
@@ -1132,10 +1358,7 @@ public final class SettingsActivity extends Activity {
     }
 
     private void setStatus(String msg, int color) {
-        ui.post(() -> {
-            statusLbl.setText(msg);
-            statusLbl.setTextColor(color);
-        });
+        ui.post(() -> { statusLbl.setText(msg); statusLbl.setTextColor(color); });
     }
 
     private void setSmsStatus(String msg, int color) {
@@ -1158,10 +1381,7 @@ public final class SettingsActivity extends Activity {
 
     private void doLookup() {
         String phone = ePhone.getText().toString().trim();
-        if (phone.isEmpty()) {
-            setSmsStatus("Введите номер телефона", Color.parseColor("#fb7185"));
-            return;
-        }
+        if (phone.isEmpty()) { setSmsStatus("Введите номер телефона", Color.parseColor("#fb7185")); return; }
         setSmsStatus("Ищу аккаунт...", Color.parseColor("#f59e0b"));
         new Thread(() -> {
             try {
@@ -1196,10 +1416,7 @@ public final class SettingsActivity extends Activity {
 
     private void doSendSms() {
         JSONObject c = selectedContract();
-        if (c == null) {
-            setSmsStatus("Сначала найдите аккаунт по телефону", Color.parseColor("#fb7185"));
-            return;
-        }
+        if (c == null) { setSmsStatus("Сначала найдите аккаунт по телефону", Color.parseColor("#fb7185")); return; }
         String phone = ePhone.getText().toString().trim();
         setSmsStatus("Отправляю SMS...", Color.parseColor("#f59e0b"));
         new Thread(() -> {
@@ -1215,16 +1432,10 @@ public final class SettingsActivity extends Activity {
 
     private void doConfirmSms() {
         JSONObject c = selectedContract();
-        if (c == null) {
-            setSmsStatus("Сначала найдите аккаунт", Color.parseColor("#fb7185"));
-            return;
-        }
+        if (c == null) { setSmsStatus("Сначала найдите аккаунт", Color.parseColor("#fb7185")); return; }
         String phone = ePhone.getText().toString().trim();
         String code = eSms.getText().toString().trim();
-        if (code.isEmpty()) {
-            setSmsStatus("Введите код из SMS", Color.parseColor("#fb7185"));
-            return;
-        }
+        if (code.isEmpty()) { setSmsStatus("Введите код из SMS", Color.parseColor("#fb7185")); return; }
         setSmsStatus("Проверяю код и получаю токен...", Color.parseColor("#f59e0b"));
         new Thread(() -> {
             try {
@@ -1244,8 +1455,6 @@ public final class SettingsActivity extends Activity {
                     if (!finalPid.isEmpty()) ePlace.setText(finalPid);
                     syncUiToCurrentAccount();
                 });
-
-                // FIX: Pass fresh (token, op, pid) directly — never read EditText before ui.post runs!
                 doAutoDiscoverWithValues(token, op, finalPid);
             } catch (Exception e) {
                 setSmsStatus("Ошибка входа: " + e.getMessage(), Color.parseColor("#fb7185"));
@@ -1260,12 +1469,11 @@ public final class SettingsActivity extends Activity {
         }
         setSmsStatus("Токен получен! Определяю ID домофона...", Color.parseColor("#f59e0b"));
         setConnStatus("Определяю ID домофона...", Color.parseColor("#f59e0b"));
-
         new Thread(() -> {
             try {
                 DomruApi.DiscoverResult res = DomruApi.autoDiscover(token.trim(), op, prefPlace);
                 if (res == null) {
-                    setSmsStatus("Домофон не найден на этом договоре (возможно, услуга не подключена)", Color.parseColor("#fb7185"));
+                    setSmsStatus("Домофон не найден на этом договоре", Color.parseColor("#fb7185"));
                     setConnStatus("Домофон не найден на этом договоре", Color.parseColor("#fb7185"));
                     return;
                 }
@@ -1280,11 +1488,11 @@ public final class SettingsActivity extends Activity {
                     Prefs.Account cur = accounts.get(currentAccIdx);
                     cur.quotaSeconds = res.quotaSeconds;
                     syncUiToCurrentAccount();
-                    refreshAccountSpinner();
                     loadAccountToUi(cur);
+                    rebuildAccountCards();
 
                     long hrs = Math.max(1L, Math.round(res.quotaSeconds / 3600.0));
-                    String okMsg = "✓ Найдено: " + res.label + " (архив " + hrs + "ч) — нажмите «СОХРАНИТЬ»";
+                    String okMsg = "✓ Подключено: " + res.label + " (архив " + hrs + "ч) — нажмите «СОХРАНИТЬ»";
                     setSmsStatus(okMsg, Color.parseColor("#34d399"));
                     setConnStatus(okMsg, Color.parseColor("#34d399"));
                 });
@@ -1312,17 +1520,16 @@ public final class SettingsActivity extends Activity {
                     JSONArray arr = new JSONObject(r.text()).optJSONArray("data");
                     int cnt = (arr == null) ? 0 : arr.length();
                     long quota = 259200L;
-                    if (arr != null && cnt > 0) {
-                        quota = arr.getJSONObject(0).optLong("quota", 259200L);
-                    }
+                    if (arr != null && cnt > 0) quota = arr.getJSONObject(0).optLong("quota", 259200L);
                     final long fq = Math.max(300L, quota);
                     ui.post(() -> {
                         accounts.get(currentAccIdx).quotaSeconds = fq;
+                        rebuildAccountCards();
                         long hrs = Math.max(1L, Math.round(fq / 3600.0));
                         setConnStatus("✓ Связь OK! Домофонов: " + cnt + " • Архив: " + hrs + "ч", Color.parseColor("#34d399"));
                     });
                 } else {
-                    setConnStatus("✕ Ошибка доступа (HTTP " + r.code + ") — обновите токен", Color.parseColor("#fb7185"));
+                    setConnStatus("✕ Ошибка доступа (HTTP " + r.code + ")", Color.parseColor("#fb7185"));
                 }
             } catch (Exception e) {
                 setConnStatus("✕ Ошибка сети: " + e.getMessage(), Color.parseColor("#fb7185"));
@@ -1360,7 +1567,7 @@ public final class SettingsActivity extends Activity {
                     ui.post(() -> {
                         checkUpdBtn.setEnabled(true);
                         checkUpdBtn.setText("Проверить обновления");
-                        updStatusLbl.setText("Релизы пока не найдены (HTTP " + code + ")");
+                        updStatusLbl.setText("Релизы не найдены (HTTP " + code + ")");
                         updStatusLbl.setTextColor(Color.parseColor("#fb7185"));
                     });
                     return;
@@ -1433,7 +1640,6 @@ public final class SettingsActivity extends Activity {
                     }
                 });
             }
-
             @Override
             public void onWaitingUserConfirm(String text) {
                 ui.post(() -> {
@@ -1443,7 +1649,6 @@ public final class SettingsActivity extends Activity {
                     updStatusLbl.setTextColor(Color.parseColor("#34d399"));
                 });
             }
-
             @Override
             public void onError(String errText) {
                 ui.post(() -> {

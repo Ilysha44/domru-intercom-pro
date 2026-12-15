@@ -218,6 +218,15 @@ public final class Prefs {
     public static int getDndEndHour(Context ctx) { return sp(ctx).getInt("dnd_end_hour", 8); }
     public static boolean isCheckUpdatesOnStart(Context ctx) { return sp(ctx).getBoolean("check_updates_on_start", true); }
     public static long getCourierUntil(Context ctx) { return sp(ctx).getLong("courier_until", 0L); }
+    public static float getUiScale(Context ctx) {
+        float s = sp(ctx).getFloat("ui_scale", 1.0f);
+        return Math.max(0.80f, Math.min(1.30f, s));
+    }
+
+    public static void setUiScale(Context ctx, float scale) {
+        float clamped = Math.max(0.80f, Math.min(1.30f, scale));
+        sp(ctx).edit().putFloat("ui_scale", clamped).apply();
+    }
 
     public static void setLightStream(Context ctx, boolean v) { sp(ctx).edit().putBoolean("light_stream", v).apply(); }
     public static void setCourierUntil(Context ctx, long epochMs) { sp(ctx).edit().putLong("courier_until", epochMs).apply(); }

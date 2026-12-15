@@ -57,6 +57,7 @@ public final class MainActivity extends Activity {
     private long openConfirmDeadline = 0L;
     private String lastAccountId = "";
     private String pendingUpdateUrl = "";
+    private float appliedUiScale = 1.0f;
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     private final BroadcastReceiver sipReceiver = new BroadcastReceiver() {
@@ -81,14 +82,11 @@ public final class MainActivity extends Activity {
         }
     };
 
-    private int dp(int v) { return Math.round(v * getResources().getDisplayMetrics().density); }
+    private int dp(int v) { return UiKit.dp(this, v); }
+    private float sp(float v) { return UiKit.sp(this, v); }
 
     private GradientDrawable box(int bg, int stroke, int radiusDp) {
-        GradientDrawable gd = new GradientDrawable();
-        gd.setColor(bg);
-        gd.setCornerRadius(dp(radiusDp));
-        if (stroke != 0) gd.setStroke(dp(1), stroke);
-        return gd;
+        return UiKit.box(this, bg, stroke, radiusDp);
     }
 
     @Override
@@ -99,28 +97,31 @@ public final class MainActivity extends Activity {
         InAppUpdater.cleanupCachedApks(this);
         InAppUpdater.cleanupStaleSessions(this);
 
+        appliedUiScale = Prefs.getUiScale(this);
         lightStream = Prefs.isLightStream(this);
         lastAccountId = Prefs.getActiveAccount(this).id;
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(Color.parseColor("#090b10"));
+        root.setBackgroundColor(Color.parseColor("#080b11"));
 
         // Header
         LinearLayout hdr = new LinearLayout(this);
         hdr.setOrientation(LinearLayout.HORIZONTAL);
-        hdr.setBackgroundColor(Color.parseColor("#0f121a"));
-        hdr.setPadding(dp(14), dp(12), dp(14), dp(12));
+        hdr.setBackgroundColor(Color.parseColor("#0e121c"));
+        hdr.setPadding(dp(12), dp(10), dp(12), dp(10));
         hdr.setGravity(Gravity.CENTER_VERTICAL);
 
         titleCol = new LinearLayout(this);
         titleCol.setOrientation(LinearLayout.VERTICAL);
+        titleCol.setBackground(UiKit.boxHex(this, "#141a27", "#232d42", 11));
+        titleCol.setPadding(dp(11), dp(7), dp(11), dp(7));
         titleCol.setOnClickListener(v -> showAccountSwitcher());
 
         titleLbl = new TextView(this);
-        titleLbl.setText(Prefs.getLabel(this));
+        titleLbl.setText(Prefs.getLabel(this) + " ▾");
         titleLbl.setTextColor(Color.parseColor("#f1f5f9"));
-        titleLbl.setTextSize(16);
+        titleLbl.setTextSize(sp(15));
         titleLbl.setTypeface(null, Typeface.BOLD);
         titleLbl.setSingleLine(true);
         titleCol.addView(titleLbl);
@@ -128,27 +129,30 @@ public final class MainActivity extends Activity {
         sipBadge = new TextView(this);
         sipBadge.setText("○ Подключение SIP...");
         sipBadge.setTextColor(Color.parseColor("#f59e0b"));
-        sipBadge.setTextSize(11);
+        sipBadge.setTextSize(sp(10.5f));
         sipBadge.setTypeface(null, Typeface.BOLD);
         titleCol.addView(sipBadge);
 
-        hdr.addView(titleCol, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        LinearLayout.LayoutParams tcLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        tcLp.rightMargin = dp(8);
+        hdr.addView(titleCol, tcLp);
 
         Button settingsBtn = new Button(this);
-        settingsBtn.setText("Настройки");
+        settingsBtn.setText("⚙ Настройки");
         settingsBtn.setTextColor(Color.parseColor("#f1f5f9"));
-        settingsBtn.setTextSize(12);
+        settingsBtn.setTextSize(sp(12));
+        settingsBtn.setTypeface(null, Typeface.BOLD);
         settingsBtn.setAllCaps(false);
-        settingsBtn.setBackground(box(Color.parseColor("#161b26"), Color.parseColor("#232a3b"), 9));
+        settingsBtn.setBackground(box(Color.parseColor("#161c2a"), Color.parseColor("#253047"), 10));
         settingsBtn.setPadding(dp(12), 0, dp(12), 0);
         settingsBtn.setOnClickListener(v -> startActivity(new Intent(this, SettingsActivity.class)));
-        hdr.addView(settingsBtn, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(36)));
+        hdr.addView(settingsBtn, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(40)));
         root.addView(hdr);
 
         // Optional Startup Update Banner
         updateBanner = new TextView(this);
         updateBanner.setTextColor(Color.parseColor("#93c5fd"));
-        updateBanner.setTextSize(12);
+        updateBanner.setTextSize(sp(12));
         updateBanner.setTypeface(null, Typeface.BOLD);
         updateBanner.setGravity(Gravity.CENTER);
         updateBanner.setBackgroundColor(Color.parseColor("#112240"));
@@ -187,7 +191,7 @@ public final class MainActivity extends Activity {
         // Optional Experimental Proximity + Gyro Live Strip
         proxBanner = new TextView(this);
         proxBanner.setTextColor(Color.parseColor("#93c5fd"));
-        proxBanner.setTextSize(11);
+        proxBanner.setTextSize(sp(11));
         proxBanner.setTypeface(null, Typeface.BOLD);
         proxBanner.setGravity(Gravity.CENTER);
         proxBanner.setBackgroundColor(Color.parseColor("#0c1829"));
@@ -212,7 +216,7 @@ public final class MainActivity extends Activity {
         streamBadge = new TextView(this);
         streamBadge.setText("◌ Подключение...");
         streamBadge.setTextColor(Color.parseColor("#fcd34d"));
-        streamBadge.setTextSize(11);
+        streamBadge.setTextSize(sp(11));
         streamBadge.setTypeface(null, Typeface.BOLD);
         streamBadge.setBackground(box(Color.parseColor("#cc0f121a"), Color.parseColor("#232a3b"), 14));
         streamBadge.setPadding(dp(10), dp(4), dp(10), dp(4));
@@ -225,7 +229,7 @@ public final class MainActivity extends Activity {
         fsBtn = new Button(this);
         fsBtn.setText("⛶ Архив / Экран");
         fsBtn.setTextColor(Color.parseColor("#f1f5f9"));
-        fsBtn.setTextSize(11);
+        fsBtn.setTextSize(sp(11));
         fsBtn.setTypeface(null, Typeface.BOLD);
         fsBtn.setAllCaps(false);
         fsBtn.setPadding(dp(10), 0, dp(10), 0);
@@ -271,7 +275,7 @@ public final class MainActivity extends Activity {
         openBtn = new Button(this);
         openBtn.setText("ОТКРЫТЬ ДВЕРЬ");
         openBtn.setTextColor(Color.WHITE);
-        openBtn.setTextSize(16);
+        openBtn.setTextSize(sp(16));
         openBtn.setTypeface(null, Typeface.BOLD);
         openBtn.setAllCaps(false);
         openBtn.setBackground(box(Color.parseColor("#e11d48"), 0, 14));
@@ -284,7 +288,7 @@ public final class MainActivity extends Activity {
         evHdr = new TextView(this);
         evHdr.setText("Последние звонки (нажмите для просмотра архива)");
         evHdr.setTextColor(Color.parseColor("#94a3b8"));
-        evHdr.setTextSize(11);
+        evHdr.setTextSize(sp(11));
         evHdr.setTypeface(null, Typeface.BOLD);
         evHdr.setPadding(dp(14), dp(2), dp(14), dp(6));
         root.addView(evHdr);
@@ -351,7 +355,7 @@ public final class MainActivity extends Activity {
         Button b = new Button(this);
         b.setText(text);
         b.setTextColor(Color.parseColor("#f1f5f9"));
-        b.setTextSize(11);
+        b.setTextSize(sp(11));
         b.setTypeface(null, Typeface.BOLD);
         b.setAllCaps(false);
         b.setPadding(dp(4), 0, dp(4), 0);
@@ -407,44 +411,40 @@ public final class MainActivity extends Activity {
     }
 
     private void refreshHeaderTitle() {
-        List<Prefs.Account> accs = Prefs.getAccounts(this);
         String lbl = Prefs.getLabel(this);
-        if (accs.size() > 1) titleLbl.setText(lbl + " ▾");
-        else titleLbl.setText(lbl);
+        titleLbl.setText("🏠 " + lbl + " ▾");
     }
 
     private void showAccountSwitcher() {
-        List<Prefs.Account> accs = Prefs.getAccounts(this);
-        if (accs.size() <= 1) return;
-        String activeId = Prefs.getActiveAccount(this).id;
-        String[] items = new String[accs.size()];
-        int checked = 0;
-        for (int i = 0; i < accs.size(); i++) {
-            Prefs.Account a = accs.get(i);
-            items[i] = (a.isReady() ? "● " : "○ ") + a.label;
-            if (a.id.equals(activeId)) checked = i;
-        }
-        new AlertDialog.Builder(this)
-            .setTitle("Переключить домофон")
-            .setSingleChoiceItems(items, checked, (dlg, which) -> {
-                Prefs.Account sel = accs.get(which);
-                Prefs.setActiveAccountId(this, sel.id);
+        UiKit.showAccountPickerDialog(this, new UiKit.AccountPickListener() {
+            @Override
+            public void onAccountSelected(Prefs.Account sel) {
+                Prefs.setActiveAccountId(MainActivity.this, sel.id);
                 lastAccountId = sel.id;
                 activeArchiveTs = -1L;
                 refreshHeaderTitle();
-                SipForegroundService.startOrRefresh(this);
+                SipForegroundService.startOrRefresh(MainActivity.this);
                 if (surfaceReady && sel.isReady()) startStream(-1L);
                 loadCallEvents();
                 syncQuotaAsync();
-                dlg.dismiss();
-            })
-            .setNegativeButton("Отмена", null)
-            .show();
+            }
+
+            @Override
+            public void onAddNewRequested() {
+                Intent i = new Intent(MainActivity.this, SettingsActivity.class);
+                i.putExtra(SettingsActivity.EXTRA_ADD_ACCOUNT, true);
+                startActivity(i);
+            }
+        });
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        if (Math.abs(Prefs.getUiScale(this) - appliedUiScale) > 0.01f) {
+            recreate();
+            return;
+        }
         String curAccId = Prefs.getActiveAccount(this).id;
         if (!curAccId.equals(lastAccountId)) {
             lastAccountId = curAccId;
@@ -685,14 +685,14 @@ public final class MainActivity extends Activity {
                     badge.setTextColor(Color.parseColor(ev.missed ? "#fb7185" : "#34d399"));
                     badge.setBackground(box(Color.parseColor(ev.missed ? "#35131f" : "#0d2b22"), 0, 6));
                     badge.setPadding(dp(8), dp(3), dp(8), dp(3));
-                    badge.setTextSize(11);
+                    badge.setTextSize(sp(11));
                     badge.setTypeface(null, Typeface.BOLD);
                     card.addView(badge);
 
                     TextView tsLbl = new TextView(this);
                     tsLbl.setText(fmt.format(new Date(ev.timestamp * 1000L)));
                     tsLbl.setTextColor(Color.parseColor("#f1f5f9"));
-                    tsLbl.setTextSize(13);
+                    tsLbl.setTextSize(sp(13));
                     tsLbl.setTypeface(null, Typeface.BOLD);
                     tsLbl.setPadding(dp(10), 0, 0, 0);
                     card.addView(tsLbl, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
@@ -700,7 +700,7 @@ public final class MainActivity extends Activity {
                     TextView tag = new TextView(this);
                     tag.setText(inArchive ? "▶ Архив" : (">" + quotaHrs + "ч"));
                     tag.setTextColor(Color.parseColor(inArchive ? "#93c5fd" : "#5d6a82"));
-                    tag.setTextSize(11);
+                    tag.setTextSize(sp(11));
                     tag.setTypeface(null, Typeface.BOLD);
                     card.addView(tag);
 
