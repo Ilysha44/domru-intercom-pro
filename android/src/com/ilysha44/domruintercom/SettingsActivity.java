@@ -48,7 +48,7 @@ import java.util.List;
 import java.util.Locale;
 
 public final class SettingsActivity extends Activity {
-    public static final String APP_VERSION = "1.9.0";
+    public static final String APP_VERSION = "2.0.0";
     public static final String GITHUB_REPO = "Ilysha44/domru-intercom-pro";
     public static final String EXTRA_ADD_ACCOUNT = "add_account";
 
@@ -82,9 +82,13 @@ public final class SettingsActivity extends Activity {
     private List<Prefs.Account> accounts;
     private int currentAccIdx = 0;
 
-    // UI Scale live preview state (80% .. 130%, step 5% => 0..10)
+    // UI Scale & Theme live preview state
     private float initialUiScale = 1.0f;
     private float pendingUiScale = 1.0f;
+    private String initialThemeId = "obsidian";
+    private String pendingThemeId = "obsidian";
+    private UiKit.Theme theme;
+    private final List<Button> themeChipBtns = new ArrayList<>();
     private boolean pendingLightStream = false;
     private int pendingCourierMin = 15;
     private boolean manualConnExpanded = false;
@@ -171,7 +175,7 @@ public final class SettingsActivity extends Activity {
     private LinearLayout makeCard(LinearLayout parent, int tabIdx, String title, String keywords) {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackground(UiKit.boxHex(this, "#111622", "#222b3e", 14));
+        card.setBackground(UiKit.boxHex(this, theme.card, theme.border, 14));
         card.setPadding(dp(14), dp(13), dp(14), dp(13));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -180,7 +184,7 @@ public final class SettingsActivity extends Activity {
         if (title != null && !title.isEmpty()) {
             TextView tv = new TextView(this);
             tv.setText(title);
-            tv.setTextColor(Color.parseColor("#93c5fd"));
+            tv.setTextColor(Color.parseColor(theme.accentText));
             tv.setTextSize(sp(13));
             tv.setTypeface(null, Typeface.BOLD);
             tv.setPadding(0, 0, 0, dp(8));
@@ -196,11 +200,11 @@ public final class SettingsActivity extends Activity {
         EditText et = new EditText(this);
         et.setHint(hint);
         et.setText(val);
-        et.setHintTextColor(Color.parseColor("#5d6a82"));
-        et.setTextColor(Color.parseColor("#f1f5f9"));
+        et.setHintTextColor(Color.parseColor(theme.textSub));
+        et.setTextColor(Color.parseColor(theme.text));
         et.setTextSize(sp(13.5f));
         et.setSingleLine(true);
-        et.setBackground(UiKit.boxHex(this, "#161c2a", "#253047", 10));
+        et.setBackground(UiKit.boxHex(this, theme.inputBg, theme.border, 10));
         et.setPadding(dp(12), dp(10), dp(12), dp(10));
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -260,7 +264,7 @@ public final class SettingsActivity extends Activity {
 
         TextView t = new TextView(this);
         t.setText(title);
-        t.setTextColor(Color.parseColor("#f1f5f9"));
+        t.setTextColor(Color.parseColor(theme.text));
         t.setTextSize(sp(13.5f));
         t.setTypeface(null, Typeface.BOLD);
         col.addView(t);
@@ -268,7 +272,7 @@ public final class SettingsActivity extends Activity {
         if (subtitle != null && !subtitle.isEmpty()) {
             TextView s = new TextView(this);
             s.setText(subtitle);
-            s.setTextColor(Color.parseColor("#94a3b8"));
+            s.setTextColor(Color.parseColor(theme.textSub));
             s.setTextSize(sp(11));
             col.addView(s);
         }
@@ -296,6 +300,9 @@ public final class SettingsActivity extends Activity {
         }
         initialUiScale = Prefs.getUiScale(this);
         pendingUiScale = initialUiScale;
+        initialThemeId = Prefs.getThemeId(this);
+        pendingThemeId = initialThemeId;
+        theme = UiKit.theme(this);
         pendingLightStream = Prefs.isLightStream(this);
         pendingCourierMin = Prefs.getCourierMinutes(this);
 
@@ -309,20 +316,20 @@ public final class SettingsActivity extends Activity {
 
         LinearLayout outer = new LinearLayout(this);
         outer.setOrientation(LinearLayout.VERTICAL);
-        outer.setBackgroundColor(Color.parseColor("#080b11"));
+        outer.setBackgroundColor(Color.parseColor(theme.bg));
 
         // --- CLEAN MODERN HEADER ---
         LinearLayout hdr = new LinearLayout(this);
         hdr.setOrientation(LinearLayout.HORIZONTAL);
         hdr.setGravity(Gravity.CENTER_VERTICAL);
-        hdr.setBackgroundColor(Color.parseColor("#0e121c"));
+        hdr.setBackgroundColor(Color.parseColor(theme.surface));
         hdr.setPadding(dp(14), dp(12), dp(14), dp(10));
 
         LinearLayout hdrCol = new LinearLayout(this);
         hdrCol.setOrientation(LinearLayout.VERTICAL);
         TextView title = new TextView(this);
         title.setText("Настройки");
-        title.setTextColor(Color.parseColor("#f1f5f9"));
+        title.setTextColor(Color.parseColor(theme.text));
         title.setTextSize(sp(18));
         title.setTypeface(null, Typeface.BOLD);
         hdrCol.addView(title);
@@ -350,16 +357,16 @@ public final class SettingsActivity extends Activity {
         // --- SEARCH + 5 CLEAN ICON PILL TABS ---
         LinearLayout navWrap = new LinearLayout(this);
         navWrap.setOrientation(LinearLayout.VERTICAL);
-        navWrap.setBackgroundColor(Color.parseColor("#0e121c"));
+        navWrap.setBackgroundColor(Color.parseColor(theme.surface));
         navWrap.setPadding(dp(14), 0, dp(14), dp(10));
 
         searchEt = new EditText(this);
-        searchEt.setHint("🔍 Поиск (масштаб, SMS, курьер, звук, радар...)");
-        searchEt.setHintTextColor(Color.parseColor("#64748b"));
-        searchEt.setTextColor(Color.parseColor("#f1f5f9"));
+        searchEt.setHint("🔍 Поиск (тема, масштаб, SMS, курьер, звук, радар...)");
+        searchEt.setHintTextColor(Color.parseColor(theme.textSub));
+        searchEt.setTextColor(Color.parseColor(theme.text));
         searchEt.setTextSize(sp(12.5f));
         searchEt.setSingleLine(true);
-        searchEt.setBackground(UiKit.boxHex(this, "#151b28", "#232d42", 11));
+        searchEt.setBackground(UiKit.boxHex(this, theme.inputBg, theme.border, 11));
         searchEt.setPadding(dp(12), dp(8), dp(12), dp(8));
         searchEt.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
@@ -836,6 +843,64 @@ public final class SettingsActivity extends Activity {
             courierChipBtns.add(cb);
         }
         behCard.addView(cRow);
+
+        // Theme picker card (5 themes)
+        LinearLayout thCard = makeCard(body, 1, "Тема оформления",
+            "тема цвет палитра тёмная светлая dark light emerald violet amber obsidian theme");
+
+        themeChipBtns.clear();
+        for (UiKit.Theme th : UiKit.ALL_THEMES) {
+            final UiKit.Theme tOpt = th;
+            Button tb = new Button(this);
+            tb.setText("●  " + tOpt.name);
+            tb.setTextColor(Color.parseColor(tOpt.text));
+            tb.setTextSize(sp(12.5f));
+            tb.setTypeface(null, Typeface.BOLD);
+            tb.setAllCaps(false);
+            tb.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+            tb.setPadding(dp(14), 0, dp(14), 0);
+            tb.setTag(tOpt.id);
+            tb.setOnClickListener(v -> {
+                pendingThemeId = tOpt.id;
+                refreshThemeButtons();
+                refreshRestartFooter();
+                scheduleAutoSave();
+            });
+            LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(40));
+            tLp.bottomMargin = dp(6);
+            thCard.addView(tb, tLp);
+            themeChipBtns.add(tb);
+        }
+        refreshThemeButtons();
+    }
+
+    private void refreshThemeButtons() {
+        for (int i = 0; i < UiKit.ALL_THEMES.length && i < themeChipBtns.size(); i++) {
+            UiKit.Theme tOpt = UiKit.ALL_THEMES[i];
+            Button b = themeChipBtns.get(i);
+            boolean sel = tOpt.id.equals(pendingThemeId);
+            b.setText((sel ? "✓  " : "●  ") + tOpt.name);
+            b.setTextColor(Color.parseColor(tOpt.text));
+            b.setBackground(UiKit.boxHex(this, tOpt.surface, sel ? tOpt.accent : tOpt.border, 10));
+        }
+    }
+
+    private void refreshRestartFooter() {
+        if (restartFooter == null) return;
+        boolean scaleChanged = Math.abs(pendingUiScale - initialUiScale) >= 0.01f;
+        boolean themeChanged = !pendingThemeId.equals(initialThemeId);
+        boolean need = scaleChanged || themeChanged;
+        restartFooter.setVisibility(need ? View.VISIBLE : View.GONE);
+        if (need && restartApplyBtn != null) {
+            if (themeChanged && scaleChanged) {
+                restartApplyBtn.setText("↻ Применить тему и масштаб (" + Math.round(pendingUiScale * 100f) + "%)");
+            } else if (themeChanged) {
+                restartApplyBtn.setText("↻ Применить тему «" + UiKit.themeById(pendingThemeId).name + "»");
+            } else {
+                restartApplyBtn.setText("↻ Применить масштаб (" + Math.round(pendingUiScale * 100f) + "%)");
+            }
+        }
     }
 
     private Button chipBtn(String text) {
@@ -882,13 +947,7 @@ public final class SettingsActivity extends Activity {
             lp.height = btnH;
             previewOpenBtn.setLayoutParams(lp);
         }
-        if (restartFooter != null) {
-            boolean needRestart = Math.abs(sc - initialUiScale) >= 0.01f;
-            restartFooter.setVisibility(needRestart ? View.VISIBLE : View.GONE);
-            if (needRestart && restartApplyBtn != null) {
-                restartApplyBtn.setText("↻ Применить масштаб (" + pct + "%)");
-            }
-        }
+        refreshRestartFooter();
     }
 
     private void refreshQualityChips() {
@@ -1280,6 +1339,7 @@ public final class SettingsActivity extends Activity {
         Prefs.Account activeAcc = accounts.get(currentAccIdx);
         Prefs.saveAccounts(this, accounts, activeAcc.id);
         Prefs.setUiScale(this, pendingUiScale);
+        Prefs.setThemeId(this, pendingThemeId);
         Prefs.saveGlobalSettings(
             this,
             swConfirmOpen.isChecked(),

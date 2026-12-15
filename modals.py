@@ -11,7 +11,8 @@ from typing import Any, Callable, Dict, List, Optional
 import customtkinter as ctk
 from PIL import Image, ImageTk
 
-from api import DomruAPI, get_active_account, make_account, save_config
+from api import DomruAPI, get_active_account, load_config, make_account, save_config
+from themes import THEMES, get_theme
 from tray import is_windows_autostart_enabled, set_windows_autostart
 from updater import (
     APP_VERSION,
@@ -22,29 +23,37 @@ from updater import (
     get_local_commit,
 )
 
-C_VOID = "#090b10"
-C_SURFACE = "#0f121a"
-C_CARD = "#161b26"
-C_CARD_HOVER = "#1e2536"
-C_BORDER = "#232a3b"
-C_TRACK = "#131824"
+_ACTIVE_THEME = get_theme(load_config().get("theme", "obsidian"))
+C_VOID = _ACTIVE_THEME["void"]
+C_SURFACE = _ACTIVE_THEME["surface"]
+C_CARD = _ACTIVE_THEME["card"]
+C_CARD_HOVER = _ACTIVE_THEME["card_hover"]
+C_BORDER = _ACTIVE_THEME["border"]
+C_TRACK = _ACTIVE_THEME["track"]
 
-C_TEXT = "#f1f5f9"
-C_TEXT_SUB = "#94a3b8"
-C_TEXT_MUTED = "#5d6a82"
+C_TEXT = _ACTIVE_THEME["text"]
+C_TEXT_SUB = _ACTIVE_THEME["text_sub"]
+C_TEXT_MUTED = _ACTIVE_THEME["text_muted"]
 
-C_ARCHIVE = "#3b82f6"
-C_ARCHIVE_BG = "#112240"
-C_SUCCESS = "#10b981"
-C_SUCCESS_BG = "#0d2b22"
-C_DOOR = "#e11d48"
-C_AMBER = "#f59e0b"
+C_ARCHIVE = _ACTIVE_THEME["accent"]
+C_ARCHIVE_BG = _ACTIVE_THEME["accent_bg"]
+C_SUCCESS = _ACTIVE_THEME["success"]
+C_SUCCESS_BG = _ACTIVE_THEME["success_bg"]
+C_DOOR = _ACTIVE_THEME["door"]
+C_AMBER = _ACTIVE_THEME["amber"]
+THEME_MODE = _ACTIVE_THEME["mode"]
 
 FONT_FAMILY = "Segoe UI"
 
 
+def _hex_to_colorref(h: str) -> int:
+    s = h.lstrip("#")
+    r, g, b = int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)
+    return (b << 16) | (g << 8) | r
+
+
 def apply_windows_dark_chrome(window: tk.Misc) -> None:
-    """Apply seamless dark Windows 11 titlebar and border matching C_VOID."""
+    """Apply seamless Windows 11 titlebar and border matching active theme."""
     if sys.platform != "win32":
         return
     try:
@@ -53,13 +62,13 @@ def apply_windows_dark_chrome(window: tk.Misc) -> None:
         if not hwnd:
             hwnd = window.winfo_id()
         dwmapi = ctypes.windll.dwmapi
-        val_dark = ctypes.c_int(1)
+        val_dark = ctypes.c_int(1 if THEME_MODE == "dark" else 0)
         dwmapi.DwmSetWindowAttribute(hwnd, 20, ctypes.byref(val_dark), ctypes.sizeof(val_dark))
-        caption_color = ctypes.c_int(0x00100B09)
+        caption_color = ctypes.c_int(_hex_to_colorref(C_VOID))
         dwmapi.DwmSetWindowAttribute(hwnd, 35, ctypes.byref(caption_color), ctypes.sizeof(caption_color))
-        text_color = ctypes.c_int(0x00F9F5F1)
+        text_color = ctypes.c_int(_hex_to_colorref(C_TEXT))
         dwmapi.DwmSetWindowAttribute(hwnd, 36, ctypes.byref(text_color), ctypes.sizeof(text_color))
-        border_color = ctypes.c_int(0x003B2A23)
+        border_color = ctypes.c_int(_hex_to_colorref(C_BORDER))
         dwmapi.DwmSetWindowAttribute(hwnd, 34, ctypes.byref(border_color), ctypes.sizeof(border_color))
     except Exception:
         pass
@@ -366,6 +375,9 @@ class SettingsModal(ctk.CTkToplevel):
         self._items: List[Dict[str, Any]] = []
         self._nav_buttons: Dict[str, ctk.CTkButton] = {}
         self._initial_scale = max(0.80, min(1.30, float(cfg.get("ui_scale", 1.0))))
+        self._initial_theme = str(cfg.get("theme") or "obsidian").lower()
+        self._pending_theme = self._initial_theme
+        self._theme_buttons: Dict[str, ctk.CTkButton] = {}
         self._autosave_after_id: Optional[str] = None
         self._has_unsaved = False
         self._suppress_autosave = True
@@ -737,6 +749,51 @@ class SettingsModal(ctk.CTkToplevel):
         self.quality_seg.set("SD" if self._pending_light else "HD")
         self.quality_seg.pack(side="right")
         self._register_item("appearance", "видео качество поток hd sd lightstream чёткость", q_card)
+
+        # Color Theme picker card (5 themes)
+        t_card = self._card()
+        ctk.CTkLabel(
+            t_card, text="Тема оформления", font=(FONT_FAMILY, 13, "bold"), text_color=C_TEXT, anchor="w"
+        ).pack(fill="x", padx=14, pady=(12, 4))
+        ctk.CTkLabel(
+            t_card, text="Выберите цветовую палитру интерфейса (применяется после перезапуска окна)",
+            font=(FONT_FAMILY, 10), text_color=C_TEXT_MUTED, anchor="w",
+        ).pack(fill="x", padx=14, pady=(0, 8))
+
+        t_grid = ctk.CTkFrame(t_card, fg_color="transparent")
+        t_grid.pack(fill="x", padx=14, pady=(0, 12))
+        t_grid.grid_columnconfigure((0, 1, 2), weight=1)
+        for idx, (tid, tinfo) in enumerate(THEMES.items()):
+            r_i, c_i = divmod(idx, 3)
+            btn = ctk.CTkButton(
+                t_grid,
+                text=f"●  {tinfo['name']}",
+                height=36,
+                corner_radius=9,
+                anchor="w",
+                fg_color=tinfo["surface"],
+                hover_color=tinfo["card_hover"],
+                border_width=2 if tid == self._pending_theme else 1,
+                border_color=tinfo["accent"] if tid == self._pending_theme else tinfo["border"],
+                text_color=tinfo["text"],
+                font=(FONT_FAMILY, 11, "bold"),
+                command=lambda k=tid: self._select_theme(k),
+            )
+            btn.grid(row=r_i, column=c_i, sticky="ew", padx=4, pady=4)
+            self._theme_buttons[tid] = btn
+        self._register_item("appearance", "тема цвет палитра тёмная светлая dark light emerald violet amber obsidian theme", t_card)
+
+    def _select_theme(self, theme_id: str) -> None:
+        self._pending_theme = theme_id
+        for tid, btn in self._theme_buttons.items():
+            tinfo = THEMES[tid]
+            sel = (tid == theme_id)
+            btn.configure(
+                border_width=2 if sel else 1,
+                border_color=tinfo["accent"] if sel else tinfo["border"],
+            )
+        self._update_restart_bar_visibility()
+        self._schedule_autosave()
 
     def _on_scale_slider(self, val: float) -> None:
         pct = int(round(val / 5.0) * 5)
@@ -1320,6 +1377,7 @@ class SettingsModal(ctk.CTkToplevel):
         cfg["minimize_to_tray"] = bool(self.sw_tray.get())
         cfg["start_in_tray"] = bool(self.sw_start_tray.get())
         cfg["ui_scale"] = round(float(self._pending_scale), 2)
+        cfg["theme"] = self._pending_theme
         cfg["light_stream"] = (self.quality_seg.get() == "SD")
         cfg["confirm_open"] = bool(self.sw_confirm.get())
         cfg["sound_on_call"] = bool(self.sw_sound.get())
@@ -1471,10 +1529,15 @@ class SettingsModal(ctk.CTkToplevel):
         threading.Thread(target=_worker, daemon=True).start()
 
     def _update_restart_bar_visibility(self) -> None:
-        needs_restart = abs(self._pending_scale - self._initial_scale) >= 0.01
-        if needs_restart:
-            pct = int(round(self._pending_scale * 100))
-            self.restart_bar_lbl.configure(text=f"Масштаб {pct}% сохранён — нажмите, чтобы перезапустить окно")
+        scale_changed = abs(self._pending_scale - self._initial_scale) >= 0.01
+        theme_changed = self._pending_theme != self._initial_theme
+        if scale_changed or theme_changed:
+            parts = []
+            if theme_changed:
+                parts.append(f"тема «{THEMES.get(self._pending_theme, {}).get('name', self._pending_theme)}»")
+            if scale_changed:
+                parts.append(f"масштаб {int(round(self._pending_scale * 100))}%")
+            self.restart_bar_lbl.configure(text=f"Сохранено ({', '.join(parts)}) — перезапустите окно")
             if not self.restart_bar.winfo_ismapped():
                 self.restart_bar.pack(fill="x", side="bottom", before=self.main_body)
                 self.restart_bar_div.pack(fill="x", side="bottom", before=self.main_body)

@@ -4,14 +4,15 @@ import android.app.Activity;
 import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.PorterDuff;
+import android.graphics.SurfaceTexture;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.Gravity;
-import android.view.SurfaceHolder;
-import android.view.SurfaceView;
+import android.view.Surface;
+import android.view.TextureView;
 import android.view.View;
 import android.view.WindowManager;
 import android.widget.Button;
@@ -31,9 +32,11 @@ public final class FullscreenPlayerActivity extends Activity {
 
     private static final int SEEK_MAX = 1000;
 
-    private SurfaceView surfaceView;
+    private TextureView textureView;
+    private Surface videoSurface;
+    private ZoomableVideoHelper zoomHelper;
     private LinearLayout topHud, bottomHud;
-    private TextView statusPill, leftTimeLbl, centerTimeLbl, rightTimeLbl;
+    private TextView statusPill, zoomPill, leftTimeLbl, centerTimeLbl, rightTimeLbl;
     private Button hdBtn, muteBtn, openBtn, speedBtn, liveBtn;
     private Button win1hBtn, win6hBtn, win24hBtn, winAllBtn;
     private SeekBar seekBar;
@@ -100,15 +103,45 @@ public final class FullscreenPlayerActivity extends Activity {
 
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
+        root.setClipChildren(true);
 
-        surfaceView = new SurfaceView(this);
+        textureView = new TextureView(this);
         FrameLayout.LayoutParams svLp = new FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT);
         svLp.gravity = Gravity.CENTER;
-        root.addView(surfaceView, svLp);
+        root.addView(textureView, svLp);
 
-        // Tap anywhere on video to toggle HUD
-        surfaceView.setOnClickListener(v -> toggleHud());
+        zoomPill = new TextView(this);
+        zoomPill.setText("🔍 1.0x • 2× тап сброс");
+        zoomPill.setTextColor(Color.parseColor("#93c5fd"));
+        zoomPill.setTextSize(11);
+        zoomPill.setTypeface(null, Typeface.BOLD);
+        zoomPill.setBackground(box(Color.parseColor("#cc090b10"), Color.parseColor("#3b82f6"), 12));
+        zoomPill.setPadding(dp(10), dp(4), dp(10), dp(4));
+        zoomPill.setVisibility(View.GONE);
+        FrameLayout.LayoutParams zpLp = new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
+        zpLp.gravity = Gravity.TOP | Gravity.END;
+        zpLp.setMargins(0, dp(58), dp(14), 0);
+        root.addView(zoomPill, zpLp);
+
+        // Pinch-to-zoom (1x..5x), pan, double-tap reset, single-tap HUD toggle
+        zoomHelper = new ZoomableVideoHelper(this, textureView, new ZoomableVideoHelper.Listener() {
+            @Override
+            public void onZoomChanged(float scale) {
+                if (scale > 1.05f) {
+                    zoomPill.setText(String.format(Locale.US, "🔍 %.1fx • 2× тап сброс", scale));
+                    zoomPill.setVisibility(View.VISIBLE);
+                } else {
+                    zoomPill.setVisibility(View.GONE);
+                }
+            }
+            @Override
+            public void onSingleTap() {
+                toggleHud();
+            }
+        });
+        textureView.setOnTouchListener(zoomHelper);
 
         // --- TOP HUD ---
         topHud = new LinearLayout(this);
@@ -307,25 +340,32 @@ public final class FullscreenPlayerActivity extends Activity {
         });
         player.setMuted(muted);
 
-        surfaceView.getHolder().addCallback(new SurfaceHolder.Callback() {
+        textureView.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
             @Override
-            public void surfaceCreated(SurfaceHolder holder) {
+            public void onSurfaceTextureAvailable(SurfaceTexture surface, int width, int height) {
                 surfaceReady = true;
-                player.setSurface(holder.getSurface());
+                videoSurface = new Surface(surface);
+                player.setSurface(videoSurface);
                 startStream();
             }
 
             @Override
-            public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
-                player.setSurface(holder.getSurface());
-            }
+            public void onSurfaceTextureSizeChanged(SurfaceTexture surface, int width, int height) {}
 
             @Override
-            public void surfaceDestroyed(SurfaceHolder holder) {
+            public boolean onSurfaceTextureDestroyed(SurfaceTexture surface) {
                 surfaceReady = false;
                 player.stop();
                 player.setSurface(null);
+                if (videoSurface != null) {
+                    videoSurface.release();
+                    videoSurface = null;
+                }
+                return true;
             }
+
+            @Override
+            public void onSurfaceTextureUpdated(SurfaceTexture surface) {}
         });
 
         refreshQuotaAsync();
@@ -422,7 +462,7 @@ public final class FullscreenPlayerActivity extends Activity {
 
     private void fitSurfaceAspect(int videoW, int videoH) {
         if (videoW <= 0 || videoH <= 0) return;
-        View parent = (View) surfaceView.getParent();
+        View parent = (View) textureView.getParent();
         if (parent == null || parent.getWidth() <= 0 || parent.getHeight() <= 0) return;
         int pw = parent.getWidth();
         int ph = parent.getHeight();
@@ -438,7 +478,7 @@ public final class FullscreenPlayerActivity extends Activity {
         }
         FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(targetW, targetH);
         lp.gravity = Gravity.CENTER;
-        surfaceView.setLayoutParams(lp);
+        textureView.setLayoutParams(lp);
     }
 
     private void toggleHud() {

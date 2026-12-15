@@ -6,13 +6,14 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
-APP_VERSION = "1.9.0"
+APP_VERSION = "2.0.0"
 GITHUB_REPO = "Ilysha44/domru-intercom-pro"
 GITHUB_BRANCH = "main"
 GITHUB_REPO_URL = f"https://github.com/{GITHUB_REPO}"
 
 UPDATABLE_FILES = [
     "api.py",
+    "themes.py",
     "icons.py",
     "modals.py",
     "sip_client.py",

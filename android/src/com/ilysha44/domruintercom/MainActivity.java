@@ -9,6 +9,7 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
+import android.graphics.SurfaceTexture;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
@@ -19,8 +20,8 @@ import android.os.Looper;
 import android.os.PowerManager;
 import android.provider.Settings;
 import android.view.Gravity;
-import android.view.SurfaceHolder;
-import android.view.SurfaceView;
+import android.view.Surface;
+import android.view.TextureView;
 import android.view.View;
 import android.widget.Button;
 import android.widget.FrameLayout;
@@ -45,8 +46,10 @@ public final class MainActivity extends Activity {
     private static final int REQ_FULLSCREEN = 44;
     private static boolean checkedUpdatesThisLaunch = false;
 
-    private TextView titleLbl, sipBadge, streamBadge, evHdr, updateBanner, proxBanner;
-    private SurfaceView surfaceView;
+    private TextView titleLbl, sipBadge, streamBadge, zoomBadge, evHdr, updateBanner, proxBanner;
+    private TextureView textureView;
+    private Surface videoSurface;
+    private ZoomableVideoHelper zoomHelper;
     private Button openBtn, courierBtn, muteBtn, hdBtn, liveBtn, fsBtn;
     private LinearLayout eventsBox, titleCol;
 
@@ -58,6 +61,8 @@ public final class MainActivity extends Activity {
     private String lastAccountId = "";
     private String pendingUpdateUrl = "";
     private float appliedUiScale = 1.0f;
+    private String appliedThemeId = "obsidian";
+    private UiKit.Theme theme;
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     private final BroadcastReceiver sipReceiver = new BroadcastReceiver() {
@@ -98,29 +103,31 @@ public final class MainActivity extends Activity {
         InAppUpdater.cleanupStaleSessions(this);
 
         appliedUiScale = Prefs.getUiScale(this);
+        appliedThemeId = Prefs.getThemeId(this);
+        theme = UiKit.theme(this);
         lightStream = Prefs.isLightStream(this);
         lastAccountId = Prefs.getActiveAccount(this).id;
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(Color.parseColor("#080b11"));
+        root.setBackgroundColor(Color.parseColor(theme.bg));
 
         // Header
         LinearLayout hdr = new LinearLayout(this);
         hdr.setOrientation(LinearLayout.HORIZONTAL);
-        hdr.setBackgroundColor(Color.parseColor("#0e121c"));
+        hdr.setBackgroundColor(Color.parseColor(theme.surface));
         hdr.setPadding(dp(12), dp(10), dp(12), dp(10));
         hdr.setGravity(Gravity.CENTER_VERTICAL);
 
         titleCol = new LinearLayout(this);
         titleCol.setOrientation(LinearLayout.VERTICAL);
-        titleCol.setBackground(UiKit.boxHex(this, "#141a27", "#232d42", 11));
+        titleCol.setBackground(UiKit.boxHex(this, theme.inputBg, theme.border, 11));
         titleCol.setPadding(dp(11), dp(7), dp(11), dp(7));
         titleCol.setOnClickListener(v -> showAccountSwitcher());
 
         titleLbl = new TextView(this);
         titleLbl.setText(Prefs.getLabel(this) + " ▾");
-        titleLbl.setTextColor(Color.parseColor("#f1f5f9"));
+        titleLbl.setTextColor(Color.parseColor(theme.text));
         titleLbl.setTextSize(sp(15));
         titleLbl.setTypeface(null, Typeface.BOLD);
         titleLbl.setSingleLine(true);
@@ -139,11 +146,11 @@ public final class MainActivity extends Activity {
 
         Button settingsBtn = new Button(this);
         settingsBtn.setText("⚙ Настройки");
-        settingsBtn.setTextColor(Color.parseColor("#f1f5f9"));
+        settingsBtn.setTextColor(Color.parseColor(theme.text));
         settingsBtn.setTextSize(sp(12));
         settingsBtn.setTypeface(null, Typeface.BOLD);
         settingsBtn.setAllCaps(false);
-        settingsBtn.setBackground(box(Color.parseColor("#161c2a"), Color.parseColor("#253047"), 10));
+        settingsBtn.setBackground(UiKit.boxHex(this, theme.inputBg, theme.border, 10));
         settingsBtn.setPadding(dp(12), 0, dp(12), 0);
         settingsBtn.setOnClickListener(v -> startActivity(new Intent(this, SettingsActivity.class)));
         hdr.addView(settingsBtn, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(40)));
@@ -201,16 +208,18 @@ public final class MainActivity extends Activity {
         root.addView(proxBanner, new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        // Embedded Hardware Video Player (16:9 SurfaceView + Live/Archive badge + Fullscreen button)
+        // Embedded Hardware Video Player (16:9 Zoomable TextureView + Live/Archive badge + Fullscreen button)
         int screenW = getResources().getDisplayMetrics().widthPixels;
         int playerH = Math.round((screenW - dp(24)) * 9f / 16f);
         FrameLayout playerWrap = new FrameLayout(this);
         playerWrap.setBackgroundColor(Color.parseColor("#050608"));
+        playerWrap.setClipChildren(true);
+        playerWrap.setClipToPadding(true);
         LinearLayout.LayoutParams wrapLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, playerH);
         wrapLp.setMargins(dp(12), dp(10), dp(12), dp(8));
 
-        surfaceView = new SurfaceView(this);
-        playerWrap.addView(surfaceView, new FrameLayout.LayoutParams(
+        textureView = new TextureView(this);
+        playerWrap.addView(textureView, new FrameLayout.LayoutParams(
             FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
         streamBadge = new TextView(this);
@@ -225,6 +234,34 @@ public final class MainActivity extends Activity {
         sbLp.gravity = Gravity.TOP | Gravity.START;
         sbLp.setMargins(dp(10), dp(10), 0, 0);
         playerWrap.addView(streamBadge, sbLp);
+
+        zoomBadge = new TextView(this);
+        zoomBadge.setText("🔍 1.0x • 2× тап сброс");
+        zoomBadge.setTextColor(Color.parseColor("#93c5fd"));
+        zoomBadge.setTextSize(sp(10.5f));
+        zoomBadge.setTypeface(null, Typeface.BOLD);
+        zoomBadge.setBackground(box(Color.parseColor("#cc0f121a"), Color.parseColor("#3b82f6"), 12));
+        zoomBadge.setPadding(dp(9), dp(4), dp(9), dp(4));
+        zoomBadge.setVisibility(View.GONE);
+        FrameLayout.LayoutParams zbLp = new FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.WRAP_CONTENT, FrameLayout.LayoutParams.WRAP_CONTENT);
+        zbLp.gravity = Gravity.TOP | Gravity.END;
+        zbLp.setMargins(0, dp(10), dp(10), 0);
+        playerWrap.addView(zoomBadge, zbLp);
+
+        zoomHelper = new ZoomableVideoHelper(this, textureView, new ZoomableVideoHelper.Listener() {
+            @Override
+            public void onZoomChanged(float scale) {
+                if (scale > 1.05f) {
+                    zoomBadge.setText(String.format(Locale.US, "🔍 %.1fx • 2× тап", scale));
+                    zoomBadge.setVisibility(View.VISIBLE);
+                } else {
+                    zoomBadge.setVisibility(View.GONE);
+                }
+            }
+            @Override public void onSingleTap() {}
+        });
+        textureView.setOnTouchListener(zoomHelper);
 
         fsBtn = new Button(this);
         fsBtn.setText("⛶ Архив / Экран");
@@ -327,25 +364,32 @@ public final class MainActivity extends Activity {
             public void onVideoSize(int width, int height) {}
         });
 
-        surfaceView.getHolder().addCallback(new SurfaceHolder.Callback() {
+        textureView.setSurfaceTextureListener(new TextureView.SurfaceTextureListener() {
             @Override
-            public void surfaceCreated(SurfaceHolder holder) {
+            public void onSurfaceTextureAvailable(SurfaceTexture surface, int width, int height) {
                 surfaceReady = true;
-                player.setSurface(holder.getSurface());
+                videoSurface = new Surface(surface);
+                player.setSurface(videoSurface);
                 if (Prefs.isConfigured(MainActivity.this)) startStream(activeArchiveTs);
             }
 
             @Override
-            public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
-                player.setSurface(holder.getSurface());
-            }
+            public void onSurfaceTextureSizeChanged(SurfaceTexture surface, int width, int height) {}
 
             @Override
-            public void surfaceDestroyed(SurfaceHolder holder) {
+            public boolean onSurfaceTextureDestroyed(SurfaceTexture surface) {
                 surfaceReady = false;
                 player.stop();
                 player.setSurface(null);
+                if (videoSurface != null) {
+                    videoSurface.release();
+                    videoSurface = null;
+                }
+                return true;
             }
+
+            @Override
+            public void onSurfaceTextureUpdated(SurfaceTexture surface) {}
         });
 
         requestPermissionsIfNeeded();
@@ -354,12 +398,12 @@ public final class MainActivity extends Activity {
     private Button smallBtn(String text) {
         Button b = new Button(this);
         b.setText(text);
-        b.setTextColor(Color.parseColor("#f1f5f9"));
+        b.setTextColor(Color.parseColor(theme.text));
         b.setTextSize(sp(11));
         b.setTypeface(null, Typeface.BOLD);
         b.setAllCaps(false);
         b.setPadding(dp(4), 0, dp(4), 0);
-        b.setBackground(box(Color.parseColor("#161b26"), Color.parseColor("#232a3b"), 9));
+        b.setBackground(UiKit.boxHex(this, theme.inputBg, theme.border, 9));
         return b;
     }
 
@@ -441,7 +485,8 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
-        if (Math.abs(Prefs.getUiScale(this) - appliedUiScale) > 0.01f) {
+        if (Math.abs(Prefs.getUiScale(this) - appliedUiScale) > 0.01f
+                || !Prefs.getThemeId(this).equals(appliedThemeId)) {
             recreate();
             return;
         }
@@ -673,7 +718,7 @@ public final class MainActivity extends Activity {
                     boolean inArchive = (nowSec - ev.timestamp) <= Math.max(300L, quotaSec - 60L);
                     LinearLayout card = new LinearLayout(this);
                     card.setOrientation(LinearLayout.HORIZONTAL);
-                    card.setBackground(box(Color.parseColor("#161b26"), Color.parseColor("#232a3b"), 10));
+                    card.setBackground(UiKit.boxHex(this, theme.card, theme.border, 10));
                     card.setPadding(dp(12), dp(10), dp(12), dp(10));
                     card.setGravity(Gravity.CENTER_VERTICAL);
                     LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
@@ -691,7 +736,7 @@ public final class MainActivity extends Activity {
 
                     TextView tsLbl = new TextView(this);
                     tsLbl.setText(fmt.format(new Date(ev.timestamp * 1000L)));
-                    tsLbl.setTextColor(Color.parseColor("#f1f5f9"));
+                    tsLbl.setTextColor(Color.parseColor(theme.text));
                     tsLbl.setTextSize(sp(13));
                     tsLbl.setTypeface(null, Typeface.BOLD);
                     tsLbl.setPadding(dp(10), 0, 0, 0);

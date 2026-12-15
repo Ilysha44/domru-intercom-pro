@@ -22,6 +22,53 @@ import java.util.List;
  * and a modern dark account switcher modal.
  */
 public final class UiKit {
+    public static final class Theme {
+        public final String id, name;
+        public final String bg, surface, card, inputBg, border;
+        public final String text, textSub, accent, accentBg, accentText, door;
+        public final boolean isLight;
+
+        public Theme(
+            String id, String name, boolean isLight,
+            String bg, String surface, String card, String inputBg, String border,
+            String text, String textSub, String accent, String accentBg, String accentText, String door
+        ) {
+            this.id = id; this.name = name; this.isLight = isLight;
+            this.bg = bg; this.surface = surface; this.card = card; this.inputBg = inputBg; this.border = border;
+            this.text = text; this.textSub = textSub; this.accent = accent; this.accentBg = accentBg;
+            this.accentText = accentText; this.door = door;
+        }
+    }
+
+    public static final Theme[] ALL_THEMES = {
+        new Theme("obsidian", "Obsidian Dark", false,
+            "#080b11", "#0e121c", "#111622", "#161c2a", "#232d42",
+            "#f1f5f9", "#94a3b8", "#3b82f6", "#112240", "#93c5fd", "#e11d48"),
+        new Theme("midnight", "Midnight Emerald", false,
+            "#070c0b", "#0d1513", "#101c19", "#142320", "#203631",
+            "#ecfdf5", "#86b5a9", "#10b981", "#0b2b21", "#6ee7b7", "#e11d48"),
+        new Theme("cyber", "Cyber Violet", false,
+            "#0b0814", "#120e21", "#17122a", "#1d1636", "#302652",
+            "#f5f3ff", "#a79ec7", "#8b5cf6", "#24164a", "#c4b5fd", "#ec4899"),
+        new Theme("amber", "Carbon Amber", false,
+            "#0d0b09", "#161310", "#1c1813", "#231d17", "#362d24",
+            "#fef3c7", "#b8a68e", "#f59e0b", "#332208", "#fcd34d", "#dc2626"),
+        new Theme("light", "Arctic Light", true,
+            "#eef2f7", "#ffffff", "#ffffff", "#f1f5f9", "#cbd5e1",
+            "#0f172a", "#475569", "#2563eb", "#dbeafe", "#1d4ed8", "#e11d48")
+    };
+
+    public static Theme themeById(String id) {
+        if (id != null) {
+            for (Theme t : ALL_THEMES) if (t.id.equalsIgnoreCase(id)) return t;
+        }
+        return ALL_THEMES[0];
+    }
+
+    public static Theme theme(Context ctx) {
+        return themeById(Prefs.getThemeId(ctx));
+    }
+
     public static float scale(Context ctx) {
         return Prefs.getUiScale(ctx);
     }
@@ -57,12 +104,13 @@ public final class UiKit {
     }
 
     public static void styleChip(Context ctx, Button b, boolean active) {
+        Theme t = theme(ctx);
         if (active) {
-            b.setTextColor(Color.parseColor("#93c5fd"));
-            b.setBackground(boxHex(ctx, "#112240", "#3b82f6", 10));
+            b.setTextColor(Color.parseColor(t.accentText));
+            b.setBackground(boxHex(ctx, t.accentBg, t.accent, 10));
         } else {
-            b.setTextColor(Color.parseColor("#94a3b8"));
-            b.setBackground(boxHex(ctx, "#141926", "#232a3b", 10));
+            b.setTextColor(Color.parseColor(t.textSub));
+            b.setBackground(boxHex(ctx, t.inputBg, t.border, 10));
         }
     }
 

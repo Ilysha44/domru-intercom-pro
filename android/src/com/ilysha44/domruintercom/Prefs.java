@@ -228,6 +228,14 @@ public final class Prefs {
         sp(ctx).edit().putFloat("ui_scale", clamped).apply();
     }
 
+    public static String getThemeId(Context ctx) {
+        return sp(ctx).getString("ui_theme", "obsidian");
+    }
+
+    public static void setThemeId(Context ctx, String themeId) {
+        sp(ctx).edit().putString("ui_theme", themeId != null ? themeId : "obsidian").apply();
+    }
+
     public static void setLightStream(Context ctx, boolean v) { sp(ctx).edit().putBoolean("light_stream", v).apply(); }
     public static void setCourierUntil(Context ctx, long epochMs) { sp(ctx).edit().putLong("courier_until", epochMs).apply(); }
 

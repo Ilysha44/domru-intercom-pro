@@ -45,6 +45,7 @@ from modals import (
     C_TRACK,
     C_VOID,
     FONT_FAMILY,
+    THEME_MODE,
     HoverTooltip,
     SettingsModal,
     ShortcutsModal,
@@ -574,6 +575,177 @@ class ArchiveTimeline(tk.Canvas):
             self.create_line(self._hover_x, track_y0 - 3, self._hover_x, track_y1 + 3, fill="#e2e8f0", width=1, dash=(2, 2))
 
 
+class ZoomMinimapOverlay:
+    """Floating dark HUD overlay with live camera minimap (drag to pan) and zoom slider (1x-5x)."""
+
+    MAP_W = 196
+    MAP_H = 110
+
+    def __init__(
+        self,
+        root: ctk.CTk,
+        anchor_widget: tk.Misc,
+        on_zoom_change: Callable[[float], None],
+        on_pan_change: Callable[[float, float], None],
+        on_reset: Callable[[], None],
+    ):
+        self.root = root
+        self.anchor = anchor_widget
+        self._on_zoom = on_zoom_change
+        self._on_pan = on_pan_change
+        self._on_reset = on_reset
+
+        self._win: Optional[tk.Toplevel] = None
+        self._canvas: Optional[tk.Canvas] = None
+        self._slider: Optional[ctk.CTkSlider] = None
+        self._badge: Optional[ctk.CTkLabel] = None
+        self._photo_ref: Optional[ImageTk.PhotoImage] = None
+        self._visible = False
+        self._zoom = 1.0
+        self._pan_x = 0.5
+        self._pan_y = 0.5
+        self._suppress_slider = False
+
+    def _ensure_window(self) -> None:
+        if self._win is not None and self._win.winfo_exists():
+            return
+        w = tk.Toplevel(self.root)
+        w.withdraw()
+        w.overrideredirect(True)
+        w.transient(self.root)
+        w.configure(bg=C_BORDER)
+
+        inner = ctk.CTkFrame(w, fg_color=C_SURFACE, corner_radius=10, border_width=1, border_color=C_ARCHIVE)
+        inner.pack(fill="both", expand=True, padx=1, pady=1)
+
+        hdr = ctk.CTkFrame(inner, fg_color="transparent")
+        hdr.pack(fill="x", padx=8, pady=(6, 4))
+        ctk.CTkLabel(hdr, text="🔍 Зум и область", font=(FONT_FAMILY, 10, "bold"), text_color=C_TEXT_SUB).pack(side="left")
+        self._badge = ctk.CTkLabel(
+            hdr, text="1.0x", fg_color=C_ARCHIVE_BG, text_color="#93c5fd",
+            corner_radius=6, font=("Consolas", 10, "bold"), padx=6, pady=1,
+        )
+        self._badge.pack(side="right")
+
+        self._canvas = tk.Canvas(
+            inner, width=self.MAP_W, height=self.MAP_H, bg="#050608",
+            highlightthickness=1, highlightbackground=C_BORDER, cursor="fleur",
+        )
+        self._canvas.pack(padx=8, pady=(0, 6))
+        self._canvas.bind("<ButtonPress-1>", self._on_map_drag)
+        self._canvas.bind("<B1-Motion>", self._on_map_drag)
+        self._canvas.bind("<Double-Button-1>", lambda _e: self._on_reset())
+
+        ctrl = ctk.CTkFrame(inner, fg_color="transparent")
+        ctrl.pack(fill="x", padx=8, pady=(0, 8))
+
+        self._slider = ctk.CTkSlider(
+            ctrl, from_=1.0, to=5.0, number_of_steps=16, height=14,
+            fg_color="#252d40", progress_color=C_ARCHIVE, button_color="#93c5fd",
+            button_hover_color="#ffffff", command=self._handle_slider,
+        )
+        self._slider.set(1.0)
+        self._slider.pack(side="left", fill="x", expand=True, padx=(0, 6))
+
+        ctk.CTkButton(
+            ctrl, text="1:1", width=36, height=24, corner_radius=6,
+            fg_color=C_CARD, hover_color=C_CARD_HOVER, border_width=1, border_color=C_BORDER,
+            text_color=C_TEXT, font=(FONT_FAMILY, 10, "bold"), command=self._on_reset,
+        ).pack(side="right")
+
+        self._win = w
+
+    def _handle_slider(self, val: float) -> None:
+        if self._suppress_slider:
+            return
+        self._on_zoom(round(val * 4.0) / 4.0)
+
+    def _on_map_drag(self, event) -> None:
+        px = max(0.0, min(1.0, event.x / float(self.MAP_W)))
+        py = max(0.0, min(1.0, event.y / float(self.MAP_H)))
+        self._pan_x = px
+        self._pan_y = py
+        self._redraw_viewport_rect()
+        self._on_pan(px, py)
+
+    def set_snapshot_image(self, pil_img: Image.Image) -> None:
+        self._ensure_window()
+        if not self._canvas:
+            return
+        try:
+            thumb = ImageOps.fit(pil_img.convert("RGB"), (self.MAP_W, self.MAP_H), Image.Resampling.BILINEAR)
+            self._photo_ref = ImageTk.PhotoImage(thumb)
+            self._canvas.delete("bg_img")
+            self._canvas.create_image(0, 0, anchor="nw", image=self._photo_ref, tags="bg_img")
+            self._canvas.tag_lower("bg_img")
+            self._redraw_viewport_rect()
+        except Exception:
+            pass
+
+    def _redraw_viewport_rect(self) -> None:
+        if not self._canvas:
+            return
+        self._canvas.delete("vp")
+        rw = self.MAP_W / max(1.0, self._zoom)
+        rh = self.MAP_H / max(1.0, self._zoom)
+        cx = max(rw / 2.0, min(self.MAP_W - rw / 2.0, self._pan_x * self.MAP_W))
+        cy = max(rh / 2.0, min(self.MAP_H - rh / 2.0, self._pan_y * self.MAP_H))
+        x1, y1, x2, y2 = cx - rw / 2.0, cy - rh / 2.0, cx + rw / 2.0, cy + rh / 2.0
+        self._canvas.create_rectangle(x1, y1, x2, y2, outline=C_ARCHIVE, width=2, tags="vp")
+        self._canvas.create_oval(cx - 2, cy - 2, cx + 2, cy + 2, fill="#93c5fd", outline="", tags="vp")
+
+    def show_state(self, zoom: float, pan_x: float, pan_y: float) -> None:
+        self._zoom = max(1.0, min(5.0, zoom))
+        self._pan_x = max(0.0, min(1.0, pan_x))
+        self._pan_y = max(0.0, min(1.0, pan_y))
+        if self._zoom <= 1.01:
+            self.hide()
+            return
+        self._ensure_window()
+        self._suppress_slider = True
+        if self._slider:
+            self._slider.set(self._zoom)
+        self._suppress_slider = False
+        if self._badge:
+            self._badge.configure(text=f"{self._zoom:.2g}x")
+        self._redraw_viewport_rect()
+        self._visible = True
+        self.reposition()
+        if self._win:
+            self._win.deiconify()
+            self._win.lift()
+
+    def reposition(self) -> None:
+        if not self._visible or not self._win or not self._win.winfo_exists():
+            return
+        try:
+            if not self.anchor.winfo_ismapped():
+                self._win.withdraw()
+                return
+            self._win.update_idletasks()
+            ow = self._win.winfo_reqwidth() or 216
+            oh = self._win.winfo_reqheight() or 182
+            ax = self.anchor.winfo_rootx()
+            ay = self.anchor.winfo_rooty()
+            aw = self.anchor.winfo_width()
+            ah = self.anchor.winfo_height()
+            if aw < 100 or ah < 100:
+                return
+            x = ax + aw - ow - 14
+            y = ay + ah - oh - 14
+            self._win.geometry(f"+{int(x)}+{int(y)}")
+        except Exception:
+            pass
+
+    def hide(self) -> None:
+        self._visible = False
+        if self._win and self._win.winfo_exists():
+            try:
+                self._win.withdraw()
+            except Exception:
+                pass
+
+
 class IntercomProApp:
     def __init__(self, root: ctk.CTk, start_in_tray: bool = False):
         self.root = root
@@ -611,6 +783,9 @@ class IntercomProApp:
         self.archive_ts = int(time.time())
         self.archive_speed = 1.0
         self.video_zoom = 1.0
+        self.zoom_pan_x = 0.5
+        self.zoom_pan_y = 0.5
+        self._last_zoom_snap_ts = 0.0
         self.light_stream = bool(self.cfg.get("light_stream", False))
         self.is_muted = False
         self.volume = int(self.cfg.get("default_volume", 85))
@@ -681,10 +856,25 @@ class IntercomProApp:
             "--network-caching=320", "--rtsp-tcp", "--quiet", "--no-video-title-show"
         )
         self.player = self.vlc_instance.media_player_new()
+        try:
+            self.player.video_set_mouse_input(False)
+            self.player.video_set_key_input(False)
+        except Exception:
+            pass
 
         # Build UI & Hotkeys
         self._build_ui()
+        self.zoom_overlay = ZoomMinimapOverlay(
+            self.root,
+            self.video_surface,
+            on_zoom_change=self.set_video_zoom,
+            on_pan_change=self._set_zoom_pan,
+            on_reset=self.reset_video_zoom,
+        )
         self._bind_hotkeys()
+        self.root.bind_all("<Control-MouseWheel>", self._on_ctrl_wheel_zoom)
+        self.root.bind("<Configure>", lambda _e: self.zoom_overlay.reposition())
+        self.root.bind("<Unmap>", lambda _e: self.zoom_overlay.hide())
 
         self.root.update_idletasks()
         self.player.set_hwnd(self.video_surface.winfo_id())
@@ -713,9 +903,7 @@ class IntercomProApp:
         if not is_config_ready(self.cfg):
             self._set_status_pill("error", "ТРЕБУЕТСЯ НАСТРОЙКА")
             if not start_in_tray:
-                self.root.deiconify()
-                self._apply_native_window_chrome()
-            self.root.after(200, self.open_settings)
+                self.root.after(20, lambda: self._reveal_main_window_on_start(open_cfg=True))
         else:
             self._refresh_account_switcher_ui()
             threading.Thread(target=self._bootstrap_active_account, daemon=True).start()
@@ -723,11 +911,29 @@ class IntercomProApp:
             if start_in_tray:
                 self.minimize_to_tray(silent=True)
             else:
-                self._apply_view_mode_layout()
-                self.root.update_idletasks()
-                self.root.deiconify()
-                self._apply_native_window_chrome()
-                self.switch_to_live()
+                self.root.after(20, lambda: self._reveal_main_window_on_start(open_cfg=False))
+
+    def _reveal_main_window_on_start(self, open_cfg: bool = False) -> None:
+        """Reliably show and focus window inside mainloop so Windows never leaves it hidden."""
+        self._apply_view_mode_layout()
+        self.root.update_idletasks()
+        self.root.deiconify()
+        try:
+            self.root.state("normal")
+        except Exception:
+            pass
+        self.root.lift()
+        self.root.focus_force()
+        try:
+            self.root.attributes("-topmost", True)
+            self.root.after(150, lambda: self.root.attributes("-topmost", self.is_topmost))
+        except Exception:
+            pass
+        self._apply_native_window_chrome()
+        if open_cfg:
+            self.root.after(180, self.open_settings)
+        else:
+            self.switch_to_live()
 
     @property
     def api(self) -> DomruAPI:
@@ -2454,15 +2660,60 @@ class IntercomProApp:
         else:
             self.show_toast(f"Скорость {lbl} применится при просмотре архива", accent=C_ARCHIVE)
 
-    def cycle_video_zoom(self) -> None:
-        levels = [1.0, 1.5, 2.0]
-        idx = (levels.index(self.video_zoom) + 1) % len(levels) if self.video_zoom in levels else 0
-        self.video_zoom = levels[idx]
+    def _on_ctrl_wheel_zoom(self, event) -> None:
+        if self.is_sleeping or self.view_mode == "grid":
+            return
+        delta = 0.25 if getattr(event, "delta", 0) > 0 else -0.25
+        self.set_video_zoom(self.video_zoom + delta)
+
+    def set_video_zoom(self, level: float) -> None:
+        self.video_zoom = max(1.0, min(5.0, round(level * 4.0) / 4.0))
+        if self.video_zoom <= 1.01:
+            self.video_zoom = 1.0
+            self.zoom_pan_x = 0.5
+            self.zoom_pan_y = 0.5
         self._apply_video_zoom()
 
-    def _apply_video_zoom(self) -> None:
-        lbl = f"{self.video_zoom:g}x"
-        active = self.video_zoom > 1.0
+    def _set_zoom_pan(self, px: float, py: float) -> None:
+        self.zoom_pan_x = max(0.0, min(1.0, px))
+        self.zoom_pan_y = max(0.0, min(1.0, py))
+        self._apply_video_zoom(refresh_minimap=False)
+
+    def reset_video_zoom(self) -> None:
+        self.set_video_zoom(1.0)
+
+    def cycle_video_zoom(self) -> None:
+        levels = [1.0, 1.5, 2.5, 4.0]
+        next_lvl = 1.0
+        for lv in levels:
+            if lv > self.video_zoom + 0.05:
+                next_lvl = lv
+                break
+        self.set_video_zoom(next_lvl)
+
+    def _refresh_zoom_minimap_snapshot(self) -> None:
+        now = time.time()
+        if now - self._last_zoom_snap_ts < 1.5:
+            return
+        self._last_zoom_snap_ts = now
+        tmp_snap = os.path.join(self.thumb_cache_dir, "_zoom_minimap.png")
+
+        def _worker():
+            try:
+                ok = self.player.video_take_snapshot(0, tmp_snap, 320, 180)
+                if ok == 0 and os.path.exists(tmp_snap):
+                    img = Image.open(tmp_snap)
+                    img.load()
+                    if self.running:
+                        self.root.after(0, lambda im=img: self.zoom_overlay.set_snapshot_image(im))
+            except Exception:
+                pass
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _apply_video_zoom(self, refresh_minimap: bool = True) -> None:
+        lbl = f"{self.video_zoom:.2g}x"
+        active = self.video_zoom > 1.01
         self.vzoom_btn.configure(
             text=lbl,
             fg_color=C_ARCHIVE_BG if active else C_CARD,
@@ -2473,15 +2724,23 @@ class IntercomProApp:
         try:
             if not active:
                 self.player.video_set_crop_geometry(None)
+                if hasattr(self, "zoom_overlay"):
+                    self.zoom_overlay.hide()
             else:
                 w, h = self.player.video_get_size(0)
                 if not w or not h:
                     w, h = 1920, 1080
                 cw = max(160, int(w / self.video_zoom))
                 ch = max(90, int(h / self.video_zoom))
-                cx = (w - cw) // 2
-                cy = (h - ch) // 2
+                max_x = max(0, w - cw)
+                max_y = max(0, h - ch)
+                cx = max(0, min(max_x, int(round(self.zoom_pan_x * w - cw / 2.0))))
+                cy = max(0, min(max_y, int(round(self.zoom_pan_y * h - ch / 2.0))))
                 self.player.video_set_crop_geometry(f"{cw}x{ch}+{cx}+{cy}")
+                if hasattr(self, "zoom_overlay"):
+                    self.zoom_overlay.show_state(self.video_zoom, self.zoom_pan_x, self.zoom_pan_y)
+                    if refresh_minimap:
+                        self._refresh_zoom_minimap_snapshot()
         except Exception:
             pass
 
@@ -2766,6 +3025,8 @@ class IntercomProApp:
 
     def minimize_to_tray(self, silent: bool = False) -> None:
         self.timeline.hide_preview()
+        if hasattr(self, "zoom_overlay"):
+            self.zoom_overlay.hide()
         self.is_sleeping = True
         try:
             self.player.stop()
@@ -3032,6 +3293,8 @@ class IntercomProApp:
         self.running = False
         self._stop_sip_listeners()
         self.timeline.hide_preview()
+        if hasattr(self, "zoom_overlay"):
+            self.zoom_overlay.hide()
         self._clear_extra_tiles()
         try:
             if self.instance_guard:
@@ -3101,7 +3364,7 @@ def main() -> None:
     ui_scale = max(0.80, min(1.30, float(pre_cfg.get("ui_scale", 1.0))))
     start_in_tray = bool(pre_cfg.get("start_in_tray", False)) or ("--tray" in sys.argv)
 
-    ctk.set_appearance_mode("dark")
+    ctk.set_appearance_mode(THEME_MODE)
     ctk.set_default_color_theme("dark-blue")
     ctk.set_widget_scaling(ui_scale)
     root = ctk.CTk()

@@ -62,7 +62,7 @@ jobs:
       - name: Package clean source archive
         run: |
           zip -r "domru-intercom-pro-${GITHUB_REF_NAME}-source.zip" \
-            api.py domru.py icons.py modals.py sip_client.py tray.py updater.py \
+            api.py domru.py icons.py modals.py sip_client.py themes.py tray.py updater.py \
             config.example.json requirements.txt start.bat README.md LICENSE android/ \
             -x "android/*.apk" "android/*.idsig"
 

@@ -47,6 +47,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "minimize_to_tray": True,
     "start_in_tray": False,
     "ui_scale": 1.0,
+    "theme": "obsidian",
     "poll_interval_sec": 5,
     "sound_on_call": True,
     "toast_on_call": True,
