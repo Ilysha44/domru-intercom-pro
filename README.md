@@ -5,12 +5,12 @@
 **Быстрый, лёгкий и современный клиент для умного домофона Дом.ру / ЭР-Телеком (`myhome.proptech.ru`) для Windows 10/11 и Android.**
 
 [![Release](https://img.shields.io/github/v/release/Ilysha44/domru-intercom-pro?style=for-the-badge&color=3b82f6&label=Release)](https://github.com/Ilysha44/domru-intercom-pro/releases/latest)
+[![Windows EXE](https://img.shields.io/badge/Windows_EXE-Standalone-0284c7?style=for-the-badge&logo=windows11&logoColor=white)](https://github.com/Ilysha44/domru-intercom-pro/releases/latest/download/DomruIntercomPro-Windows.exe)
 [![Android APK](https://img.shields.io/badge/Android_APK-~119_KB-10b981?style=for-the-badge&logo=android&logoColor=white)](https://github.com/Ilysha44/domru-intercom-pro/releases/latest/download/DomruIntercomPro.apk)
-[![Windows](https://img.shields.io/badge/Windows_10%2F11-Python_3.10+-0284c7?style=for-the-badge&logo=windows11&logoColor=white)](#windows-desktop)
 [![SIP Latency](https://img.shields.io/badge/SIP_Вызов-~0.1_сек-e11d48?style=for-the-badge)](#возможности)
 [![CI](https://img.shields.io/github/actions/workflow/status/Ilysha44/domru-intercom-pro/ci.yml?style=for-the-badge&label=CI)](https://github.com/Ilysha44/domru-intercom-pro/actions)
 
-[**⬇ Скачать Android APK**](https://github.com/Ilysha44/domru-intercom-pro/releases/latest/download/DomruIntercomPro.apk) · [**📦 Все релизы**](https://github.com/Ilysha44/domru-intercom-pro/releases) · [**💻 Установка на Windows**](#быстрый-старт-windows) · [**🛠 Сборка APK из исходников**](#сборка-android-apk-из-исходников)
+[**⬇ Скачать Windows EXE**](https://github.com/Ilysha44/domru-intercom-pro/releases/latest/download/DomruIntercomPro-Windows.exe) · [**⬇ Скачать Android APK**](https://github.com/Ilysha44/domru-intercom-pro/releases/latest/download/DomruIntercomPro.apk) · [**📦 Все релизы**](https://github.com/Ilysha44/domru-intercom-pro/releases) · [**🛠 Сборка APK**](#сборка-android-apk-из-исходников)
 
 </div>
 
@@ -74,12 +74,13 @@
 
 ## 💻 Быстрый старт (Windows)
 
-### Требования
-1. **Windows 10 / 11** и **Python 3.10+**
-2. **[VLC Media Player (64-bit)](https://www.videolan.org/vlc/)** — той же разрядности, что и Python
-3. **[FFmpeg](https://ffmpeg.org/)** в `PATH` — для кадров звонивших из архива, записи видео (`R`) и скачивания клипов (`MP4`)
+### Вариант 1 — Готовый EXE (рекомендуется, Python не нужен!)
+1. Убедитесь, что установлен **[VLC Media Player (64-bit)](https://www.videolan.org/vlc/)** (нужен для воспроизведения видеопотока).
+2. Скачайте [**DomruIntercomPro-Windows.exe**](https://github.com/Ilysha44/domru-intercom-pro/releases/latest/download/DomruIntercomPro-Windows.exe) из последнего релиза и запустите.
+3. Все настройки (`config.json`) и записи (`captures/`) хранятся портабельно рядом с `.exe`. *(Опционально: [FFmpeg](https://ffmpeg.org/) в `PATH` добавляет скачивание MP4-клипов и кадров из архива.)*
 
-### Установка и запуск
+### Вариант 2 — Запуск из исходников Python
+1. **Windows 10 / 11**, **Python 3.10+**, **[VLC Media Player (64-bit)](https://www.videolan.org/vlc/)** и **[FFmpeg](https://ffmpeg.org/)** в `PATH`.
 
 ```bash
 git clone https://github.com/Ilysha44/domru-intercom-pro.git

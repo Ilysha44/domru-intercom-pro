@@ -1,5 +1,6 @@
 import os
 import subprocess
+import sys
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -156,6 +157,62 @@ def download_and_apply_update(app_dir: str, remote_sha: str) -> Tuple[bool, str,
     syntax-check every file before touching disk, and never touch config.json or captures/.
     """
     ref = (remote_sha or GITHUB_BRANCH).strip()
+
+    # Frozen standalone EXE mode: download latest Windows EXE from GitHub Releases
+    if getattr(sys, "frozen", False):
+        try:
+            headers = {
+                "Accept": "application/vnd.github+json",
+                "User-Agent": f"DomruIntercomPro/{APP_VERSION}",
+            }
+            rel_resp = requests.get(
+                f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest",
+                headers=headers,
+                timeout=12.0,
+            )
+            if rel_resp.status_code != 200:
+                return False, f"GitHub Releases недоступен (HTTP {rel_resp.status_code})", []
+            rel = rel_resp.json()
+            exe_url = ""
+            for asset in rel.get("assets") or []:
+                name = str(asset.get("name") or "").lower()
+                if name.endswith(".exe"):
+                    exe_url = str(asset.get("browser_download_url") or "")
+                    break
+            if not exe_url:
+                return False, "В последнем релизе нет .exe файла — откройте GitHub Releases.", []
+
+            cur_exe = os.path.abspath(sys.executable)
+            new_exe = cur_exe + ".new"
+            with requests.get(exe_url, headers={"User-Agent": f"DomruIntercomPro/{APP_VERSION}"}, stream=True, timeout=60.0) as dl:
+                if dl.status_code != 200:
+                    return False, f"Не удалось скачать новый EXE (HTTP {dl.status_code})", []
+                with open(new_exe, "wb") as f:
+                    for chunk in dl.iter_content(chunk_size=65536):
+                        if chunk:
+                            f.write(chunk)
+            with open(new_exe, "rb") as f:
+                if f.read(2) != b"MZ":
+                    os.remove(new_exe)
+                    return False, "Скачанный файл не является Windows EXE.", []
+
+            # Spawn tiny helper batch that swaps the EXE as soon as this process exits
+            bat_path = os.path.join(app_dir, "_apply_update.cmd")
+            bat = (
+                "@echo off\r\n"
+                "ping 127.0.0.1 -n 3 > nul\r\n"
+                f'move /Y "{new_exe}" "{cur_exe}" > nul\r\n'
+                f'start "" "{cur_exe}"\r\n'
+                'del "%~f0"\r\n'
+            )
+            with open(bat_path, "w", encoding="utf-8") as f:
+                f.write(bat)
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            subprocess.Popen(["cmd.exe", "/C", bat_path], cwd=app_dir, creationflags=creationflags)
+            tag = str(rel.get("tag_name") or ref[:7])
+            return True, f"Скачан новый EXE ({tag}). Закройте окно — новая версия запустится сама!", [os.path.basename(cur_exe)]
+        except Exception as e:
+            return False, f"Ошибка обновления EXE: {e}", []
 
     # If local folder is a clean git checkout, try fast-forward pull first
     if os.path.isdir(os.path.join(app_dir, ".git")):

@@ -577,7 +577,11 @@ class ArchiveTimeline(tk.Canvas):
 class IntercomProApp:
     def __init__(self, root: ctk.CTk, start_in_tray: bool = False):
         self.root = root
-        self.script_path = os.path.abspath(__file__)
+        self.script_path = (
+            os.path.abspath(sys.executable)
+            if getattr(sys, "frozen", False)
+            else os.path.abspath(__file__)
+        )
         self.cfg = load_config()
         self.icons = IconPack()
 
@@ -740,7 +744,10 @@ class IntercomProApp:
                 hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
                 exe_path = os.path.join(self.base_dir, "DomruIntercom.exe")
                 ico_path = os.path.join(self.captures_dir, ".app_icon.ico")
-                if os.path.exists(exe_path):
+                if getattr(sys, "frozen", False):
+                    cmd = f'"{sys.executable}"'
+                    icon_res = f"{sys.executable},0"
+                elif os.path.exists(exe_path):
                     cmd = f'"{exe_path}"'
                     icon_res = f"{exe_path},0"
                 else:
@@ -2699,7 +2706,9 @@ class IntercomProApp:
     def restart_app(self) -> None:
         """Cleanly release single-instance mutex and relaunch the updated app."""
         exe_path = os.path.join(self.base_dir, "DomruIntercom.exe")
-        if os.path.exists(exe_path):
+        if getattr(sys, "frozen", False):
+            cmd = [sys.executable]
+        elif os.path.exists(exe_path):
             cmd = [exe_path]
         else:
             pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")

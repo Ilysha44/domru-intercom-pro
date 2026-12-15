@@ -47,7 +47,7 @@ import java.util.List;
 import java.util.Locale;
 
 public final class SettingsActivity extends Activity {
-    public static final String APP_VERSION = "1.6.0";
+    public static final String APP_VERSION = "1.6.1";
     public static final String GITHUB_REPO = "Ilysha44/domru-intercom-pro";
     private static final int REQ_LOC_PERM = 77;
     private static final int REQ_BG_LOC_PERM = 78;

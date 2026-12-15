@@ -143,10 +143,13 @@ def set_windows_autostart(enabled: bool, script_path: str) -> bool:
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY, 0, winreg.KEY_SET_VALUE) as key:
             if enabled:
-                py_exe = sys.executable
-                pyw = os.path.join(os.path.dirname(py_exe), "pythonw.exe")
-                runner = pyw if os.path.exists(pyw) else py_exe
-                cmd = f'"{runner}" "{os.path.abspath(script_path)}" --tray'
+                if getattr(sys, "frozen", False):
+                    cmd = f'"{os.path.abspath(sys.executable)}" --tray'
+                else:
+                    py_exe = sys.executable
+                    pyw = os.path.join(os.path.dirname(py_exe), "pythonw.exe")
+                    runner = pyw if os.path.exists(pyw) else py_exe
+                    cmd = f'"{runner}" "{os.path.abspath(script_path)}" --tray'
                 winreg.SetValueEx(key, AUTOSTART_NAME, 0, winreg.REG_SZ, cmd)
             else:
                 try:

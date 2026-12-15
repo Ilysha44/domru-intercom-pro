@@ -2,6 +2,7 @@ import copy
 import json
 import os
 import subprocess
+import sys
 import time
 import uuid
 from dataclasses import dataclass
@@ -12,8 +13,15 @@ import urllib3
 
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-DEFAULT_CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
-EXAMPLE_CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.example.json")
+
+def get_app_dir() -> str:
+    if getattr(sys, "frozen", False):
+        return os.path.dirname(os.path.abspath(sys.executable))
+    return os.path.dirname(os.path.abspath(__file__))
+
+
+DEFAULT_CONFIG_PATH = os.path.join(get_app_dir(), "config.json")
+EXAMPLE_CONFIG_PATH = os.path.join(get_app_dir(), "config.example.json")
 
 DEFAULT_ACCOUNT: Dict[str, Any] = {
     "id": "acc_1",

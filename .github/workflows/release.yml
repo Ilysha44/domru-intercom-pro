@@ -9,11 +9,65 @@ permissions:
   contents: write
 
 jobs:
+  build-windows-exe:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies and PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+
+      - name: Generate application icon
+        run: |
+          python -c "from tray import ensure_ico_file; ensure_ico_file('app_icon.ico')"
+
+      - name: Build standalone DomruIntercomPro-Windows.exe
+        run: |
+          pyinstaller --noconfirm --onefile --windowed `
+            --name "DomruIntercomPro-Windows" `
+            --icon "app_icon.ico" `
+            --collect-all customtkinter `
+            --hidden-import win32api `
+            --hidden-import win32con `
+            --hidden-import win32gui `
+            --hidden-import win32event `
+            --hidden-import winerror `
+            --hidden-import pywintypes `
+            --hidden-import vlc `
+            domru.py
+
+      - name: Verify EXE output
+        run: |
+          $f = Get-Item "dist\DomruIntercomPro-Windows.exe"
+          Write-Host "Built $($f.Name): $($f.Length) bytes"
+          if ($f.Length -lt 5000000) { throw "EXE unexpectedly small" }
+
+      - name: Upload Windows EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-exe
+          path: dist/DomruIntercomPro-Windows.exe
+
   release:
+    needs: build-windows-exe
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Download Windows EXE artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-exe
+          path: dist
 
       - name: Package clean source archive
         run: |
@@ -22,15 +76,16 @@ jobs:
             config.example.json requirements.txt start.bat README.md LICENSE android/ \
             -x "android/*.apk" "android/*.idsig"
 
-      - name: Publish GitHub Release with APK and Source
+      - name: Publish GitHub Release with Windows EXE, Android APK, and Source
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release create "${GITHUB_REF_NAME}" \
+            "dist/DomruIntercomPro-Windows.exe" \
             "android/DomruIntercomPro.apk" \
             "domru-intercom-pro-${GITHUB_REF_NAME}-source.zip" \
             --title "Дом.ру Интерком Pro ${GITHUB_REF_NAME}" \
-            --notes "## Что нового в ${GITHUB_REF_NAME}
-          - **Android APK (`DomruIntercomPro.apk`)**: встроенный аппаратный видеоплеер HTTP-FLV (H.264 1080p + аудио, ~200 мс), фоновый TCP SIP-клиент (~0.1с звонки), мгновенное отключение вибрации и рингтона при открытии двери, вход по SMS, архив 72ч и проверка обновлений с GitHub Releases.
-          - **Windows Desktop**: мгновенная отрисовка за 1 кадр, 12x быстрее журнал событий, прямые SIP-вызовы, 72ч архив с превью на таймлайне, мультикамера, трей с умным сном и встроенный апдейтер.
-          - **Исходный код**: прикреплён архивом ниже (Desktop + Android)."
+            --notes "## Что внутри ${GITHUB_REF_NAME}
+          - **💻 Windows Desktop (`DomruIntercomPro-Windows.exe`)**: готовый standalone `.exe` с фирменной иконкой — Python и `pip install` не нужны! Достаточно установленного [VLC 64-bit](https://www.videolan.org/vlc/). Поддерживает мгновенные SIP-вызовы (~0.1с), мультикамеру, архив 72ч с YouTube-превью, трей с умным сном и самообновление EXE с GitHub Releases.
+          - **📱 Android APK (`DomruIntercomPro.apk`)**: нативный клиент (~119 КБ, 0 зависимостей), аппаратный плеер H.264 (~200 мс), полноэкранный архив по квоте, 0 мс стоп вибрации при открытии, 2D IMU-радар `(X, Y, Z)` и встроенные in-app обновления с автоочисткой кэша.
+          - **📦 Исходный код**: чистый архив Desktop + Android прикреплён ниже."
