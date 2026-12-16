@@ -295,11 +295,12 @@ public final class Prefs {
         return h >= s || h < e;
     }
 
-    // Experimental: Multi-Sensor RF Fingerprint (BLE + Wi-Fi + GPS + Baro + Steps) & IMU PDR auto-open
-    public static final int PROX_MODE_RF_FUSION = 3;    // Best: BLE + Wi-Fi BSSID/RSSI entrance fingerprint + GPS 100m wake + Baro + Steps
-    public static final int PROX_MODE_IMU_ANCHOR = 0;   // Pure internal sensors: relative (X,Y,Z) with PCA pocket heading
-    public static final int PROX_MODE_HYBRID = 1;       // GPS coarse home check + internal IMU & barometer floor match
-    public static final int PROX_MODE_GPS_GYRO = 2;     // GPS geofence + wrist twist gesture
+    // Experimental: RF Fingerprint (Wi-Fi + Static BLE, ZERO GPS dependency!) & Gesture auto-open
+    public static final int PROX_MODE_RF_FUSION = 3;    // Best: Wi-Fi BSSID + Static BLE entrance fingerprint + Apartment contrast guard
+    public static final int PROX_MODE_WIFI_SIMPLE = 4;  // Simple: Unlock when entrance Wi-Fi / BLE appears after leaving
+    public static final int PROX_MODE_IMU_ANCHOR = 0;   // Legacy: relative (X,Y,Z) with PCA pocket heading
+    public static final int PROX_MODE_HYBRID = 1;       // Legacy: GPS + IMU
+    public static final int PROX_MODE_GPS_GYRO = 2;     // Wrist double-twist gesture (no GPS needed!)
 
     public static boolean isProxEnabled(Context ctx) { return sp(ctx).getBoolean("prox_enabled", false); }
     public static int getProxRadiusMeters(Context ctx) { return sp(ctx).getInt("prox_radius_m", 3); }

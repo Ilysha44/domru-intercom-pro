@@ -199,9 +199,9 @@ public final class ImuRadarView extends View {
         if (calibrating) {
             bigPctPaint.setColor(Color.parseColor("#fcd34d"));
             bigPctPaint.setTextSize(19f * d);
-            canvas.drawText("СКАН 3с...", cx, cy + 4f * d, bigPctPaint);
+            canvas.drawText("СКАН 4с...", cx, cy + 4f * d, bigPctPaint);
             subLblPaint.setTextSize(10.5f * d);
-            canvas.drawText("Стойте у двери", cx, cy + 24f * d, subLblPaint);
+            canvas.drawText("Не уходите с места", cx, cy + 24f * d, subLblPaint);
         } else if (!anchored) {
             bigPctPaint.setColor(Color.parseColor("#64748b"));
             bigPctPaint.setTextSize(18f * d);
@@ -215,10 +215,10 @@ public final class ImuRadarView extends View {
 
             subLblPaint.setColor(Color.parseColor("#cbd5e1"));
             subLblPaint.setTextSize(10.5f * d);
-            canvas.drawText(
-                String.format(Locale.US, "BLE %d/%d • Wi-Fi %d/%d", bleMatched, bleTotal, wifiMatched, wifiTotal),
-                cx, cy + 28f * d, subLblPaint
-            );
+            String radText = (bleTotal > 0)
+                ? String.format(Locale.US, "Wi-Fi %d/%d • BLE %d/%d", wifiMatched, wifiTotal, bleMatched, bleTotal)
+                : String.format(Locale.US, "Wi-Fi %d/%d", wifiMatched, wifiTotal);
+            canvas.drawText(radText, cx, cy + 28f * d, subLblPaint);
             textPaint.setColor(Color.parseColor(armed ? "#f59e0b" : "#34d399"));
             canvas.drawText(
                 armed ? ("ВЗВЕДЁН • Порог " + rfThresholdPct + "%") : "У ДВЕРИ • Отойдите",

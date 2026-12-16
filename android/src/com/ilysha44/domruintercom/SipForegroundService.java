@@ -31,6 +31,8 @@ public final class SipForegroundService extends Service {
 
     public static final String ACTION_RESTART_SIP = "com.ilysha44.domruintercom.RESTART_SIP";
     public static final String ACTION_ANCHOR_POS = "com.ilysha44.domruintercom.ANCHOR_POS";
+    public static final String ACTION_ANCHOR_HOME = "com.ilysha44.domruintercom.ANCHOR_HOME";
+    public static final String ACTION_FORCE_ARM = "com.ilysha44.domruintercom.FORCE_ARM";
     public static final String ACTION_RING_ENDED = "com.ilysha44.domruintercom.RING_ENDED";
     public static final String ACTION_SIP_STATUS = "com.ilysha44.domruintercom.SIP_STATUS";
     public static final String ACTION_PROX_STATUS = "com.ilysha44.domruintercom.PROX_STATUS";
@@ -64,6 +66,32 @@ public final class SipForegroundService extends Service {
         if (!Prefs.isConfigured(ctx)) return;
         Intent i = new Intent(ctx.getApplicationContext(), SipForegroundService.class);
         i.setAction(ACTION_ANCHOR_POS);
+        if (Build.VERSION.SDK_INT >= 26) ctx.getApplicationContext().startForegroundService(i);
+        else ctx.getApplicationContext().startService(i);
+    }
+
+    public static void anchorHomeApartmentNow(Context ctx) {
+        SipForegroundService svc = instance;
+        if (svc != null && svc.proxController != null) {
+            svc.proxController.anchorHomeApartment();
+            return;
+        }
+        if (!Prefs.isConfigured(ctx)) return;
+        Intent i = new Intent(ctx.getApplicationContext(), SipForegroundService.class);
+        i.setAction(ACTION_ANCHOR_HOME);
+        if (Build.VERSION.SDK_INT >= 26) ctx.getApplicationContext().startForegroundService(i);
+        else ctx.getApplicationContext().startService(i);
+    }
+
+    public static void forceArmForTestNow(Context ctx) {
+        SipForegroundService svc = instance;
+        if (svc != null && svc.proxController != null) {
+            svc.proxController.forceArmForTest();
+            return;
+        }
+        if (!Prefs.isConfigured(ctx)) return;
+        Intent i = new Intent(ctx.getApplicationContext(), SipForegroundService.class);
+        i.setAction(ACTION_FORCE_ARM);
         if (Build.VERSION.SDK_INT >= 26) ctx.getApplicationContext().startForegroundService(i);
         else ctx.getApplicationContext().startService(i);
     }
@@ -129,6 +157,10 @@ public final class SipForegroundService extends Service {
                 st.putExtra("ble_t", t.bleTotal);
                 st.putExtra("wifi_m", t.wifiMatched);
                 st.putExtra("wifi_t", t.wifiTotal);
+                st.putExtra("home_pct", t.homeMatchPct);
+                st.putExtra("has_home_rf", t.hasHomeProfile);
+                st.putExtra("on_home_wifi", t.onHomeWifi);
+                st.putExtra("wifi_age_s", t.wifiAgeSec);
                 sendBroadcast(st);
             }
 
@@ -164,10 +196,17 @@ public final class SipForegroundService extends Service {
         String act = (intent != null) ? intent.getAction() : null;
         if (ACTION_ANCHOR_POS.equals(act)) {
             if (proxController != null) {
-                proxController.startOrRefresh();
                 proxController.anchorHere();
             }
-        } else if (proxController != null) {
+        } else if (ACTION_ANCHOR_HOME.equals(act)) {
+            if (proxController != null) {
+                proxController.anchorHomeApartment();
+            }
+        } else if (ACTION_FORCE_ARM.equals(act)) {
+            if (proxController != null) {
+                proxController.forceArmForTest();
+            }
+        } else if (proxController != null && !proxController.isCalibrating()) {
             proxController.startOrRefresh();
         }
         if (sipClient == null || ACTION_RESTART_SIP.equals(act)) {
