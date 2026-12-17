@@ -1,6 +1,8 @@
 package com.ilysha44.domruintercom;
 
 import android.Manifest;
+import android.app.AlarmManager;
+import android.app.PendingIntent;
 import android.bluetooth.BluetoothAdapter;
 import android.bluetooth.BluetoothManager;
 import android.bluetooth.le.BluetoothLeScanner;
@@ -18,6 +20,8 @@ import android.hardware.Sensor;
 import android.hardware.SensorEvent;
 import android.hardware.SensorEventListener;
 import android.hardware.SensorManager;
+import android.hardware.TriggerEvent;
+import android.hardware.TriggerEventListener;
 import android.location.Location;
 import android.location.LocationListener;
 import android.location.LocationManager;
@@ -43,30 +47,23 @@ import java.util.Locale;
 import java.util.Map;
 
 /**
- * Bulletproof Entrance Auto-Unlock Engine v2.2.0 for Dom.ru Smart Intercom:
+ * Samsung One UI / Android 14+ Screen-Off Proof Entrance Auto-Unlock Engine (v2.3.0):
  *
- * ZERO GPS/GLONASS dependency (works 100% even under urban GPS jamming/spoofing!):
- *
- * 1) PROX_MODE_RF_FUSION (Recommended ★):
- *    - Permanent Wi-Fi BSSID/RSSI signature (excludes mobile hotspots) + Static/Named BLE beacons
- *      (excludes rotating Apple/Google/Samsung/MS phone RPAs).
- *    - Uses TRUE Android ScanResult.timestamp (elapsedRealtime) so stale Wi-Fi cache NEVER fools the engine!
- *    - Explicit BLE ScanFilter per saved static MAC so Android keeps scanning with SCREEN OFF in pocket!
- *    - Smart Wi-Fi scan budget (saves Android's 4-scans/2-min tokens for actual approach burst!).
- *    - Adaptive fusion: BLE boosts unlock to 1-2s when present, NEVER drags down Wi-Fi when absent!
- *    - Optional Apartment Profile + Home Wi-Fi Guard: mathematically blocks false opens while at home!
- *
- * 2) PROX_MODE_WIFI_SIMPLE:
- *    - Ultra-simple rule: arms after leaving entrance radios for 15s, unlocks immediately when >=2 strong
- *      entrance Wi-Fi APs or >=1 static entrance BLE beacon reappear (while not on Home Wi-Fi).
- *
- * 3) PROX_MODE_GPS_GYRO:
- *    - Quick wrist double-twist gesture (works WITHOUT GPS; optionally gated by RF entrance zone if calibrated).
- *
- * 4) PROX_MODE_IMU_ANCHOR / PROX_MODE_HYBRID:
- *    - Legacy 2D PCA orientation-independent IMU radar.
+ * Solves EVERY real-world background / pocket failure:
+ *  1) CPU Deep Sleep Freeze (Handler.postDelayed dies when screen turns off):
+ *     - AlarmManager ELAPSED_REALTIME_WAKEUP pulses + Hardware TYPE_SIGNIFICANT_MOTION trigger sensor
+ *       + bounded Pocket PARTIAL_WAKE_LOCK while walking away from Home Wi-Fi (0% drain when home/still!).
+ *     - Dedicated 12s PARTIAL_WAKE_LOCK wrapped around DomruApi.openDoor() so TLS/HTTPS NEVER freezes mid-flight!
+ *  2) Android Background Wi-Fi Scan Throttling:
+ *     - Uses true ScanResult.timestamp (never fooled by stale cache), detects startScan()==false throttling,
+ *       triggers immediate evaluation on OS SCAN_RESULTS_AVAILABLE_ACTION & SCREEN_ON.
+ *  3) Samsung Screen-Off BLE Hardware Offload:
+ *     - Explicit ScanFilter per static MAC & device name + MATCH_MODE_AGGRESSIVE + instant WakeLock eval on hit.
+ *  4) Zero GPS/GLONASS dependency + Apartment Contrast & Home Wi-Fi Guard.
  */
 public final class ProximityGyroController implements LocationListener, SensorEventListener {
+    public static final String ACTION_PROX_WAKE_TICK = "com.ilysha44.domruintercom.PROX_WAKE_TICK";
+
     public static class Telemetry {
         public String statusText = "Выключено";
         public float posX = 0f;
@@ -93,6 +90,7 @@ public final class ProximityGyroController implements LocationListener, SensorEv
         public boolean hasHomeProfile = false;
         public boolean onHomeWifi = false;
         public int wifiAgeSec = -1;
+        public boolean wifiThrottled = false;
     }
 
     public interface Callback {
@@ -116,7 +114,13 @@ public final class ProximityGyroController implements LocationListener, SensorEv
     private final LocationManager locMgr;
     private final SensorManager sensorMgr;
     private final WifiManager wifiMgr;
+    private final PowerManager powerMgr;
+    private final AlarmManager alarmMgr;
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
+
+    private PowerManager.WakeLock pocketWakeLock;
+    private PowerManager.WakeLock pulseWakeLock;
+    private PendingIntent alarmWakePi;
 
     private boolean running = false;
     private boolean locActive = false;
@@ -130,15 +134,21 @@ public final class ProximityGyroController implements LocationListener, SensorEv
     private boolean bleFilteredMode = false;
     private boolean bleLowLatency = false;
     private BluetoothLeScanner bleScanner;
-    private boolean wifiReceiverReg = false;
+    private boolean receiversReg = false;
     private long lastWifiScanReqElapsedMs = 0L;
     private long lastFreshWifiElapsedMs = 0L;
+    private long lastMotionElapsedMs = 0L;
+    private long lastAnyAnchorSeenElapsedMs = 0L;
+    private boolean wifiThrottled = false;
+    private boolean prevOnHomeWifi = false;
+    private long leftHomeWifiElapsedMs = 0L;
 
     // Calibration state (1 = entrance, 2 = home apartment)
-    private int calibTarget = 0; // 0 = none, 1 = entrance, 2 = apartment
+    private int calibTarget = 0;
 
     // Saved entrance fingerprint: MAC/BSSID -> mean RSSI (dBm)
     private final Map<String, Float> anchorBle = new HashMap<>();
+    private final Map<String, String> anchorBleNames = new HashMap<>();
     private final Map<String, Float> anchorWifi = new HashMap<>();
     // Optional saved apartment fingerprint + connected Home Wi-Fi guard
     private final Map<String, Float> homeWifi = new HashMap<>();
@@ -147,6 +157,7 @@ public final class ProximityGyroController implements LocationListener, SensorEv
 
     // Calibration accumulators during 4s burst
     private final Map<String, List<Integer>> calibBle = new HashMap<>();
+    private final Map<String, String> calibBleNames = new HashMap<>();
     private final Map<String, List<Integer>> calibWifi = new HashMap<>();
     // Live smoothed RSSI readings (timestamps in SystemClock.elapsedRealtime()!)
     private final Map<String, RssiSample> liveBle = new HashMap<>();
@@ -172,7 +183,7 @@ public final class ProximityGyroController implements LocationListener, SensorEv
     private float headingDeg = 0f;
     private boolean hasHeading = false;
 
-    // 2D PCA + push-off walking direction estimator (for legacy IMU mode)
+    // 2D PCA walking direction estimator (for legacy IMU mode)
     private static final int PCA_BUF_MAX = 48;
     private final float[] pcaEast = new float[PCA_BUF_MAX];
     private final float[] pcaNorth = new float[PCA_BUF_MAX];
@@ -186,11 +197,10 @@ public final class ProximityGyroController implements LocationListener, SensorEv
     private int reverseStepStreak = 0;
     private long lastStepTimeMs = 0L;
 
-    // Barometer & Magnetometer
+    // Barometer
     private boolean hasBarometer = false;
     private float currentPressure = 0f;
     private float anchorPressure = 0f;
-    private float currentMagNorm = 0f;
 
     // Software step detector fallback
     private float accelGravity = 9.81f;
@@ -212,6 +222,24 @@ public final class ProximityGyroController implements LocationListener, SensorEv
     private final float[] rotMat = new float[9];
     private final float[] orient = new float[3];
 
+    // Hardware Always-On Significant Motion sensor (wakes Samsung out of deep sleep when walking!)
+    private final TriggerEventListener sigMotionListener = new TriggerEventListener() {
+        @Override
+        public void onTrigger(TriggerEvent event) {
+            if (!running) return;
+            lastMotionElapsedMs = SystemClock.elapsedRealtime();
+            acquirePulseWakeLock(8_000L);
+            armSignificantMotionTrigger();
+            mainHandler.post(() -> {
+                if (running && calibTarget == 0 && isRfBasedMode(Prefs.getProxMode(ctx))) {
+                    updatePocketWakeLock();
+                    triggerWifiScan(false);
+                    evaluateRfTick();
+                }
+            });
+        }
+    };
+
     private final Runnable rfEvalTicker = new Runnable() {
         @Override
         public void run() {
@@ -219,7 +247,8 @@ public final class ProximityGyroController implements LocationListener, SensorEv
             int mode = Prefs.getProxMode(ctx);
             if (isRfBasedMode(mode) || mode == Prefs.PROX_MODE_GPS_GYRO) {
                 evaluateRfTick();
-                mainHandler.postDelayed(this, 1500L);
+                long nextMs = (onHomeWifiNow ? 6_000L : (armedForReturn ? 2_000L : 3_000L));
+                mainHandler.postDelayed(this, nextMs);
             }
         }
     };
@@ -250,10 +279,13 @@ public final class ProximityGyroController implements LocationListener, SensorEv
             if (rssi < -96 || rssi > -10) return;
 
             String upperMac = mac.toUpperCase(Locale.ROOT);
+            ScanRecord rec = result.getScanRecord();
+            String devName = (rec != null && rec.getDeviceName() != null) ? rec.getDeviceName().trim() : "";
+
             if (calibTarget == 1) {
                 if (!isStableBleBeacon(result)) return;
             }
-            onBleSeen(upperMac, rssi);
+            onBleSeen(upperMac, devName, rssi);
         }
 
         @Override
@@ -263,14 +295,29 @@ public final class ProximityGyroController implements LocationListener, SensorEv
         }
     };
 
-    private final BroadcastReceiver wifiReceiver = new BroadcastReceiver() {
+    private final BroadcastReceiver systemReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context c, Intent intent) {
-            ingestWifiScanResults(calibTarget != 0);
-            if (running && calibTarget == 0) {
-                int mode = Prefs.getProxMode(ctx);
-                if (isRfBasedMode(mode)) {
+            if (!running || intent == null) return;
+            String act = intent.getAction();
+            if (WifiManager.SCAN_RESULTS_AVAILABLE_ACTION.equals(act)) {
+                acquirePulseWakeLock(6_000L);
+                ingestWifiScanResults(calibTarget != 0);
+                if (calibTarget == 0 && isRfBasedMode(Prefs.getProxMode(ctx))) {
                     evaluateRfTick();
+                }
+            } else if (Intent.ACTION_SCREEN_ON.equals(act) || Intent.ACTION_USER_PRESENT.equals(act)) {
+                lastMotionElapsedMs = SystemClock.elapsedRealtime();
+                if (calibTarget == 0 && isRfBasedMode(Prefs.getProxMode(ctx))) {
+                    triggerWifiScan(true);
+                    ingestWifiScanResults(false);
+                    evaluateRfTick();
+                }
+            } else if (Intent.ACTION_SCREEN_OFF.equals(act)) {
+                if (calibTarget == 0 && isRfBasedMode(Prefs.getProxMode(ctx))) {
+                    armSignificantMotionTrigger();
+                    scheduleNextWakeAlarm();
+                    updatePocketWakeLock();
                 }
             }
         }
@@ -282,6 +329,8 @@ public final class ProximityGyroController implements LocationListener, SensorEv
         this.locMgr = (LocationManager) this.ctx.getSystemService(Context.LOCATION_SERVICE);
         this.sensorMgr = (SensorManager) this.ctx.getSystemService(Context.SENSOR_SERVICE);
         this.wifiMgr = (WifiManager) this.ctx.getSystemService(Context.WIFI_SERVICE);
+        this.powerMgr = (PowerManager) this.ctx.getSystemService(Context.POWER_SERVICE);
+        this.alarmMgr = (AlarmManager) this.ctx.getSystemService(Context.ALARM_SERVICE);
     }
 
     public boolean isCalibrating() {
@@ -336,11 +385,129 @@ public final class ProximityGyroController implements LocationListener, SensorEv
         return 66;
     }
 
-    public synchronized void startOrRefresh() {
-        if (calibTarget != 0) {
-            // NEVER abort an in-progress calibration!
-            return;
+    // ------------------------------------------------------------------ WAKE / ALARM ENGINE (SAMSUNG FIX!)
+    private void acquirePulseWakeLock(long timeoutMs) {
+        if (powerMgr == null) return;
+        try {
+            if (pulseWakeLock == null) {
+                pulseWakeLock = powerMgr.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "domru:prox_pulse");
+                pulseWakeLock.setReferenceCounted(false);
+            }
+            pulseWakeLock.acquire(timeoutMs);
+        } catch (Exception ignored) {}
+    }
+
+    private void updatePocketWakeLock() {
+        if (powerMgr == null) return;
+        long nowEl = SystemClock.elapsedRealtime();
+        int mode = Prefs.getProxMode(ctx);
+        boolean activeMotion = (lastMotionElapsedMs > 0L && (nowEl - lastMotionElapsedMs) <= 180_000L);
+        boolean approaching = armedForReturn && (wifiMatched >= 1 || bleMatched >= 1 || forceTestArm);
+        // Hold bounded CPU WakeLock when away from Home Wi-Fi and actively walking/approaching (so Samsung NEVER freezes the timer!)
+        boolean wantHold = running && anchored && isRfBasedMode(mode) && !onHomeWifiNow
+            && (approaching || (armedForReturn && activeMotion) || forceTestArm);
+
+        try {
+            if (wantHold) {
+                if (pocketWakeLock == null) {
+                    pocketWakeLock = powerMgr.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "domru:prox_pocket");
+                    pocketWakeLock.setReferenceCounted(false);
+                }
+                // Always bounded to 95s so it can NEVER leak forever!
+                pocketWakeLock.acquire(95_000L);
+            } else if (pocketWakeLock != null && pocketWakeLock.isHeld()) {
+                pocketWakeLock.release();
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void releaseAllWakeLocks() {
+        try {
+            if (pocketWakeLock != null && pocketWakeLock.isHeld()) pocketWakeLock.release();
+        } catch (Exception ignored) {}
+        try {
+            if (pulseWakeLock != null && pulseWakeLock.isHeld()) pulseWakeLock.release();
+        } catch (Exception ignored) {}
+    }
+
+    private void armSignificantMotionTrigger() {
+        if (sensorMgr == null || !running) return;
+        try {
+            Sensor sig = sensorMgr.getDefaultSensor(Sensor.TYPE_SIGNIFICANT_MOTION);
+            if (sig != null) {
+                sensorMgr.requestTriggerSensor(sigMotionListener, sig);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void cancelSignificantMotionTrigger() {
+        if (sensorMgr == null) return;
+        try {
+            Sensor sig = sensorMgr.getDefaultSensor(Sensor.TYPE_SIGNIFICANT_MOTION);
+            if (sig != null) {
+                sensorMgr.cancelTriggerSensor(sigMotionListener, sig);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private PendingIntent getWakeAlarmPi() {
+        if (alarmWakePi == null) {
+            Intent i = new Intent(ctx, SipForegroundService.class);
+            i.setAction(ACTION_PROX_WAKE_TICK);
+            int flags = PendingIntent.FLAG_UPDATE_CURRENT;
+            if (Build.VERSION.SDK_INT >= 23) flags |= PendingIntent.FLAG_IMMUTABLE;
+            if (Build.VERSION.SDK_INT >= 26) {
+                alarmWakePi = PendingIntent.getForegroundService(ctx, 404, i, flags);
+            } else {
+                alarmWakePi = PendingIntent.getService(ctx, 404, i, flags);
+            }
         }
+        return alarmWakePi;
+    }
+
+    private void scheduleNextWakeAlarm() {
+        if (alarmMgr == null || !running || !anchored) return;
+        int mode = Prefs.getProxMode(ctx);
+        if (!isRfBasedMode(mode)) return;
+        // 15s wake pulse when armed/away, 45s when home/at-door so CPU NEVER permanently freezes on Samsung!
+        long delayMs = onHomeWifiNow ? 60_000L : (armedForReturn ? 15_000L : 25_000L);
+        long triggerAt = SystemClock.elapsedRealtime() + delayMs;
+        PendingIntent pi = getWakeAlarmPi();
+        try {
+            if (Build.VERSION.SDK_INT >= 23) {
+                alarmMgr.setAndAllowWhileIdle(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+            } else {
+                alarmMgr.set(AlarmManager.ELAPSED_REALTIME_WAKEUP, triggerAt, pi);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void cancelWakeAlarm() {
+        if (alarmMgr != null && alarmWakePi != null) {
+            try { alarmMgr.cancel(alarmWakePi); } catch (Exception ignored) {}
+        }
+    }
+
+    /** Called by SipForegroundService when AlarmManager wakes the phone from screen-off sleep! */
+    public synchronized void onWakePulse() {
+        if (!running || calibTarget != 0) return;
+        acquirePulseWakeLock(8_000L);
+        int mode = Prefs.getProxMode(ctx);
+        if (!isRfBasedMode(mode)) return;
+
+        ingestWifiScanResults(false);
+        triggerWifiScan(false);
+        evaluateRfTick();
+        updatePocketWakeLock();
+        scheduleNextWakeAlarm();
+        // Ensure handler ticker is also alive
+        mainHandler.removeCallbacks(rfEvalTicker);
+        mainHandler.postDelayed(rfEvalTicker, armedForReturn ? 2_000L : 4_000L);
+    }
+
+    // ------------------------------------------------------------------ LIFECYCLE
+    public synchronized void startOrRefresh() {
+        if (calibTarget != 0) return;
         stop();
         if (!Prefs.isProxEnabled(ctx) || !Prefs.isConfigured(ctx)) {
             emitStatus("Выключено", true);
@@ -354,27 +521,30 @@ public final class ProximityGyroController implements LocationListener, SensorEv
         highMatchStreak = 0;
         lowMatchSinceElapsedMs = 0L;
         forceTestArm = false;
+        lastMotionElapsedMs = SystemClock.elapsedRealtime();
         loadSavedRfFingerprint();
 
         if (isRfBasedMode(mode)) {
-            registerWifiReceiver();
+            registerSystemReceivers();
             if (!anchorWifi.isEmpty() || !anchorBle.isEmpty()) {
                 anchored = true;
                 startBleScan(false, true);
                 ingestWifiScanResults(false);
                 triggerWifiScan(true);
+                armSignificantMotionTrigger();
+                scheduleNextWakeAlarm();
+                updatePocketWakeLock();
                 mainHandler.post(rfEvalTicker);
                 emitStatus(buildRfStatusLine(), true);
             } else {
                 anchored = false;
-                emitStatus("Встаньте у подъезда и нажмите «Запомнить подъезд»", true);
+                emitStatus("Встаньте у подъезда и нажмите «1. Запомнить подъезд»", true);
             }
             return;
         }
 
         if (mode == Prefs.PROX_MODE_GPS_GYRO) {
-            // Double wrist-twist gesture: works WITHOUT GPS! If RF anchor exists, arms near entrance; otherwise always ready!
-            registerWifiReceiver();
+            registerSystemReceivers();
             if (!anchorWifi.isEmpty() || !anchorBle.isEmpty()) {
                 anchored = true;
                 startBleScan(false, true);
@@ -394,7 +564,6 @@ public final class ProximityGyroController implements LocationListener, SensorEv
             return;
         }
 
-        // Legacy PROX_MODE_HYBRID
         startImuSensors();
         if (hasLocationPermission(ctx) && Prefs.hasHomeLocation(ctx)) {
             startLocationUpdates();
@@ -402,10 +571,6 @@ public final class ProximityGyroController implements LocationListener, SensorEv
         emitStatus(anchored ? buildImuStatusLine() : "Запомните подъезд у двери", true);
     }
 
-    /**
-     * Step 1: Captures the physical entrance RF signature (4s Wi-Fi BSSID + Static BLE scan).
-     * Works 100% WITHOUT GPS/GLONASS!
-     */
     public synchronized void anchorHere() {
         posX = 0f;
         posY = 0f;
@@ -423,18 +588,19 @@ public final class ProximityGyroController implements LocationListener, SensorEv
         stepPushNorth = 0f;
         hasWalkVec = false;
         reverseStepStreak = 0;
+        lastMotionElapsedMs = SystemClock.elapsedRealtime();
 
-        loadSavedRfFingerprint(); // Keep existing apartment profile intact!
+        loadSavedRfFingerprint();
         if (!running) running = true;
 
         synchronized (calibBle) { calibBle.clear(); }
+        synchronized (calibBleNames) { calibBleNames.clear(); }
         synchronized (calibWifi) { calibWifi.clear(); }
         calibTarget = 1;
 
-        registerWifiReceiver();
+        registerSystemReceivers();
         triggerWifiScan(true);
         ingestWifiScanResults(true);
-        // Unfiltered low-latency scan during 4s calibration (screen is ON!)
         startBleScan(true, false);
 
         vibrateShortTick();
@@ -447,9 +613,6 @@ public final class ProximityGyroController implements LocationListener, SensorEv
         mainHandler.postDelayed(calibFinishRunnable, 4000L);
     }
 
-    /**
-     * Step 2 (Optional): Captures apartment Wi-Fi signature + connected Home Wi-Fi so door NEVER opens at home!
-     */
     public synchronized void anchorHomeApartment() {
         loadSavedRfFingerprint();
         if (!running) running = true;
@@ -457,12 +620,11 @@ public final class ProximityGyroController implements LocationListener, SensorEv
         synchronized (calibWifi) { calibWifi.clear(); }
         calibTarget = 2;
 
-        // Immediately record connected Wi-Fi BSSID/SSID as Home Wi-Fi Guard!
         String[] conn = getConnectedWifiIdentity();
         if (conn[0] != null && !conn[0].isEmpty()) homeConnectedBssid = conn[0];
         if (conn[1] != null && !conn[1].isEmpty()) homeConnectedSsid = conn[1];
 
-        registerWifiReceiver();
+        registerSystemReceivers();
         triggerWifiScan(true);
         ingestWifiScanResults(true);
 
@@ -476,19 +638,16 @@ public final class ProximityGyroController implements LocationListener, SensorEv
         mainHandler.postDelayed(calibFinishRunnable, 3500L);
     }
 
-    /**
-     * Instant test mode: arms the trigger right now so user can test at the entrance without walking 100m away!
-     */
     public synchronized void forceArmForTest() {
         if (calibTarget != 0) return;
         loadSavedRfFingerprint();
         if (anchorWifi.isEmpty() && anchorBle.isEmpty()) {
-            emitStatus("⚠ Сначала нажмите «Запомнить подъезд» прямо у двери!", true);
+            emitStatus("⚠ Сначала нажмите «1. Запомнить подъезд» прямо у двери!", true);
             return;
         }
         if (!running) {
             running = true;
-            registerWifiReceiver();
+            registerSystemReceivers();
         }
         anchored = true;
         armedForReturn = true;
@@ -496,11 +655,15 @@ public final class ProximityGyroController implements LocationListener, SensorEv
         highMatchStreak = 0;
         lowMatchSinceElapsedMs = 0L;
         lastTriggerMs = 0L;
+        lastMotionElapsedMs = SystemClock.elapsedRealtime();
 
         startBleScan(true, true);
         triggerWifiScan(true);
+        armSignificantMotionTrigger();
+        scheduleNextWakeAlarm();
+        updatePocketWakeLock();
         vibrateShortTick();
-        emitStatus("⚡ ВЗВЕДЁН ДЛЯ ТЕСТА — отойдите на 3-5 м или подойдите к двери!", true);
+        emitStatus("⚡ ВЗВЕДЁН ДЛЯ ТЕСТА — положите в карман и подойдите к двери!", true);
 
         mainHandler.removeCallbacks(rfEvalTicker);
         mainHandler.postDelayed(rfEvalTicker, 1500L);
@@ -513,8 +676,8 @@ public final class ProximityGyroController implements LocationListener, SensorEv
         calibTarget = 0;
 
         if (target == 1) {
-            // Save ENTRANCE fingerprint
             Map<String, Float> newBle = new HashMap<>();
+            Map<String, String> newBleNames = new HashMap<>();
             synchronized (calibBle) {
                 List<Map.Entry<String, Float>> ranked = new ArrayList<>();
                 for (Map.Entry<String, List<Integer>> e : calibBle.entrySet()) {
@@ -529,7 +692,10 @@ public final class ProximityGyroController implements LocationListener, SensorEv
                 }
                 Collections.sort(ranked, (a, b) -> Float.compare(b.getValue(), a.getValue()));
                 for (int i = 0; i < Math.min(12, ranked.size()); i++) {
-                    newBle.put(ranked.get(i).getKey(), ranked.get(i).getValue());
+                    String mac = ranked.get(i).getKey();
+                    newBle.put(mac, ranked.get(i).getValue());
+                    String nm = calibBleNames.get(mac);
+                    if (nm != null && !nm.isEmpty()) newBleNames.put(mac, nm);
                 }
             }
 
@@ -554,6 +720,8 @@ public final class ProximityGyroController implements LocationListener, SensorEv
 
             anchorBle.clear();
             anchorBle.putAll(newBle);
+            anchorBleNames.clear();
+            anchorBleNames.putAll(newBleNames);
             anchorWifi.clear();
             anchorWifi.putAll(newWifi);
             persistRfFingerprint();
@@ -563,13 +731,13 @@ public final class ProximityGyroController implements LocationListener, SensorEv
             int bN = anchorBle.size();
             if (wN == 0 && bN == 0) {
                 anchored = false;
-                String diag = buildNoSignalsDiagnostic();
-                emitStatus("⚠ " + diag, true);
+                emitStatus("⚠ " + buildNoSignalsDiagnostic(), true);
             } else {
                 anchored = true;
                 rfMatchPct = 100;
                 wifiMatched = wN;
                 bleMatched = bN;
+                lastAnyAnchorSeenElapsedMs = SystemClock.elapsedRealtime();
                 emitStatus(
                     "✓ Подъезд запомнен! Wi-Fi: " + wN + " • BLE: " + bN
                         + " — отойдите от дома для авто-взвода",
@@ -577,7 +745,6 @@ public final class ProximityGyroController implements LocationListener, SensorEv
                 );
             }
         } else if (target == 2) {
-            // Save APARTMENT fingerprint + connected Home Wi-Fi
             Map<String, Float> newHome = new HashMap<>();
             synchronized (calibWifi) {
                 List<Map.Entry<String, Float>> ranked = new ArrayList<>();
@@ -609,10 +776,12 @@ public final class ProximityGyroController implements LocationListener, SensorEv
             );
         }
 
-        // Switch BLE to screen-off filtered mode & restart evaluation ticker
         int mode = Prefs.getProxMode(ctx);
         if (running && (isRfBasedMode(mode) || mode == Prefs.PROX_MODE_GPS_GYRO)) {
             startBleScan(false, true);
+            armSignificantMotionTrigger();
+            scheduleNextWakeAlarm();
+            updatePocketWakeLock();
             mainHandler.removeCallbacks(rfEvalTicker);
             mainHandler.postDelayed(rfEvalTicker, 1500L);
         } else {
@@ -647,6 +816,10 @@ public final class ProximityGyroController implements LocationListener, SensorEv
             for (Map.Entry<String, Float> e : anchorBle.entrySet()) {
                 bleObj.put(e.getKey(), Math.round(e.getValue() * 10f) / 10.0);
             }
+            JSONObject bleNamesObj = new JSONObject();
+            for (Map.Entry<String, String> e : anchorBleNames.entrySet()) {
+                bleNamesObj.put(e.getKey(), e.getValue());
+            }
             JSONObject wifiObj = new JSONObject();
             for (Map.Entry<String, Float> e : anchorWifi.entrySet()) {
                 wifiObj.put(e.getKey(), Math.round(e.getValue() * 10f) / 10.0);
@@ -656,6 +829,7 @@ public final class ProximityGyroController implements LocationListener, SensorEv
                 homeObj.put(e.getKey(), Math.round(e.getValue() * 10f) / 10.0);
             }
             root.put("ble", bleObj);
+            root.put("bleNames", bleNamesObj);
             root.put("wifi", wifiObj);
             root.put("homeWifi", homeObj);
             root.put("homeBssid", homeConnectedBssid != null ? homeConnectedBssid : "");
@@ -667,6 +841,7 @@ public final class ProximityGyroController implements LocationListener, SensorEv
 
     private void loadSavedRfFingerprint() {
         anchorBle.clear();
+        anchorBleNames.clear();
         anchorWifi.clear();
         homeWifi.clear();
         homeConnectedBssid = "";
@@ -681,6 +856,15 @@ public final class ProximityGyroController implements LocationListener, SensorEv
                 while (it.hasNext()) {
                     String k = it.next();
                     anchorBle.put(k.toUpperCase(Locale.ROOT), (float) bleObj.optDouble(k, -80.0));
+                }
+            }
+            JSONObject bleNamesObj = root.optJSONObject("bleNames");
+            if (bleNamesObj != null) {
+                Iterator<String> it = bleNamesObj.keys();
+                while (it.hasNext()) {
+                    String k = it.next();
+                    String v = bleNamesObj.optString(k, "").trim();
+                    if (!v.isEmpty()) anchorBleNames.put(k.toUpperCase(Locale.ROOT), v);
                 }
             }
             JSONObject wifiObj = root.optJSONObject("wifi");
@@ -708,15 +892,17 @@ public final class ProximityGyroController implements LocationListener, SensorEv
         running = false;
         calibTarget = 0;
         mainHandler.removeCallbacksAndMessages(null);
+        cancelWakeAlarm();
+        cancelSignificantMotionTrigger();
+        releaseAllWakeLocks();
         stopBleScan();
-        unregisterWifiReceiver();
+        unregisterSystemReceivers();
         stopLocationUpdates();
         stopImuSensors();
         armGyroGesture(false);
     }
 
     // ------------------------------------------------------------------ RADIO FILTERING HELPERS
-    /** Permanent Wi-Fi router BSSID check: excludes mobile hotspots (locally administered MAC bit 0x02). */
     private static boolean isPermanentWifiBssid(String mac) {
         if (mac == null || mac.length() < 2) return false;
         if ("02:00:00:00:00:00".equals(mac) || "00:00:00:00:00:00".equals(mac)) return false;
@@ -728,10 +914,6 @@ public final class ProximityGyroController implements LocationListener, SensorEv
         }
     }
 
-    /**
-     * Filters out rotating random-MAC phones/earbuds (Apple/Google/Samsung/Microsoft unnamed adverts)
-     * while keeping real intercom panels, fixed beacons, smart meters, and named devices!
-     */
     private static boolean isStableBleBeacon(ScanResult sr) {
         if (sr == null) return false;
         ScanRecord rec = sr.getScanRecord();
@@ -740,11 +922,10 @@ public final class ProximityGyroController implements LocationListener, SensorEv
             return true;
         }
         if (rec != null) {
-            // Skip unnamed rotating phone adverts: Apple (0x004C), Google (0x00E0), Microsoft (0x0006), Samsung (0x0075)
-            if (rec.getManufacturerSpecificData(0x004C) != null) return false;
-            if (rec.getManufacturerSpecificData(0x00E0) != null) return false;
-            if (rec.getManufacturerSpecificData(0x0006) != null) return false;
-            if (rec.getManufacturerSpecificData(0x0075) != null) return false;
+            if (rec.getManufacturerSpecificData(0x004C) != null) return false; // Apple RPA
+            if (rec.getManufacturerSpecificData(0x00E0) != null) return false; // Google RPA
+            if (rec.getManufacturerSpecificData(0x0006) != null) return false; // Microsoft RPA
+            if (rec.getManufacturerSpecificData(0x0075) != null) return false; // Samsung phone RPA
         }
         return true;
     }
@@ -787,7 +968,7 @@ public final class ProximityGyroController implements LocationListener, SensorEv
     }
 
     // ------------------------------------------------------------------ BLE & WI-FI ENGINE
-    private void onBleSeen(String mac, int rssi) {
+    private void onBleSeen(String mac, String devName, int rssi) {
         long nowEl = SystemClock.elapsedRealtime();
         if (calibTarget == 1) {
             synchronized (calibBle) {
@@ -797,25 +978,46 @@ public final class ProximityGyroController implements LocationListener, SensorEv
                     calibBle.put(mac, list);
                 }
                 if (list.size() < 30) list.add(rssi);
+                if (devName != null && !devName.isEmpty()) {
+                    calibBleNames.put(mac, devName);
+                }
             }
         }
+
+        // Also match named beacons if MAC ever rotated!
+        String matchedKey = mac;
+        if (!anchorBle.containsKey(mac) && devName != null && !devName.isEmpty()) {
+            for (Map.Entry<String, String> ne : anchorBleNames.entrySet()) {
+                if (devName.equals(ne.getValue())) {
+                    matchedKey = ne.getKey();
+                    break;
+                }
+            }
+        }
+
         synchronized (liveBle) {
-            RssiSample s = liveBle.get(mac);
+            RssiSample s = liveBle.get(matchedKey);
             if (s == null) {
-                liveBle.put(mac, new RssiSample(rssi, nowEl));
+                liveBle.put(matchedKey, new RssiSample(rssi, nowEl));
             } else {
-                s.emaRssi = s.emaRssi * 0.55f + rssi * 0.45f;
+                s.emaRssi = s.emaRssi * 0.50f + rssi * 0.50f;
                 s.lastSeenElapsedMs = nowEl;
                 s.count++;
             }
         }
+
+        // INSTANT SCREEN-OFF WAKE ON ANCHOR BLE HIT!
+        if (running && calibTarget == 0 && armedForReturn && anchorBle.containsKey(matchedKey)) {
+            acquirePulseWakeLock(6_000L);
+            lastMotionElapsedMs = nowEl;
+            mainHandler.post(() -> {
+                if (running && calibTarget == 0 && isRfBasedMode(Prefs.getProxMode(ctx))) {
+                    evaluateRfTick();
+                }
+            });
+        }
     }
 
-    /**
-     * Starts BLE scanning.
-     * CRITICAL ANDROID FIX: when screen-off / background monitoring (useFilters == true),
-     * we pass explicit ScanFilter per saved static MAC so Android 8.1-15 keeps delivering results with screen OFF!
-     */
     private void startBleScan(boolean lowLatency, boolean useFilters) {
         if (!hasBleScanPermission(ctx)) return;
         if (useFilters && anchorBle.isEmpty()) {
@@ -839,15 +1041,24 @@ public final class ProximityGyroController implements LocationListener, SensorEv
                         filters.add(new ScanFilter.Builder().setDeviceAddress(mac).build());
                     } catch (Exception ignored) {}
                 }
+                for (String nm : anchorBleNames.values()) {
+                    if (nm != null && !nm.isEmpty()) {
+                        try {
+                            filters.add(new ScanFilter.Builder().setDeviceName(nm).build());
+                        } catch (Exception ignored) {}
+                    }
+                }
                 if (filters.isEmpty()) return;
             }
 
-            ScanSettings settings = new ScanSettings.Builder()
+            ScanSettings.Builder sb = new ScanSettings.Builder()
                 .setScanMode(lowLatency ? ScanSettings.SCAN_MODE_LOW_LATENCY : ScanSettings.SCAN_MODE_BALANCED)
                 .setReportDelay(0L)
-                .build();
+                .setCallbackType(ScanSettings.CALLBACK_TYPE_ALL_MATCHES)
+                .setMatchMode(ScanSettings.MATCH_MODE_AGGRESSIVE)
+                .setNumOfMatches(ScanSettings.MATCH_NUM_MAX_ADVERTISEMENT);
 
-            bleScanner.startScan(filters, settings, bleCallback);
+            bleScanner.startScan(filters, sb.build(), bleCallback);
             bleScanning = true;
             bleLowLatency = lowLatency;
             bleFilteredMode = useFilters;
@@ -863,21 +1074,24 @@ public final class ProximityGyroController implements LocationListener, SensorEv
         bleScanning = false;
     }
 
-    private void registerWifiReceiver() {
-        if (wifiReceiverReg) return;
+    private void registerSystemReceivers() {
+        if (receiversReg) return;
         try {
-            IntentFilter f = new IntentFilter(WifiManager.SCAN_RESULTS_AVAILABLE_ACTION);
-            // System broadcast on Android 13+: MUST use RECEIVER_EXPORTED!
-            if (Build.VERSION.SDK_INT >= 33) ctx.registerReceiver(wifiReceiver, f, Context.RECEIVER_EXPORTED);
-            else ctx.registerReceiver(wifiReceiver, f);
-            wifiReceiverReg = true;
+            IntentFilter f = new IntentFilter();
+            f.addAction(WifiManager.SCAN_RESULTS_AVAILABLE_ACTION);
+            f.addAction(Intent.ACTION_SCREEN_ON);
+            f.addAction(Intent.ACTION_SCREEN_OFF);
+            f.addAction(Intent.ACTION_USER_PRESENT);
+            if (Build.VERSION.SDK_INT >= 33) ctx.registerReceiver(systemReceiver, f, Context.RECEIVER_EXPORTED);
+            else ctx.registerReceiver(systemReceiver, f);
+            receiversReg = true;
         } catch (Exception ignored) {}
     }
 
-    private void unregisterWifiReceiver() {
-        if (!wifiReceiverReg) return;
-        try { ctx.unregisterReceiver(wifiReceiver); } catch (Exception ignored) {}
-        wifiReceiverReg = false;
+    private void unregisterSystemReceivers() {
+        if (!receiversReg) return;
+        try { ctx.unregisterReceiver(systemReceiver); } catch (Exception ignored) {}
+        receiversReg = false;
     }
 
     @SuppressWarnings("deprecation")
@@ -888,29 +1102,22 @@ public final class ProximityGyroController implements LocationListener, SensorEv
         if (force) {
             minInterval = 3_000L;
         } else if (onHomeWifiNow) {
-            // Sitting at home on Home Wi-Fi: don't burn Android's 4/2min scan quota!
             minInterval = 60_000L;
         } else if (armedForReturn && (wifiMatched >= 1 || bleMatched >= 1 || forceTestArm)) {
-            // APPROACHING ENTRANCE! Use reserved scan quota in fast burst!
-            minInterval = 7_000L;
+            minInterval = 5_000L;
         } else if (armedForReturn) {
-            // Away & armed: conserve tokens (OS auto-connect scan also runs every ~12-15s)
-            minInterval = 32_000L;
+            minInterval = 14_000L;
         } else {
-            // Recently at entrance, waiting to arm after leaving
             minInterval = 18_000L;
         }
         if ((nowEl - lastWifiScanReqElapsedMs) < minInterval) return;
         lastWifiScanReqElapsedMs = nowEl;
         try {
-            wifiMgr.startScan();
+            boolean accepted = wifiMgr.startScan();
+            wifiThrottled = !accepted;
         } catch (Exception ignored) {}
     }
 
-    /**
-     * Reads OS Wi-Fi scan cache using TRUE ScanResult.timestamp (elapsedRealtime)
-     * so stale cached networks from 5 minutes ago NEVER masquerade as fresh signals!
-     */
     private void ingestWifiScanResults(boolean forCalibration) {
         if (wifiMgr == null || !hasFineLocationPermission(ctx)) return;
         try {
@@ -926,12 +1133,10 @@ public final class ProximityGyroController implements LocationListener, SensorEv
                 int rssi = sr.level;
                 if (rssi < -96 || rssi > -10) continue;
 
-                // True scan time in elapsedRealtime ms (sr.timestamp is microseconds since boot)
                 long scanEl = (sr.timestamp > 0L) ? (sr.timestamp / 1000L) : nowEl;
                 if (scanEl > nowEl + 5_000L) scanEl = nowEl;
                 if (scanEl > newestSeenEl) newestSeenEl = scanEl;
 
-                // Ignore very stale cache entries (> 75s old) during live tracking!
                 long ageMs = Math.max(0L, nowEl - scanEl);
                 if (!forCalibration && ageMs > 75_000L) continue;
 
@@ -951,7 +1156,6 @@ public final class ProximityGyroController implements LocationListener, SensorEv
                     if (s == null) {
                         liveWifi.put(bssid, new RssiSample(rssi, scanEl));
                     } else if (scanEl > s.lastSeenElapsedMs) {
-                        // Only update EMA when we got a NEWER actual scan!
                         s.emaRssi = s.emaRssi * 0.45f + rssi * 0.55f;
                         s.lastSeenElapsedMs = scanEl;
                         s.count++;
@@ -966,10 +1170,6 @@ public final class ProximityGyroController implements LocationListener, SensorEv
         } catch (SecurityException ignored) {}
     }
 
-    /**
-     * Evaluates Wi-Fi + Static BLE entrance match every 1.5s.
-     * ZERO GPS dependency, ZERO weather-drifting barometer blocker, ZERO standing-still step blocker!
-     */
     private void evaluateRfTick() {
         if (!running || calibTarget != 0) return;
         if (anchorWifi.isEmpty() && anchorBle.isEmpty()) return;
@@ -978,8 +1178,13 @@ public final class ProximityGyroController implements LocationListener, SensorEv
         long nowWall = System.currentTimeMillis();
 
         onHomeWifiNow = isConnectedToHomeWifi();
+        if (prevOnHomeWifi && !onHomeWifiNow) {
+            // Just disconnected from Home Wi-Fi -> user is leaving the apartment!
+            leftHomeWifiElapsedMs = nowEl;
+            lastMotionElapsedMs = nowEl;
+        }
+        prevOnHomeWifi = onHomeWifiNow;
 
-        // Keep BLE filtered scan alive (if we have static BLE beacons) & read fresh Wi-Fi cache
         boolean approachFast = armedForReturn && (wifiMatched >= 1 || bleMatched >= 1 || forceTestArm);
         startBleScan(approachFast, true);
         ingestWifiScanResults(false);
@@ -989,7 +1194,7 @@ public final class ProximityGyroController implements LocationListener, SensorEv
             wifiAgeSec = (int) Math.max(0L, (nowEl - lastFreshWifiElapsedMs) / 1000L);
         }
 
-        // 1. Weighted Asymmetric Gaussian Wi-Fi similarity (backbone!)
+        // 1. Weighted Asymmetric Gaussian Wi-Fi similarity
         double wifiNum = 0.0, wifiDen = 0.0;
         int wMatch = 0;
         int strongWifiClose = 0;
@@ -1016,7 +1221,7 @@ public final class ProximityGyroController implements LocationListener, SensorEv
         }
         double wifiScore = (wifiDen > 0.0) ? (wifiNum / wifiDen) : 0.0;
 
-        // 2. Weighted Asymmetric Gaussian Static BLE similarity (fast 1s booster!)
+        // 2. Weighted Asymmetric Gaussian Static BLE similarity
         double bleNum = 0.0, bleDen = 0.0;
         int bMatch = 0;
         int strongBleClose = 0;
@@ -1043,7 +1248,11 @@ public final class ProximityGyroController implements LocationListener, SensorEv
         }
         double bleScore = (bleDen > 0.0) ? (bleNum / bleDen) : 0.0;
 
-        // 3. Optional Apartment Contrast Score (prevents false trigger inside your apartment!)
+        if (wMatch > 0 || bMatch > 0) {
+            lastAnyAnchorSeenElapsedMs = nowEl;
+        }
+
+        // 3. Optional Apartment Contrast Score
         double homeScore = 0.0;
         if (!homeWifi.isEmpty()) {
             double hNum = 0.0, hDen = 0.0;
@@ -1065,7 +1274,7 @@ public final class ProximityGyroController implements LocationListener, SensorEv
         }
         homeMatchPct = Math.max(0, Math.min(100, (int) Math.round(homeScore * 100.0)));
 
-        // 4. Adaptive Fusion: BLE is a TURBO BOOSTER, NEVER drags down Wi-Fi!
+        // 4. Adaptive Fusion: BLE accelerates unlock to <1s, NEVER drags down Wi-Fi!
         double fused;
         if (!anchorWifi.isEmpty() && !anchorBle.isEmpty()) {
             if (bMatch > 0) {
@@ -1074,7 +1283,6 @@ public final class ProximityGyroController implements LocationListener, SensorEv
                     fused = Math.max(fused, bleScore);
                 }
             } else {
-                // No BLE currently heard: rely 100% on permanent Wi-Fi BSSIDs!
                 fused = wifiScore;
             }
         } else if (!anchorWifi.isEmpty()) {
@@ -1090,7 +1298,6 @@ public final class ProximityGyroController implements LocationListener, SensorEv
         int mode = Prefs.getProxMode(ctx);
         int thresh = getRfThresholdPct();
 
-        // Gesture mode gated by RF entrance proximity
         if (mode == Prefs.PROX_MODE_GPS_GYRO) {
             boolean near = (rfMatchPct >= 30 || wMatch >= 2 || bMatch >= 1) && !onHomeWifiNow;
             inZone = near;
@@ -1102,45 +1309,50 @@ public final class ProximityGyroController implements LocationListener, SensorEv
             return;
         }
 
-        // Apartment guard: never unlock if connected to Home Wi-Fi OR clearly inside apartment!
         boolean blockedByHome = onHomeWifiNow
             || (!homeWifi.isEmpty() && homeMatchPct >= 62 && homeMatchPct >= rfMatchPct - 6);
 
         if (onHomeWifiNow) {
-            // While connected to Home Wi-Fi, disarm so walking around apartment never fires
             if (!forceTestArm) {
                 armedForReturn = false;
                 lowMatchSinceElapsedMs = 0L;
             }
             highMatchStreak = 0;
             inZone = false;
+            updatePocketWakeLock();
             emitStatus(buildRfStatusLine(), true);
             return;
         }
 
-        // 5. Arming state machine: arms after leaving (RF <= 20% for 15s) — NO GPS required!
-        if (!forceTestArm) {
-            if (rfMatchPct <= 20) {
+        // 5. Bulletproof Arming (works even when Samsung throttled Wi-Fi while away!)
+        if (!forceTestArm && !armedForReturn) {
+            boolean freshLow = (rfMatchPct <= 20) && (wifiAgeSec >= 0 && wifiAgeSec <= 55);
+            boolean goneLongEnough = (lastAnyAnchorSeenElapsedMs > 0L
+                && (nowEl - lastAnyAnchorSeenElapsedMs) >= 120_000L && rfMatchPct <= 15);
+            boolean leftHomeAndGone = (leftHomeWifiElapsedMs > 0L
+                && (nowEl - leftHomeWifiElapsedMs) >= 45_000L && rfMatchPct <= 25);
+
+            if (freshLow) {
                 if (lowMatchSinceElapsedMs == 0L) lowMatchSinceElapsedMs = nowEl;
-                if (!armedForReturn && (nowEl - lowMatchSinceElapsedMs) >= 15_000L) {
+                if ((nowEl - lowMatchSinceElapsedMs) >= 15_000L) {
                     armedForReturn = true;
                 }
-            } else {
+            } else if (goneLongEnough || leftHomeAndGone) {
+                armedForReturn = true;
+            } else if (rfMatchPct > 30) {
                 lowMatchSinceElapsedMs = 0L;
             }
         }
 
-        // 6. Trigger condition per mode
+        // 6. Trigger condition
         boolean matchedNow;
         if (mode == Prefs.PROX_MODE_WIFI_SIMPLE) {
-            // Simple Mode: >= 2 close entrance Wi-Fi APs OR >= 1 close static BLE beacon (or RF >= thresh - 10)
             matchedNow = !blockedByHome && (
                 strongWifiClose >= 2
                 || strongBleClose >= 1
                 || rfMatchPct >= Math.max(45, thresh - 10)
             );
         } else {
-            // RF Fingerprint Mode: RF >= threshold and not inside apartment!
             matchedNow = !blockedByHome && rfMatchPct >= thresh;
         }
 
@@ -1152,8 +1364,8 @@ public final class ProximityGyroController implements LocationListener, SensorEv
             inZone = false;
         }
 
-        // Fast 1-tick trigger if very strong match (or BLE instant hit), otherwise 2 consecutive ticks (~3s)
-        int neededStreak = (strongBleClose >= 1 || rfMatchPct >= Math.min(95, thresh + 12)) ? 1 : 2;
+        // Instant 1-tick open when armed & fresh match (so you NEVER wait at the door in pocket!)
+        int neededStreak = (strongBleClose >= 1 || rfMatchPct >= thresh || forceTestArm) ? 1 : 2;
         if (armedForReturn
             && highMatchStreak >= neededStreak
             && (nowWall - lastTriggerMs >= 40_000L)) {
@@ -1167,6 +1379,7 @@ public final class ProximityGyroController implements LocationListener, SensorEv
         } else {
             emitStatus(buildRfStatusLine(), true);
         }
+        updatePocketWakeLock();
     }
 
     private String buildRfStatusLine() {
@@ -1184,7 +1397,7 @@ public final class ProximityGyroController implements LocationListener, SensorEv
         }
         if (armedForReturn) {
             if (forceTestArm) return base + " • ⚡ ВЗВЕДЁН (ТЕСТ)";
-            return base + " • ВЗВЕДЁН";
+            return base + (wifiThrottled ? " • ВЗВЕДЁН (⚠ лимит Wi-Fi)" : " • ВЗВЕДЁН");
         }
         if (lowMatchSinceElapsedMs > 0L) {
             long secLeft = Math.max(1L, 15L - ((SystemClock.elapsedRealtime() - lowMatchSinceElapsedMs) / 1000L));
@@ -1204,15 +1417,11 @@ public final class ProximityGyroController implements LocationListener, SensorEv
 
         Sensor rot = sensorMgr.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR);
         if (rot == null) rot = sensorMgr.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR);
-        if (rot != null) {
-            sensorMgr.registerListener(this, rot, SensorManager.SENSOR_DELAY_GAME);
-        }
+        if (rot != null) sensorMgr.registerListener(this, rot, SensorManager.SENSOR_DELAY_GAME);
 
         Sensor linAcc = sensorMgr.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION);
         hasLinearAccel = (linAcc != null);
-        if (linAcc != null) {
-            sensorMgr.registerListener(this, linAcc, SensorManager.SENSOR_DELAY_GAME);
-        }
+        if (linAcc != null) sensorMgr.registerListener(this, linAcc, SensorManager.SENSOR_DELAY_GAME);
 
         Sensor hwStep = hasActivityPermission(ctx) ? sensorMgr.getDefaultSensor(Sensor.TYPE_STEP_DETECTOR) : null;
         if (hwStep != null) {
@@ -1223,16 +1432,12 @@ public final class ProximityGyroController implements LocationListener, SensorEv
         }
         if (!usingHwStepDetector || !hasLinearAccel) {
             Sensor acc = sensorMgr.getDefaultSensor(Sensor.TYPE_ACCELEROMETER);
-            if (acc != null) {
-                sensorMgr.registerListener(this, acc, SensorManager.SENSOR_DELAY_GAME);
-            }
+            if (acc != null) sensorMgr.registerListener(this, acc, SensorManager.SENSOR_DELAY_GAME);
         }
 
         Sensor baro = sensorMgr.getDefaultSensor(Sensor.TYPE_PRESSURE);
         hasBarometer = (baro != null);
-        if (baro != null) {
-            sensorMgr.registerListener(this, baro, SensorManager.SENSOR_DELAY_NORMAL);
-        }
+        if (baro != null) sensorMgr.registerListener(this, baro, SensorManager.SENSOR_DELAY_NORMAL);
     }
 
     private void stopImuSensors() {
@@ -1333,9 +1538,7 @@ public final class ProximityGyroController implements LocationListener, SensorEv
             float raw = event.values[0];
             if (raw > 100f) {
                 currentPressure = (currentPressure < 100f) ? raw : (currentPressure * 0.85f + raw * 0.15f);
-                if (anchorPressure > 100f) {
-                    posZ = SensorManager.getAltitude(anchorPressure, currentPressure);
-                }
+                if (anchorPressure > 100f) posZ = SensorManager.getAltitude(anchorPressure, currentPressure);
             }
             return;
         }
@@ -1417,15 +1620,10 @@ public final class ProximityGyroController implements LocationListener, SensorEv
 
         float pushMag = (float) Math.hypot(stepPushEast, stepPushNorth);
         if (pushMag > 0.35f) {
-            if (vx * stepPushEast + vy * stepPushNorth < 0f) {
-                vx = -vx;
-                vy = -vy;
-            }
+            if (vx * stepPushEast + vy * stepPushNorth < 0f) { vx = -vx; vy = -vy; }
         } else if (hasWalkVec && (vx * walkVecX + vy * walkVecY < 0f)) {
-            vx = -vx;
-            vy = -vy;
+            vx = -vx; vy = -vy;
         }
-
         outUnitXY[0] = vx;
         outUnitXY[1] = vy;
         return true;
@@ -1433,9 +1631,7 @@ public final class ProximityGyroController implements LocationListener, SensorEv
 
     private void onStepDetected() {
         long nowMs = System.currentTimeMillis();
-        if (lastStepTimeMs > 0L && (nowMs - lastStepTimeMs) > 2500L) {
-            reverseStepStreak = 0;
-        }
+        if (lastStepTimeMs > 0L && (nowMs - lastStepTimeMs) > 2500L) reverseStepStreak = 0;
         lastStepTimeMs = nowMs;
         totalSteps++;
 
@@ -1446,41 +1642,29 @@ public final class ProximityGyroController implements LocationListener, SensorEv
         if (extractPcaWalkingDirection(pcaDir)) {
             float ux = pcaDir[0], uy = pcaDir[1];
             if (!hasWalkVec) {
-                walkVecX = ux;
-                walkVecY = uy;
-                hasWalkVec = true;
-                reverseStepStreak = 0;
+                walkVecX = ux; walkVecY = uy; hasWalkVec = true; reverseStepStreak = 0;
             } else {
                 float dot = walkVecX * ux + walkVecY * uy;
                 if (dot < -0.25f) {
                     reverseStepStreak++;
-                    if (reverseStepStreak >= 2) {
-                        walkVecX = ux;
-                        walkVecY = uy;
-                        reverseStepStreak = 0;
-                    }
+                    if (reverseStepStreak >= 2) { walkVecX = ux; walkVecY = uy; reverseStepStreak = 0; }
                 } else {
                     reverseStepStreak = 0;
                     float nx = 0.55f * walkVecX + 0.45f * ux;
                     float ny = 0.55f * walkVecY + 0.45f * uy;
                     float nLen = (float) Math.hypot(nx, ny);
-                    if (nLen > 0.01f) {
-                        walkVecX = nx / nLen;
-                        walkVecY = ny / nLen;
-                    }
+                    if (nLen > 0.01f) { walkVecX = nx / nLen; walkVecY = ny / nLen; }
                 }
             }
         }
         stepPushEast *= 0.25f;
         stepPushNorth *= 0.25f;
-
         if (!anchored) return;
 
         float stepLen = Prefs.getProxStepMeters(ctx);
         float dirX, dirY;
         if (hasWalkVec) {
-            dirX = walkVecX;
-            dirY = walkVecY;
+            dirX = walkVecX; dirY = walkVecY;
             float deg = (float) Math.toDegrees(Math.atan2(dirX, dirY));
             if (deg < 0f) deg += 360f;
             headingDeg = deg;
@@ -1561,9 +1745,26 @@ public final class ProximityGyroController implements LocationListener, SensorEv
         emitStatus("🔓 " + reason, true);
         vibrateConfirm();
         if (callback != null) callback.onAutoDoorTriggered(reason);
+
+        // CRITICAL SAMSUNG FIX: Hold a 12-second WakeLock across the HTTPS door-open call
+        // so the CPU NEVER goes to sleep mid-TLS-handshake while the phone is locked in pocket!
+        PowerManager.WakeLock openWl = null;
+        if (powerMgr != null) {
+            try {
+                openWl = powerMgr.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "domru:door_http");
+                openWl.acquire(12_000L);
+            } catch (Exception ignored) {}
+        }
+        final PowerManager.WakeLock wlFinal = openWl;
         new Thread(() -> {
-            boolean ok = DomruApi.openDoor(ctx);
-            emitStatus(ok ? ("✓ " + reason) : "✕ Ошибка открытия двери", true);
+            try {
+                boolean ok = DomruApi.openDoor(ctx);
+                emitStatus(ok ? ("✓ " + reason) : "✕ Ошибка открытия двери", true);
+            } finally {
+                if (wlFinal != null) {
+                    try { if (wlFinal.isHeld()) wlFinal.release(); } catch (Exception ignored) {}
+                }
+            }
         }, "AutoDoorOpen").start();
     }
 
@@ -1593,9 +1794,9 @@ public final class ProximityGyroController implements LocationListener, SensorEv
         if (now - lastEmitMs < 240L) return;
         int mode = Prefs.getProxMode(ctx);
         if (isRfBasedMode(mode)) {
-            emitStatus(anchored ? buildRfStatusLine() : "Нажмите «Запомнить подъезд» у двери", false);
+            emitStatus(anchored ? buildRfStatusLine() : "Нажмите «1. Запомнить подъезд» у двери", false);
         } else {
-            emitStatus(anchored ? buildImuStatusLine() : "Нажмите «Запомнить подъезд» у двери", false);
+            emitStatus(anchored ? buildImuStatusLine() : "Нажмите «1. Запомнить подъезд» у двери", false);
         }
     }
 
@@ -1630,6 +1831,7 @@ public final class ProximityGyroController implements LocationListener, SensorEv
         t.hasHomeProfile = !homeWifi.isEmpty() || (homeConnectedBssid != null && !homeConnectedBssid.isEmpty());
         t.onHomeWifi = onHomeWifiNow;
         t.wifiAgeSec = wifiAgeSec;
+        t.wifiThrottled = wifiThrottled;
         callback.onTelemetry(t);
     }
 

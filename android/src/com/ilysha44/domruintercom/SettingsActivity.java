@@ -49,7 +49,7 @@ import java.util.List;
 import java.util.Locale;
 
 public final class SettingsActivity extends Activity {
-    public static final String APP_VERSION = "2.2.0";
+    public static final String APP_VERSION = "2.3.0";
     public static final String GITHUB_REPO = "Ilysha44/domru-intercom-pro";
     public static final String EXTRA_ADD_ACCOUNT = "add_account";
 
@@ -186,9 +186,10 @@ public final class SettingsActivity extends Activity {
             boolean hasHomeRf = intent.getBooleanExtra("has_home_rf", false);
             boolean onHomeWifi = intent.getBooleanExtra("on_home_wifi", false);
             int wifiAgeSec = intent.getIntExtra("wifi_age_s", -1);
+            boolean wifiThrottled = intent.getBooleanExtra("wifi_throttled", false);
             updateImuUi(st, x, y, z, heading, steps, inZone, armed, anchored, hasBaro,
                 gpsDist, rfMode, calibrating, rfPct, rfThresh, bleM, bleT, wifiM, wifiT,
-                homePct, hasHomeRf, onHomeWifi, wifiAgeSec);
+                homePct, hasHomeRf, onHomeWifi, wifiAgeSec, wifiThrottled);
         }
     };
 
@@ -1268,6 +1269,9 @@ public final class SettingsActivity extends Activity {
 
         battOptBtn = btn(card, "🔋 Отключить сон / оптимизацию батареи", "#172033", "#2b3b5c", "#cbd5e1");
         battOptBtn.setOnClickListener(v -> requestIgnoreBatteryOpt());
+
+        Button devWifiBtn = btn(card, "⚡ Убрать лимит Wi-Fi в фоне (Для разработчиков)", "#172033", "#2b3b5c", "#93c5fd");
+        devWifiBtn.setOnClickListener(v -> openDevWifiThrottleSettings());
     }
 
     // =========================================================================
@@ -1535,6 +1539,16 @@ public final class SettingsActivity extends Activity {
         }
     }
 
+    private void openDevWifiThrottleSettings() {
+        try {
+            startActivity(new Intent(Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS));
+            Toast.makeText(this, "Найдите «Ограничение сканирования Wi-Fi» и ВЫКЛЮЧИТЕ его!", Toast.LENGTH_LONG).show();
+        } catch (Exception e) {
+            Toast.makeText(this, "Включите «Параметры разработчика» (7 раз по Номеру сборки), затем выключите «Ограничение сканирования Wi-Fi»", Toast.LENGTH_LONG).show();
+            try { startActivity(new Intent(Settings.ACTION_DEVICE_INFO_SETTINGS)); } catch (Exception ignored) {}
+        }
+    }
+
     private void refreshProxHealthBadges() {
         if (proxHealthLbl == null) return;
         boolean locOk = ProximityGyroController.hasFineLocationPermission(this);
@@ -1583,7 +1597,7 @@ public final class SettingsActivity extends Activity {
         boolean inZone, boolean armed, boolean anchored, boolean hasBaro,
         float gpsDist, boolean rfMode, boolean calibrating, int rfPct, int rfThresh,
         int bleM, int bleT, int wifiM, int wifiT,
-        int homePct, boolean hasHomeRf, boolean onHomeWifi, int wifiAgeSec
+        int homePct, boolean hasHomeRf, boolean onHomeWifi, int wifiAgeSec, boolean wifiThrottled
     ) {
         if (proxLiveStatusLbl != null && st != null && !st.isEmpty()) {
             proxLiveStatusLbl.setText("Статус: " + st);
@@ -1595,9 +1609,10 @@ public final class SettingsActivity extends Activity {
             if (rfMode || calibrating) {
                 String ageStr = (wifiAgeSec >= 0) ? (wifiAgeSec + "с назад") : "—";
                 String homeStr = onHomeWifi ? "На дом. Wi-Fi" : (hasHomeRf ? ("Квартира " + homePct + "%") : "не задана");
+                String thrStr = wifiThrottled ? " • ⚠ Лимит Wi-Fi" : "";
                 proxCoordsLbl.setText(String.format(
-                    Locale.US, "Wi-Fi: %d/%d (%s) • BLE: %d/%d • Дом: %s",
-                    wifiM, wifiT, ageStr, bleM, bleT, homeStr
+                    Locale.US, "Wi-Fi: %d/%d (%s) • BLE: %d/%d • Дом: %s%s",
+                    wifiM, wifiT, ageStr, bleM, bleT, homeStr, thrStr
                 ));
             } else {
                 String zStr = hasBaro ? String.format(Locale.US, "%+.1f м", z) : "нет баро";
@@ -1633,7 +1648,7 @@ public final class SettingsActivity extends Activity {
                 t.inZone, t.armedForReturn, t.anchored, t.hasBarometer,
                 t.gpsDistMeters, t.rfMode, t.calibrating, t.rfMatchPct, t.rfThresholdPct,
                 t.bleMatched, t.bleTotal, t.wifiMatched, t.wifiTotal,
-                t.homeMatchPct, t.hasHomeProfile, t.onHomeWifi, t.wifiAgeSec
+                t.homeMatchPct, t.hasHomeProfile, t.onHomeWifi, t.wifiAgeSec, t.wifiThrottled
             );
         }
     }

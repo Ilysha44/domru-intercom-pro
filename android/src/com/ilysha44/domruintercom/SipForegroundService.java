@@ -60,6 +60,7 @@ public final class SipForegroundService extends Service {
     public static void anchorCurrentPositionNow(Context ctx) {
         SipForegroundService svc = instance;
         if (svc != null && svc.proxController != null) {
+            svc.promoteForeground(sipRegistered);
             svc.proxController.anchorHere();
             return;
         }
@@ -73,6 +74,7 @@ public final class SipForegroundService extends Service {
     public static void anchorHomeApartmentNow(Context ctx) {
         SipForegroundService svc = instance;
         if (svc != null && svc.proxController != null) {
+            svc.promoteForeground(sipRegistered);
             svc.proxController.anchorHomeApartment();
             return;
         }
@@ -86,6 +88,7 @@ public final class SipForegroundService extends Service {
     public static void forceArmForTestNow(Context ctx) {
         SipForegroundService svc = instance;
         if (svc != null && svc.proxController != null) {
+            svc.promoteForeground(sipRegistered);
             svc.proxController.forceArmForTest();
             return;
         }
@@ -161,6 +164,7 @@ public final class SipForegroundService extends Service {
                 st.putExtra("has_home_rf", t.hasHomeProfile);
                 st.putExtra("on_home_wifi", t.onHomeWifi);
                 st.putExtra("wifi_age_s", t.wifiAgeSec);
+                st.putExtra("wifi_throttled", t.wifiThrottled);
                 sendBroadcast(st);
             }
 
@@ -194,6 +198,12 @@ public final class SipForegroundService extends Service {
         }
         promoteForeground(sipRegistered);
         String act = (intent != null) ? intent.getAction() : null;
+        if (ProximityGyroController.ACTION_PROX_WAKE_TICK.equals(act)) {
+            if (proxController != null) {
+                proxController.onWakePulse();
+            }
+            return START_STICKY;
+        }
         if (ACTION_ANCHOR_POS.equals(act)) {
             if (proxController != null) {
                 proxController.anchorHere();
@@ -397,13 +407,17 @@ public final class SipForegroundService extends Service {
     private Notification buildServiceNotification(boolean online) {
         Intent i = new Intent(this, MainActivity.class);
         PendingIntent pi = PendingIntent.getActivity(this, 0, i, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-        String text = online ? "SIP онлайн • Мгновенный вызов" : "Подключение к домофону...";
+        Intent openIntent = new Intent(this, CallActionReceiver.class);
+        openIntent.setAction(CallActionReceiver.ACTION_OPEN);
+        PendingIntent openPi = PendingIntent.getBroadcast(this, 11, openIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+        String text = online ? "SIP онлайн • Автооткрытие активно" : "Подключение к домофону...";
         return new Notification.Builder(this, CH_SERVICE)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle(Prefs.getLabel(this))
             .setContentText(text)
             .setOngoing(true)
             .setContentIntent(pi)
+            .addAction(new Notification.Action.Builder(null, "🔓 Открыть", openPi).build())
             .build();
     }
 

@@ -76,6 +76,9 @@ jobs:
             "domru-intercom-pro-${GITHUB_REF_NAME}-source.zip" \
             --title "Дом.ру Интерком Pro ${GITHUB_REF_NAME}" \
             --notes "## Что нового в ${GITHUB_REF_NAME}
-          - **📱 Android APK (`DomruIntercomPro.apk`)**: полностью переписан трекер автооткрытия подъезда — **0% зависимости от GPS/ГЛОНАСС** (работает даже под городскими глушилками): постоянные Wi-Fi BSSID (отсеиваются мобильные точки и кэш по реальному `ScanResult.timestamp`) + статичные BLE-маяки с `ScanFilter` для скана при выключенном экране в кармане, защита от ложных дома («Запомнить квартиру» + проверка домашнего Wi-Fi), кнопка «⚡ Взвести сейчас» для быстрого теста, простой режим появления Wi-Fi/BLE и чеклист прав/батареи.
-          - **💻 Windows Desktop (`DomruIntercomPro-Windows.exe`)**: фоновый композитор 1080p-видео, `PhotoImage.paste()`, перетаскивание окна без лагов, плавный 60 FPS зум 1.0x–5.0x под курсором, мгновенные SIP-вызовы (~0.1с), мультикамера, архив 72ч и самообновление EXE с GitHub Releases. Python не нужен — достаточно [VLC 64-bit](https://www.videolan.org/vlc/).
+          - **📱 Android APK (`DomruIntercomPro.apk`) — фикс Samsung One UI / Android 14 с выключенным экраном в кармане**:
+            - `AlarmManager` (`ELAPSED_REALTIME_WAKEUP`) + аппаратный датчик `SIGNIFICANT_MOTION` + умный `PARTIAL_WAKE_LOCK` при подходе (таймер и HTTPS-запрос открытия двери больше не засыпают с погашенным экраном!).
+            - Корректное переподнятие `FOREGROUND_SERVICE_TYPE_LOCATION`, `ScanFilter` по MAC + имени BLE с `MATCH_MODE_AGGRESSIVE`, детектор лимита Wi-Fi сканов Android + кнопка быстрого перехода в Параметры разработчика.
+            - Новая плитка быстрых настроек в шторке Samsung **«Открыть подъезд»** (`TileService`) + кнопка **«🔓 Открыть»** в постоянном уведомлении.
+          - **💻 Windows Desktop (`DomruIntercomPro-Windows.exe`)**: фоновый композитор 1080p-видео, `PhotoImage.paste()`, плавный 60 FPS зум 1.0x–5.0x, перетаскивание без лагов, мгновенные SIP-вызовы и самообновление.
           - **📦 Исходный код**: чистый архив Desktop + Android прикреплён ниже."
