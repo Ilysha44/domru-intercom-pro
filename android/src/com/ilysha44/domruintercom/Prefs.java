@@ -308,6 +308,11 @@ public final class Prefs {
     public static float getProxStepMeters(Context ctx) { return sp(ctx).getFloat("prox_step_m", 0.72f); }
     public static int getProxMode(Context ctx) { return sp(ctx).getInt("prox_mode", PROX_MODE_RF_FUSION); }
     public static int getProxGyroSensitivity(Context ctx) { return sp(ctx).getInt("prox_gyro_sens", 1); }
+    /** 0 = Turbo (2-4s), 1 = Fast (5-8s), 2 = Eco (12-20s) */
+    public static int getProxWifiSpeed(Context ctx) { return sp(ctx).getInt("prox_wifi_speed", 0); }
+    public static void setProxWifiSpeed(Context ctx, int speed) {
+        sp(ctx).edit().putInt("prox_wifi_speed", Math.max(0, Math.min(2, speed))).apply();
+    }
 
     public static void saveProxSettings(
         Context ctx, boolean enabled, int radiusMeters, int awayMeters, float stepMeters, int mode, int gyroSensitivity

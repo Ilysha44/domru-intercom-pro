@@ -120,6 +120,7 @@ public final class ProximityGyroController implements LocationListener, SensorEv
 
     private PowerManager.WakeLock pocketWakeLock;
     private PowerManager.WakeLock pulseWakeLock;
+    private WifiManager.WifiLock approachWifiLock;
     private PendingIntent alarmWakePi;
 
     private boolean running = false;
@@ -247,7 +248,7 @@ public final class ProximityGyroController implements LocationListener, SensorEv
             int mode = Prefs.getProxMode(ctx);
             if (isRfBasedMode(mode) || mode == Prefs.PROX_MODE_GPS_GYRO) {
                 evaluateRfTick();
-                long nextMs = (onHomeWifiNow ? 6_000L : (armedForReturn ? 2_000L : 3_000L));
+                long nextMs = onHomeWifiNow ? 5_000L : (armedForReturn ? 1_000L : 2_000L);
                 mainHandler.postDelayed(this, nextMs);
             }
         }
@@ -397,13 +398,14 @@ public final class ProximityGyroController implements LocationListener, SensorEv
         } catch (Exception ignored) {}
     }
 
+    @SuppressWarnings("deprecation")
     private void updatePocketWakeLock() {
         if (powerMgr == null) return;
         long nowEl = SystemClock.elapsedRealtime();
         int mode = Prefs.getProxMode(ctx);
-        boolean activeMotion = (lastMotionElapsedMs > 0L && (nowEl - lastMotionElapsedMs) <= 180_000L);
+        boolean activeMotion = (lastMotionElapsedMs > 0L && (nowEl - lastMotionElapsedMs) <= 300_000L);
         boolean approaching = armedForReturn && (wifiMatched >= 1 || bleMatched >= 1 || forceTestArm);
-        // Hold bounded CPU WakeLock when away from Home Wi-Fi and actively walking/approaching (so Samsung NEVER freezes the timer!)
+        // Hold bounded CPU WakeLock when away from Home Wi-Fi and actively walking/approaching
         boolean wantHold = running && anchored && isRfBasedMode(mode) && !onHomeWifiNow
             && (approaching || (armedForReturn && activeMotion) || forceTestArm);
 
@@ -413,10 +415,26 @@ public final class ProximityGyroController implements LocationListener, SensorEv
                     pocketWakeLock = powerMgr.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "domru:prox_pocket");
                     pocketWakeLock.setReferenceCounted(false);
                 }
-                // Always bounded to 95s so it can NEVER leak forever!
-                pocketWakeLock.acquire(95_000L);
+                pocketWakeLock.acquire(120_000L);
             } else if (pocketWakeLock != null && pocketWakeLock.isHeld()) {
                 pocketWakeLock.release();
+            }
+        } catch (Exception ignored) {}
+
+        // Keep Wi-Fi radio in low-latency active mode ONLY while actively approaching (for ~1.2s fast scans!)
+        try {
+            boolean wantWifiLock = running && anchored && isRfBasedMode(mode) && !onHomeWifiNow && approaching;
+            if (wantWifiLock && wifiMgr != null) {
+                if (approachWifiLock == null) {
+                    int lockType = (Build.VERSION.SDK_INT >= 29)
+                        ? WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                        : WifiManager.WIFI_MODE_FULL_HIGH_PERF;
+                    approachWifiLock = wifiMgr.createWifiLock(lockType, "domru:wifi_approach");
+                    approachWifiLock.setReferenceCounted(false);
+                }
+                if (!approachWifiLock.isHeld()) approachWifiLock.acquire();
+            } else if (approachWifiLock != null && approachWifiLock.isHeld()) {
+                approachWifiLock.release();
             }
         } catch (Exception ignored) {}
     }
@@ -427,6 +445,9 @@ public final class ProximityGyroController implements LocationListener, SensorEv
         } catch (Exception ignored) {}
         try {
             if (pulseWakeLock != null && pulseWakeLock.isHeld()) pulseWakeLock.release();
+        } catch (Exception ignored) {}
+        try {
+            if (approachWifiLock != null && approachWifiLock.isHeld()) approachWifiLock.release();
         } catch (Exception ignored) {}
     }
 
@@ -469,8 +490,9 @@ public final class ProximityGyroController implements LocationListener, SensorEv
         if (alarmMgr == null || !running || !anchored) return;
         int mode = Prefs.getProxMode(ctx);
         if (!isRfBasedMode(mode)) return;
-        // 15s wake pulse when armed/away, 45s when home/at-door so CPU NEVER permanently freezes on Samsung!
-        long delayMs = onHomeWifiNow ? 60_000L : (armedForReturn ? 15_000L : 25_000L);
+        int spd = Prefs.getProxWifiSpeed(ctx);
+        long armedWake = (spd == 0) ? 5_000L : (spd == 1 ? 10_000L : 15_000L);
+        long delayMs = onHomeWifiNow ? 45_000L : (armedForReturn ? armedWake : 12_000L);
         long triggerAt = SystemClock.elapsedRealtime() + delayMs;
         PendingIntent pi = getWakeAlarmPi();
         try {
@@ -502,7 +524,7 @@ public final class ProximityGyroController implements LocationListener, SensorEv
         scheduleNextWakeAlarm();
         // Ensure handler ticker is also alive
         mainHandler.removeCallbacks(rfEvalTicker);
-        mainHandler.postDelayed(rfEvalTicker, armedForReturn ? 2_000L : 4_000L);
+        mainHandler.postDelayed(rfEvalTicker, armedForReturn ? 1_000L : 2_000L);
     }
 
     // ------------------------------------------------------------------ LIFECYCLE
@@ -1098,17 +1120,24 @@ public final class ProximityGyroController implements LocationListener, SensorEv
     private void triggerWifiScan(boolean force) {
         if (wifiMgr == null || !hasFineLocationPermission(ctx)) return;
         long nowEl = SystemClock.elapsedRealtime();
+        int spd = Prefs.getProxWifiSpeed(ctx); // 0=Turbo, 1=Fast, 2=Eco
         long minInterval;
         if (force) {
-            minInterval = 3_000L;
+            minInterval = 1_500L;
         } else if (onHomeWifiNow) {
-            minInterval = 60_000L;
+            minInterval = (spd == 0) ? 45_000L : 60_000L;
+        } else if (wifiThrottled) {
+            // Android throttled startScan(): gentle retry while relying on OS scans + BLE
+            minInterval = (armedForReturn && (wifiMatched >= 1 || bleMatched >= 1 || forceTestArm)) ? 8_000L : 18_000L;
         } else if (armedForReturn && (wifiMatched >= 1 || bleMatched >= 1 || forceTestArm)) {
-            minInterval = 5_000L;
+            // FINAL APPROACH BURST: 2.2s in Turbo mode!
+            minInterval = (spd == 0) ? 2_200L : (spd == 1 ? 4_500L : 8_000L);
         } else if (armedForReturn) {
-            minInterval = 14_000L;
+            // Walking outside / entering yard: 4.0s in Turbo mode!
+            minInterval = (spd == 0) ? 4_000L : (spd == 1 ? 8_000L : 16_000L);
         } else {
-            minInterval = 18_000L;
+            // Just left entrance, waiting to arm cleanly
+            minInterval = (spd == 0) ? 5_000L : (spd == 1 ? 10_000L : 16_000L);
         }
         if ((nowEl - lastWifiScanReqElapsedMs) < minInterval) return;
         lastWifiScanReqElapsedMs = nowEl;
@@ -1156,7 +1185,15 @@ public final class ProximityGyroController implements LocationListener, SensorEv
                     if (s == null) {
                         liveWifi.put(bssid, new RssiSample(rssi, scanEl));
                     } else if (scanEl > s.lastSeenElapsedMs) {
-                        s.emaRssi = s.emaRssi * 0.45f + rssi * 0.55f;
+                        // Asymmetric Fast-Rise EMA: ZERO lag when approaching the door!
+                        long gapMs = scanEl - s.lastSeenElapsedMs;
+                        if (rssi > s.emaRssi && (gapMs >= 10_000L || (rssi - s.emaRssi) >= 7.0f)) {
+                            s.emaRssi = rssi; // Instant snap on rising arrival signal!
+                        } else if (rssi > s.emaRssi) {
+                            s.emaRssi = s.emaRssi * 0.20f + rssi * 0.80f;
+                        } else {
+                            s.emaRssi = s.emaRssi * 0.35f + rssi * 0.65f;
+                        }
                         s.lastSeenElapsedMs = scanEl;
                         s.count++;
                     }
@@ -1195,6 +1232,8 @@ public final class ProximityGyroController implements LocationListener, SensorEv
         }
 
         // 1. Weighted Asymmetric Gaussian Wi-Fi similarity
+        // When fresh scans are actively arriving (wifiAgeSec <= 10s), prune disappeared APs after 18s for snappy arming/tracking!
+        long wifiExpiryMs = (!wifiThrottled && wifiAgeSec >= 0 && wifiAgeSec <= 10) ? 18_000L : 65_000L;
         double wifiNum = 0.0, wifiDen = 0.0;
         int wMatch = 0;
         int strongWifiClose = 0;
@@ -1204,7 +1243,7 @@ public final class ProximityGyroController implements LocationListener, SensorEv
                 double w = clamp((refRssi + 96.0) / 42.0, 0.20, 1.0);
                 wifiDen += w;
                 RssiSample cur = liveWifi.get(ref.getKey());
-                if (cur != null && (nowEl - cur.lastSeenElapsedMs) <= 65_000L) {
+                if (cur != null && (nowEl - cur.lastSeenElapsedMs) <= wifiExpiryMs) {
                     wMatch++;
                     float diff = cur.emaRssi - refRssi;
                     double sim;
@@ -1262,7 +1301,7 @@ public final class ProximityGyroController implements LocationListener, SensorEv
                     double w = clamp((refRssi + 96.0) / 42.0, 0.20, 1.0);
                     hDen += w;
                     RssiSample cur = liveWifi.get(ref.getKey());
-                    if (cur != null && (nowEl - cur.lastSeenElapsedMs) <= 65_000L) {
+                    if (cur != null && (nowEl - cur.lastSeenElapsedMs) <= wifiExpiryMs) {
                         float diff = cur.emaRssi - refRssi;
                         double sim = (diff >= -5.0f) ? 1.0
                             : Math.exp(-((diff + 5.0) * (diff + 5.0)) / (2.0 * 10.5 * 10.5));

@@ -49,7 +49,7 @@ import java.util.List;
 import java.util.Locale;
 
 public final class SettingsActivity extends Activity {
-    public static final String APP_VERSION = "2.3.0";
+    public static final String APP_VERSION = "2.3.1";
     public static final String GITHUB_REPO = "Ilysha44/domru-intercom-pro";
     public static final String EXTRA_ADD_ACCOUNT = "add_account";
 
@@ -134,7 +134,7 @@ public final class SettingsActivity extends Activity {
     private TextView proxLiveStatusLbl, proxCoordsLbl, proxHealthLbl;
     private ImuRadarView imuRadarView;
     private Switch swProxEnabled;
-    private Spinner proxModeSpinner, proxRadiusSpinner, proxAwaySpinner, proxStepSpinner, proxSensSpinner;
+    private Spinner proxModeSpinner, proxRadiusSpinner, proxAwaySpinner, proxStepSpinner, proxSensSpinner, proxWifiSpeedSpinner;
     private EditText eHomeLat, eHomeLon;
     private Button grabLocBtn, bgPermBtn, battOptBtn;
     private boolean pendingGrabAfterPerm = false;
@@ -1149,6 +1149,21 @@ public final class SettingsActivity extends Activity {
         mLp.bottomMargin = dp(8);
         card.addView(proxModeSpinner, mLp);
 
+        hintLabel(card, "Частота обработки Wi-Fi:");
+        proxWifiSpeedSpinner = new Spinner(this);
+        proxWifiSpeedSpinner.setBackground(UiKit.boxHex(this, "#161c2a", "#253047", 10));
+        String[] wifiSpdOpts = {
+            "Турбо: каждые 2–4с ★ (мгновенно)",
+            "Быстро: каждые 5–8с",
+            "Эконом: каждые 12–16с"
+        };
+        proxWifiSpeedSpinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, wifiSpdOpts));
+        proxWifiSpeedSpinner.setSelection(Prefs.getProxWifiSpeed(this));
+        bindAutoSaveSpinner(proxWifiSpeedSpinner);
+        LinearLayout.LayoutParams wsLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42));
+        wsLp.bottomMargin = dp(8);
+        card.addView(proxWifiSpeedSpinner, wsLp);
+
         LinearLayout r1 = new LinearLayout(this);
         r1.setOrientation(LinearLayout.HORIZONTAL);
         LinearLayout colRad = new LinearLayout(this);
@@ -1435,6 +1450,9 @@ public final class SettingsActivity extends Activity {
             this, proxOn, RADIUS_OPTS[rIdx], AWAY_OPTS[aIdx], STEP_OPTS[sIdx],
             proxMode, proxSensSpinner.getSelectedItemPosition()
         );
+        if (proxWifiSpeedSpinner != null) {
+            Prefs.setProxWifiSpeed(this, proxWifiSpeedSpinner.getSelectedItemPosition());
+        }
         hasUnsaved = false;
         if (restartService) {
             if (proxOn && (proxMode == Prefs.PROX_MODE_RF_FUSION || proxMode == Prefs.PROX_MODE_WIFI_SIMPLE)) {
