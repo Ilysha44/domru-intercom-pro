@@ -2042,6 +2042,7 @@ class IntercomProApp:
         """Start persistent TCP SIP listeners for all ready accounts (~100ms instant call alerts)."""
         self._stop_sip_listeners()
         cfg_dirty = False
+        any_failed = False
         for acc in list(get_ready_accounts(self.cfg)):
             if not self.running:
                 return
@@ -2056,6 +2057,7 @@ class IntercomProApp:
                 cfg_dirty = True
             creds = api.provision_sip_device(inst_id)
             if not creds or not self.running:
+                any_failed = True
                 continue
             listener = DomruSipListener(
                 acc_id=acc_id,
@@ -2065,6 +2067,7 @@ class IntercomProApp:
                 on_ring_start=lambda aid, cid: self.root.after(0, lambda: self._on_sip_ring_start(aid, cid)),
                 on_ring_end=lambda aid, cid: self.root.after(0, lambda: self._on_sip_ring_end(aid, cid)),
                 on_status_change=lambda aid, ok: self._on_sip_status(aid, ok),
+                on_auth_failed=lambda aid: self._schedule_sip_reprovision(aid),
             )
             self.sip_listeners[acc_id] = listener
             listener.start()
@@ -2073,6 +2076,45 @@ class IntercomProApp:
                 save_config(self.cfg)
             except Exception:
                 pass
+        if any_failed and self.running:
+            # Retry SIP provisioning in 15s if network wasn't ready at Windows boot
+            self.root.after(15000, lambda: threading.Thread(target=self._start_sip_listeners, daemon=True).start())
+
+    def _schedule_sip_reprovision(self, acc_id: str) -> None:
+        if not self.running:
+            return
+        threading.Thread(target=self._reprovision_single_sip, args=(acc_id,), daemon=True).start()
+
+    def _reprovision_single_sip(self, acc_id: str) -> None:
+        time.sleep(3.0)
+        if not self.running:
+            return
+        acc = next((a for a in get_ready_accounts(self.cfg) if str(a.get("id")) == acc_id), None)
+        api = self.account_apis.get(acc_id)
+        if not acc or not api or not acc.get("door_id"):
+            return
+        inst_id = str(acc.get("sip_installation_id") or str(uuid.uuid4())).strip()
+        creds = api.provision_sip_device(inst_id)
+        if not creds or not self.running:
+            return
+        old = self.sip_listeners.pop(acc_id, None)
+        if old:
+            try:
+                old.stop()
+            except Exception:
+                pass
+        listener = DomruSipListener(
+            acc_id=acc_id,
+            realm=creds["realm"],
+            login=creds["login"],
+            password=creds["password"],
+            on_ring_start=lambda aid, cid: self.root.after(0, lambda: self._on_sip_ring_start(aid, cid)),
+            on_ring_end=lambda aid, cid: self.root.after(0, lambda: self._on_sip_ring_end(aid, cid)),
+            on_status_change=lambda aid, ok: self._on_sip_status(aid, ok),
+            on_auth_failed=lambda aid: self._schedule_sip_reprovision(aid),
+        )
+        self.sip_listeners[acc_id] = listener
+        listener.start()
 
     def _on_sip_status(self, acc_id: str, ok: bool) -> None:
         self.sip_online[acc_id] = ok
@@ -2101,14 +2143,15 @@ class IntercomProApp:
                 tile.set_ringing(False)
 
     def _event_monitor_loop(self) -> None:
-        """Background sync for event history & fallback call monitor when SIP isn't online."""
+        """Background sync for event history & fast fallback call monitor when any account's SIP is offline."""
         while self.running:
-            any_sip = any(self.sip_online.values())
-            interval = 18 if any_sip else max(3, int(self.cfg.get("poll_interval_sec", 5)))
+            ready_accs = list(get_ready_accounts(self.cfg))
+            all_sip = bool(ready_accs) and all(self.sip_online.get(str(a["id"]), False) for a in ready_accs)
+            interval = 18 if all_sip else max(2, min(4, int(self.cfg.get("poll_interval_sec", 4))))
             time.sleep(interval)
             if not self.running:
                 continue
-            for acc in list(get_ready_accounts(self.cfg)):
+            for acc in ready_accs:
                 if not self.running:
                     break
                 acc_id = str(acc["id"])
@@ -2128,8 +2171,11 @@ class IntercomProApp:
                         if acc_id == str(self.active_account.get("id")):
                             self.call_events = calls
                             self.root.after(0, self._render_events_list)
-                        # Only fire alert from REST polling if SIP didn't already alert in last 45s
-                        if time.time() - self._last_sip_ring_ts.get(acc_id, 0) > 45:
+                        # Only fire alert from REST polling if:
+                        #  1) SIP didn't already alert in last 45s
+                        #  2) The call is actually FRESH (<= 22s old) — never ring AFTER user already opened door!
+                        call_age = abs(time.time() - float(newest.timestamp or 0))
+                        if (time.time() - self._last_sip_ring_ts.get(acc_id, 0) > 45) and call_age <= 22.0:
                             self.root.after(0, lambda a=acc, ev=newest: self._on_new_incoming_call(a, ev, from_sip=False))
                 except Exception:
                     pass

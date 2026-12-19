@@ -41,9 +41,13 @@ public final class DomruSipClient {
 
     private String localIp = "0.0.0.0";
     private int localPort = 5060;
+    private String contactIp = "0.0.0.0";
+    private int contactPort = 5060;
     private String regCallId = randStr(18);
     private String regTag = randStr(10);
     private int regCseq = 1;
+    private volatile long regPendingSinceMs = 0L;
+    private volatile long regIntervalMs = 55_000L;
 
     private static class InviteState {
         String callId, from, toTagged, cseq;
@@ -140,7 +144,9 @@ public final class DomruSipClient {
         sb.append("To: <sip:").append(login).append("@").append(realm).append(">\r\n");
         sb.append("Call-ID: ").append(regCallId).append("\r\n");
         sb.append("CSeq: ").append(cseq).append(" REGISTER\r\n");
-        sb.append("Contact: <sip:").append(login).append("@").append(localIp).append(":").append(localPort).append(";transport=tcp>\r\n");
+        String cip = (contactIp != null && !"0.0.0.0".equals(contactIp)) ? contactIp : localIp;
+        int cport = (contactPort > 0) ? contactPort : localPort;
+        sb.append("Contact: <sip:").append(login).append("@").append(cip).append(":").append(cport).append(";transport=tcp>\r\n");
         sb.append("Expires: 120\r\n");
         sb.append("User-Agent: DomruIntercomProAndroid/1.0\r\n");
         if (authHdr != null && !authHdr.isEmpty()) sb.append(authHdr).append("\r\n");
@@ -183,7 +189,9 @@ public final class DomruSipClient {
         sb.append("Call-ID: ").append(callId).append("\r\n");
         sb.append("CSeq: ").append(cseq).append("\r\n");
         if (withContact) {
-            sb.append("Contact: <sip:").append(login).append("@").append(localIp).append(":").append(localPort).append(";transport=tcp>\r\n");
+            String cip = (contactIp != null && !"0.0.0.0".equals(contactIp)) ? contactIp : localIp;
+            int cport = (contactPort > 0) ? contactPort : localPort;
+            sb.append("Contact: <sip:").append(login).append("@").append(cip).append(":").append(cport).append(";transport=tcp>\r\n");
         }
         sb.append("User-Agent: DomruIntercomProAndroid/1.0\r\n");
         sb.append("Content-Length: 0\r\n\r\n");
@@ -209,6 +217,15 @@ public final class DomruSipClient {
         }
 
         if (first.startsWith("SIP/2.0 ")) {
+            if (!vias.isEmpty()) {
+                String v0 = vias.get(0);
+                Matcher mip = Pattern.compile(";received=([0-9a-fA-F\\.:]+)").matcher(v0);
+                if (mip.find()) contactIp = mip.group(1);
+                Matcher mrp = Pattern.compile(";rport=(\\d+)").matcher(v0);
+                if (mrp.find()) {
+                    try { contactPort = Integer.parseInt(mrp.group(1)); } catch (Exception ignored) {}
+                }
+            }
             String[] p = first.split(" ");
             int code = p.length > 1 ? Integer.parseInt(p[1]) : 0;
             String cseq = hdrs.getOrDefault("cseq", "");
@@ -216,8 +233,18 @@ public final class DomruSipClient {
                 if (code == 401 || code == 407) {
                     String chal = hdrs.getOrDefault("www-authenticate", hdrs.getOrDefault("proxy-authenticate", ""));
                     regCseq++;
+                    regPendingSinceMs = System.currentTimeMillis();
                     sendRaw(buildRegister(regCseq, buildDigest(chal, "REGISTER", "sip:" + realm)));
                 } else if (code == 200) {
+                    regPendingSinceMs = 0L;
+                    String ch = hdrs.getOrDefault("contact", hdrs.getOrDefault("m", ""));
+                    Matcher me = Pattern.compile("(?i)expires=(\\d+)").matcher(ch);
+                    if (me.find()) {
+                        try {
+                            long sec = Long.parseLong(me.group(1));
+                            if (sec >= 20) regIntervalMs = Math.max(20_000L, Math.min(sec * 550L, 55_000L));
+                        } catch (Exception ignored) {}
+                    }
                     setRegistered(true);
                 }
             }
@@ -271,17 +298,22 @@ public final class DomruSipClient {
             try {
                 Socket s = new Socket();
                 s.connect(new InetSocketAddress(realm, 5060), 6000);
-                s.setSoTimeout(2500);
+                s.setSoTimeout(2000);
                 s.setKeepAlive(true);
+                s.setTcpNoDelay(true);
                 socket = s;
                 localIp = s.getLocalAddress().getHostAddress();
                 localPort = s.getLocalPort();
+                contactIp = localIp;
+                contactPort = localPort;
                 backoffMs = 2000;
 
                 regCallId = randStr(18);
                 regCseq = 1;
-                sendRaw(buildRegister(regCseq, null));
+                regIntervalMs = 55_000L;
                 long lastReg = System.currentTimeMillis();
+                regPendingSinceMs = lastReg;
+                sendRaw(buildRegister(regCseq, null));
                 long lastKa = lastReg;
 
                 ByteArrayOutputStream acc = new ByteArrayOutputStream();
@@ -289,11 +321,16 @@ public final class DomruSipClient {
 
                 while (running) {
                     long now = System.currentTimeMillis();
-                    if (now - lastReg >= 85_000L) {
+                    // 8s REGISTER ACK watchdog: kill zombie TCP sockets immediately!
+                    if (regPendingSinceMs > 0L && (now - regPendingSinceMs) > 8_000L) {
+                        break;
+                    }
+                    if (now - lastReg >= regIntervalMs) {
                         regCseq++;
+                        regPendingSinceMs = now;
                         sendRaw(buildRegister(regCseq, null));
                         lastReg = now;
-                    } else if (now - lastKa >= 25_000L) {
+                    } else if (now - lastKa >= 20_000L) {
                         sendRaw("\r\n\r\n".getBytes(StandardCharsets.UTF_8));
                         lastKa = now;
                     }

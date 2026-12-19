@@ -76,12 +76,9 @@ jobs:
             "domru-intercom-pro-${GITHUB_REF_NAME}-source.zip" \
             --title "Дом.ру Интерком Pro ${GITHUB_REF_NAME}" \
             --notes "## Что нового в ${GITHUB_REF_NAME}
-          - **📱 Android APK (`DomruIntercomPro.apk`) — вычистил 6 скрытых багов фоновой работы на Android 14 / Samsung One UI**:
-            - **Фикс #1 (`MainActivity.onResume`)**: открытие приложения больше НЕ перезапускает сервис и НЕ сбрасывает взвод/таймеры трекера.
-            - **Фикс #2 (`WakeLock` при уходе из дома)**: теперь CPU и `WifiLock` удерживаются сразу при выходе с домашнего Wi-Fi (в Турбо-режиме всегда вне дома, а дома на Wi-Fi — 0% расхода), так что трекер гарантированно взводится в кармане и не засыпает по дороге обратно!
-            - **Фикс #3 (`ProxWakeReceiver`)**: будильник `AlarmManager` переведён с заблокированного на Android 14 `getForegroundService()` на `PendingIntent.getBroadcast()` — работает 100% в фоне.
-            - **Фикс #4 (`WifiManager.registerScanResultsCallback`)**: современный callback Android 11–15 ловит каждый завершённый скан Wi-Fi мгновенно без задержек бродкастов.
-            - **Фикс #5 (Сохранение взвода)**: состояние `ВЗВЕДЁН` теперь сохраняется на диск (`Prefs`), не слетает при перезапуске процесса.
-            - **Фикс #6 (Прозрачность фона)**: живой статус `ВЗВЕДЁН / RF %` прямо в уведомлении на экране блокировки + встроенный **Лог фона** в Датчиках с кнопкой копирования.
-          - **💻 Windows Desktop (`DomruIntercomPro-Windows.exe`)**: фоновый композитор 1080p-видео, `PhotoImage.paste()`, плавный 60 FPS зум 1.0x–5.0x, перетаскивание без лагов, мгновенные SIP-вызовы и самообновление.
+          - **💻 Windows Desktop (`DomruIntercomPro-Windows.exe`) — фикс дикой задержки входящих звонков!**:
+            - **Watchdog зомби-сокетов SIP (8 сек)**: раньше после сна Windows или сброса NAT роутера TCP-сокет «зависал» как якобы онлайн, звонок пропускался и всплывал через 20–35с из REST-архива, когда дверь уже открыта. Теперь включён `SO_KEEPALIVE` (20с), `TCP_NODELAY`, детектор пробуждения ПК после сна и мгновенный реконнект за 1.5с, если сервер не прислал `200 OK` на `REGISTER` за 8 сек!
+            - **RFC 5626 NAT Contact (`received` / `rport`)** + перерегистрация каждые 55с + автоповтор при старте Windows без сети + фильтр устаревших REST-звонков (>22с), чтобы не звонило уже после открытия двери.
+          - **📱 Android APK (`DomruIntercomPro.apk`)**:
+            - Тот же 8с SIP-watchdog и NAT Contact fix в `DomruSipClient` + все 6 фиксов фоновой работы Samsung One UI / Android 14 (`ProxWakeReceiver`, `WakeLock` + `WifiLock` вне домашнего Wi-Fi, `registerScanResultsCallback`, сохранение взвода и живой «Лог фона»).
           - **📦 Исходный код**: чистый архив Desktop + Android прикреплён ниже."
