@@ -48,6 +48,8 @@ public final class SipForegroundService extends Service {
     private Ringtone ringtone;
     private PowerManager.WakeLock wakeLock;
     private ConnectivityManager.NetworkCallback netCallback;
+    private long lastNotifProxUpdateMs = 0L;
+    private String lastNotifSummary = "";
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Runnable autoStopRingRunnable = () -> stopAllRingingNow(this);
 
@@ -105,6 +107,37 @@ public final class SipForegroundService extends Service {
         i.setAction(ACTION_RESTART_SIP);
         if (Build.VERSION.SDK_INT >= 26) ctx.getApplicationContext().startForegroundService(i);
         else ctx.getApplicationContext().startService(i);
+    }
+
+    /** Starts service ONLY if not already alive (never resets armed/RF state on MainActivity.onResume!). */
+    public static void ensureRunning(Context ctx) {
+        if (!Prefs.isConfigured(ctx)) return;
+        SipForegroundService svc = instance;
+        if (svc != null) {
+            svc.promoteForeground(sipRegistered);
+            return;
+        }
+        startOrRefresh(ctx);
+    }
+
+    /** Called directly by ProxWakeReceiver (PendingIntent.getBroadcast) — NEVER blocked on Android 14! */
+    public static void dispatchWakePulse(Context ctx) {
+        SipForegroundService svc = instance;
+        if (svc != null && svc.proxController != null) {
+            svc.proxController.onWakePulse();
+            return;
+        }
+        if (!Prefs.isConfigured(ctx) || !Prefs.isProxEnabled(ctx)) return;
+        try {
+            Intent i = new Intent(ctx.getApplicationContext(), SipForegroundService.class);
+            i.setAction(ProximityGyroController.ACTION_PROX_WAKE_TICK);
+            if (Build.VERSION.SDK_INT >= 26) ctx.getApplicationContext().startForegroundService(i);
+            else ctx.getApplicationContext().startService(i);
+        } catch (Exception ignored) {}
+    }
+
+    public static String getBgLogText() {
+        return ProximityGyroController.getDiagLogText();
     }
 
     /** Instant 0ms kill-switch for vibration, ringtone, call notification, and SIP INVITE! */
@@ -166,6 +199,7 @@ public final class SipForegroundService extends Service {
                 st.putExtra("wifi_age_s", t.wifiAgeSec);
                 st.putExtra("wifi_throttled", t.wifiThrottled);
                 sendBroadcast(st);
+                maybeUpdateNotifWithTelemetry(t);
             }
 
             @Override
@@ -404,18 +438,41 @@ public final class SipForegroundService extends Service {
         if (nm != null) nm.notify(NOTIF_CALL_ID, n);
     }
 
+    private void maybeUpdateNotifWithTelemetry(ProximityGyroController.Telemetry t) {
+        if (t == null || !Prefs.isProxEnabled(this) || !t.rfMode) return;
+        String summary;
+        if (t.onHomeWifi) summary = "🏠 Дом. Wi-Fi (защита)";
+        else if (t.armedForReturn) summary = "⚡ ВЗВЕДЁН • RF " + t.rfMatchPct + "% • Wi-Fi " + t.wifiMatched + "/" + t.wifiTotal;
+        else summary = "RF " + t.rfMatchPct + "% • Wi-Fi " + t.wifiMatched + "/" + t.wifiTotal;
+
+        long now = System.currentTimeMillis();
+        if (!summary.equals(lastNotifSummary) && (now - lastNotifProxUpdateMs >= 6_000L)) {
+            lastNotifSummary = summary;
+            lastNotifProxUpdateMs = now;
+            updateServiceNotification(sipRegistered);
+        }
+    }
+
     private Notification buildServiceNotification(boolean online) {
         Intent i = new Intent(this, MainActivity.class);
         PendingIntent pi = PendingIntent.getActivity(this, 0, i, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         Intent openIntent = new Intent(this, CallActionReceiver.class);
         openIntent.setAction(CallActionReceiver.ACTION_OPEN);
         PendingIntent openPi = PendingIntent.getBroadcast(this, 11, openIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-        String text = online ? "SIP онлайн • Автооткрытие активно" : "Подключение к домофону...";
+        String text;
+        if (online) {
+            text = (Prefs.isProxEnabled(this) && !lastNotifSummary.isEmpty())
+                ? ("SIP онлайн • " + lastNotifSummary)
+                : "SIP онлайн • Мгновенный вызов";
+        } else {
+            text = "Подключение к домофону...";
+        }
         return new Notification.Builder(this, CH_SERVICE)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle(Prefs.getLabel(this))
             .setContentText(text)
             .setOngoing(true)
+            .setOnlyAlertOnce(true)
             .setContentIntent(pi)
             .addAction(new Notification.Action.Builder(null, "🔓 Открыть", openPi).build())
             .build();

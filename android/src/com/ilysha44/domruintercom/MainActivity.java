@@ -515,7 +515,7 @@ public final class MainActivity extends Activity {
             startActivity(new Intent(this, SettingsActivity.class));
             return;
         }
-        SipForegroundService.startOrRefresh(this);
+        SipForegroundService.ensureRunning(this);
         if (surfaceReady) startStream(activeArchiveTs);
         syncQuotaAsync();
         loadCallEvents();

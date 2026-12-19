@@ -3,6 +3,8 @@ package com.ilysha44.domruintercom;
 import android.Manifest;
 import android.app.Activity;
 import android.content.BroadcastReceiver;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
@@ -49,7 +51,7 @@ import java.util.List;
 import java.util.Locale;
 
 public final class SettingsActivity extends Activity {
-    public static final String APP_VERSION = "2.3.1";
+    public static final String APP_VERSION = "2.3.2";
     public static final String GITHUB_REPO = "Ilysha44/domru-intercom-pro";
     public static final String EXTRA_ADD_ACCOUNT = "add_account";
 
@@ -131,7 +133,7 @@ public final class SettingsActivity extends Activity {
     private Spinner dndStartSpinner, dndEndSpinner;
 
     // Tab 3: Sensors / RF Entrance Tracker
-    private TextView proxLiveStatusLbl, proxCoordsLbl, proxHealthLbl;
+    private TextView proxLiveStatusLbl, proxCoordsLbl, proxHealthLbl, proxDiagLogLbl;
     private ImuRadarView imuRadarView;
     private Switch swProxEnabled;
     private Spinner proxModeSpinner, proxRadiusSpinner, proxAwaySpinner, proxStepSpinner, proxSensSpinner, proxWifiSpeedSpinner;
@@ -1287,6 +1289,30 @@ public final class SettingsActivity extends Activity {
 
         Button devWifiBtn = btn(card, "⚡ Убрать лимит Wi-Fi в фоне (Для разработчиков)", "#172033", "#2b3b5c", "#93c5fd");
         devWifiBtn.setOnClickListener(v -> openDevWifiThrottleSettings());
+
+        hintLabel(card, "Лог фона (последние события с выключенным экраном):");
+        proxDiagLogLbl = new TextView(this);
+        proxDiagLogLbl.setText(SipForegroundService.getBgLogText());
+        proxDiagLogLbl.setTextColor(Color.parseColor("#94a3b8"));
+        proxDiagLogLbl.setTextSize(sp(10f));
+        proxDiagLogLbl.setTypeface(Typeface.MONOSPACE);
+        proxDiagLogLbl.setBackground(UiKit.boxHex(this, "#080c14", "#1e293b", 9));
+        proxDiagLogLbl.setPadding(dp(9), dp(8), dp(9), dp(8));
+        LinearLayout.LayoutParams dlLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        dlLp.bottomMargin = dp(8);
+        card.addView(proxDiagLogLbl, dlLp);
+
+        Button copyLogBtn = btn(card, "📋 Скопировать лог фона", "#161c2a", "#253047", "#cbd5e1");
+        copyLogBtn.setOnClickListener(v -> {
+            try {
+                ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                if (cm != null) {
+                    cm.setPrimaryClip(ClipData.newPlainText("domru_bg_log", SipForegroundService.getBgLogText()));
+                    Toast.makeText(this, "Лог скопирован ✓", Toast.LENGTH_SHORT).show();
+                }
+            } catch (Exception ignored) {}
+        });
     }
 
     // =========================================================================
@@ -1647,6 +1673,9 @@ public final class SettingsActivity extends Activity {
                 x, y, heading, RADIUS_OPTS[rIdx], AWAY_OPTS[aIdx], inZone, armed, anchored,
                 rfMode, calibrating, rfPct, rfThresh, bleM, bleT, wifiM, wifiT
             );
+        }
+        if (proxDiagLogLbl != null) {
+            proxDiagLogLbl.setText(SipForegroundService.getBgLogText());
         }
     }
 

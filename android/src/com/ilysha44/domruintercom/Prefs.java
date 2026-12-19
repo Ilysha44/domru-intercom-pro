@@ -313,6 +313,10 @@ public final class Prefs {
     public static void setProxWifiSpeed(Context ctx, int speed) {
         sp(ctx).edit().putInt("prox_wifi_speed", Math.max(0, Math.min(2, speed))).apply();
     }
+    public static boolean isProxArmed(Context ctx) { return sp(ctx).getBoolean("prox_armed_state", false); }
+    public static void setProxArmed(Context ctx, boolean armed) {
+        sp(ctx).edit().putBoolean("prox_armed_state", armed).apply();
+    }
 
     public static void saveProxSettings(
         Context ctx, boolean enabled, int radiusMeters, int awayMeters, float stepMeters, int mode, int gyroSensitivity
