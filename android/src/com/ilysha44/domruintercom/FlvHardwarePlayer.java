@@ -14,11 +14,12 @@ import java.io.InputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.ByteBuffer;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * Zero-dependency, ultra-low-latency (~200ms) hardware HTTP-FLV player for Android.
- * Demuxes Dom.ru FLV streams (H.264 AVC video + MP3/AAC audio) directly into
- * Android hardware MediaCodec -> Surface + AudioTrack.
+ * Synchronized per-session generation prevents worker races, Surface collisions, and MediaCodec leaks.
  */
 public final class FlvHardwarePlayer {
     public interface Callback {
@@ -26,13 +27,14 @@ public final class FlvHardwarePlayer {
         void onVideoSize(int width, int height);
     }
 
-    private volatile boolean running = false;
+    private final AtomicInteger sessionGen = new AtomicInteger(0);
     private volatile boolean muted = false;
     private volatile Surface surface;
-    private volatile String currentUrl;
     private final Callback callback;
 
+    private final Object controlLock = new Object();
     private Thread workerThread;
+    private AtomicBoolean activeCancel;
     private HttpURLConnection activeConn;
 
     public FlvHardwarePlayer(Callback callback) {
@@ -52,18 +54,38 @@ public final class FlvHardwarePlayer {
     }
 
     public void playUrl(String url) {
-        stop();
-        if (url == null || url.isEmpty()) return;
-        currentUrl = url;
-        running = true;
-        workerThread = new Thread(() -> runLoop(url), "FlvHwPlayer");
-        workerThread.setDaemon(true);
-        workerThread.start();
+        synchronized (controlLock) {
+            stopLocked(250L);
+            if (url == null || url.isEmpty()) return;
+            final int gen = sessionGen.incrementAndGet();
+            final AtomicBoolean cancelled = new AtomicBoolean(false);
+            activeCancel = cancelled;
+            workerThread = new Thread(() -> runLoop(url, gen, cancelled), "FlvHwPlayer-" + gen);
+            workerThread.setDaemon(true);
+            workerThread.start();
+        }
     }
 
     public void stop() {
-        running = false;
-        HttpURLConnection c = activeConn;
+        synchronized (controlLock) {
+            stopLocked(0L);
+        }
+    }
+
+    /** Stops playback and briefly waits for MediaCodec release (call before Surface.release()). */
+    public void stopAndWait(long timeoutMs) {
+        synchronized (controlLock) {
+            stopLocked(timeoutMs);
+        }
+    }
+
+    private void stopLocked(long joinTimeoutMs) {
+        sessionGen.incrementAndGet();
+        if (activeCancel != null) {
+            activeCancel.set(true);
+            activeCancel = null;
+        }
+        final HttpURLConnection c = activeConn;
         activeConn = null;
         if (c != null) {
             new Thread(() -> {
@@ -72,17 +94,29 @@ public final class FlvHardwarePlayer {
         }
         Thread t = workerThread;
         workerThread = null;
-        if (t != null) t.interrupt();
+        if (t != null) {
+            t.interrupt();
+            if (joinTimeoutMs > 0L && t != Thread.currentThread()) {
+                try { t.join(joinTimeoutMs); } catch (InterruptedException ignored) {}
+            }
+        }
     }
 
-    private void notifyState(String msg, boolean playing) {
-        if (callback != null) callback.onStateChanged(msg, playing);
+    private boolean isSessionAlive(int gen, AtomicBoolean cancelled) {
+        return !cancelled.get() && sessionGen.get() == gen;
     }
 
-    private void runLoop(String url) {
+    private void notifyState(int gen, AtomicBoolean cancelled, String msg, boolean playing) {
+        if (callback != null && isSessionAlive(gen, cancelled)) {
+            callback.onStateChanged(msg, playing);
+        }
+    }
+
+    private void runLoop(String url, int gen, AtomicBoolean cancelled) {
         MediaCodec vCodec = null;
         MediaCodec aCodec = null;
         AudioTrack audioTrack = null;
+        HttpURLConnection localConn = null;
         int nalLenSize = 4;
         boolean gotKeyframe = false;
         boolean notifiedPlaying = false;
@@ -90,35 +124,37 @@ public final class FlvHardwarePlayer {
         boolean mp3Configured = false;
 
         try {
-            // Wait briefly for Surface if layout is still initializing
-            for (int i = 0; i < 40 && running && surface == null; i++) {
+            for (int i = 0; i < 40 && isSessionAlive(gen, cancelled) && surface == null; i++) {
                 Thread.sleep(50);
             }
-            if (!running || surface == null) return;
+            Surface surf = surface;
+            if (!isSessionAlive(gen, cancelled) || surf == null || !surf.isValid()) return;
 
-            notifyState("Подключение к видео...", false);
+            notifyState(gen, cancelled, "Подключение к видео...", false);
 
             URL u = new URL(url);
-            HttpURLConnection conn = (HttpURLConnection) u.openConnection();
-            conn.setConnectTimeout(8000);
-            conn.setReadTimeout(12000);
-            conn.setRequestProperty("User-Agent", "DomruIntercomProAndroid/1.1");
-            activeConn = conn;
+            localConn = (HttpURLConnection) u.openConnection();
+            localConn.setConnectTimeout(8000);
+            localConn.setReadTimeout(12000);
+            localConn.setRequestProperty("User-Agent", "DomruIntercomProAndroid/2.4");
+            synchronized (controlLock) {
+                if (!isSessionAlive(gen, cancelled)) return;
+                activeConn = localConn;
+            }
 
-            int code = conn.getResponseCode();
+            int code = localConn.getResponseCode();
             if (code != 200) {
-                notifyState("Ошибка потока (HTTP " + code + ")", false);
+                notifyState(gen, cancelled, "Ошибка потока (HTTP " + code + ")", false);
                 return;
             }
 
-            InputStream rawIn = conn.getInputStream();
+            InputStream rawIn = localConn.getInputStream();
             DataInputStream dis = new DataInputStream(rawIn);
 
-            // FLV Header (9 bytes) + PreviousTagSize0 (4 bytes)
             byte[] hdr = new byte[13];
             dis.readFully(hdr);
             if (hdr[0] != 'F' || hdr[1] != 'L' || hdr[2] != 'V') {
-                notifyState("Неизвестный формат видео", false);
+                notifyState(gen, cancelled, "Неизвестный формат видео", false);
                 return;
             }
 
@@ -128,7 +164,7 @@ public final class FlvHardwarePlayer {
             byte[] prevSize = new byte[4];
             ByteArrayOutputStream annexB = new ByteArrayOutputStream(65536);
 
-            while (running) {
+            while (isSessionAlive(gen, cancelled)) {
                 dis.readFully(tagHdr);
                 int tagType = tagHdr[0] & 0x1F;
                 int dataSize = ((tagHdr[1] & 0xFF) << 16) | ((tagHdr[2] & 0xFF) << 8) | (tagHdr[3] & 0xFF);
@@ -145,17 +181,16 @@ public final class FlvHardwarePlayer {
                 dis.readFully(payload);
                 dis.readFully(prevSize);
 
-                if (!running) break;
+                if (!isSessionAlive(gen, cancelled)) break;
 
                 // --- VIDEO TAG (9) ---
                 if (tagType == 9 && dataSize >= 5) {
                     int frameType = (payload[0] >> 4) & 0x0F;
                     int codecId = payload[0] & 0x0F;
-                    if (codecId != 7) continue; // H.264 AVC only
+                    if (codecId != 7) continue;
                     int avcPkt = payload[1] & 0xFF;
 
                     if (avcPkt == 0 && dataSize > 11) {
-                        // AVCDecoderConfigurationRecord -> extract SPS & PPS
                         int off = 5;
                         nalLenSize = (payload[off + 4] & 0x03) + 1;
                         int p = off + 5;
@@ -184,14 +219,24 @@ public final class FlvHardwarePlayer {
                             }
                         }
 
-                        if (vCodec == null && surface != null && surface.isValid()) {
-                            MediaFormat fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, 1920, 1080);
-                            if (csd0.size() > 0) fmt.setByteBuffer("csd-0", ByteBuffer.wrap(csd0.toByteArray()));
-                            if (csd1.size() > 0) fmt.setByteBuffer("csd-1", ByteBuffer.wrap(csd1.toByteArray()));
-                            vCodec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
-                            vCodec.configure(fmt, surface, null, 0);
-                            vCodec.start();
-                            gotKeyframe = false;
+                        Surface curSurf = surface;
+                        if (vCodec == null && curSurf != null && curSurf.isValid() && isSessionAlive(gen, cancelled)) {
+                            MediaCodec tmpCodec = null;
+                            try {
+                                MediaFormat fmt = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, 1920, 1080);
+                                if (csd0.size() > 0) fmt.setByteBuffer("csd-0", ByteBuffer.wrap(csd0.toByteArray()));
+                                if (csd1.size() > 0) fmt.setByteBuffer("csd-1", ByteBuffer.wrap(csd1.toByteArray()));
+                                tmpCodec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC);
+                                tmpCodec.configure(fmt, curSurf, null, 0);
+                                tmpCodec.start();
+                                vCodec = tmpCodec;
+                                gotKeyframe = false;
+                            } catch (Exception e) {
+                                if (tmpCodec != null) {
+                                    try { tmpCodec.release(); } catch (Exception ignored) {}
+                                }
+                                throw e;
+                            }
                         }
                     } else if (avcPkt == 1 && vCodec != null) {
                         boolean isKey = (frameType == 1);
@@ -200,7 +245,6 @@ public final class FlvHardwarePlayer {
                             gotKeyframe = true;
                         }
 
-                        // Convert AVCC length-prefixed NALUs to Annex-B start codes
                         annexB.reset();
                         int p = 5;
                         while (p + nalLenSize <= dataSize) {
@@ -215,7 +259,7 @@ public final class FlvHardwarePlayer {
                             p += nLen;
                         }
                         byte[] frameBytes = annexB.toByteArray();
-                        if (frameBytes.length > 0) {
+                        if (frameBytes.length > 0 && isSessionAlive(gen, cancelled)) {
                             int inIdx = vCodec.dequeueInputBuffer(15_000);
                             if (inIdx >= 0) {
                                 ByteBuffer inBuf = vCodec.getInputBuffer(inIdx);
@@ -228,19 +272,21 @@ public final class FlvHardwarePlayer {
                                     vCodec.queueInputBuffer(inIdx, 0, 0, 0, 0);
                                 }
                             }
-                            // Drain decoded frames immediately onto Surface!
                             int outIdx;
                             while ((outIdx = vCodec.dequeueOutputBuffer(vInfo, 0)) >= 0 || outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                                 if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                                     MediaFormat of = vCodec.getOutputFormat();
                                     int w = of.getInteger(MediaFormat.KEY_WIDTH);
                                     int h = of.getInteger(MediaFormat.KEY_HEIGHT);
-                                    if (callback != null && w > 0 && h > 0) callback.onVideoSize(w, h);
+                                    if (callback != null && w > 0 && h > 0 && isSessionAlive(gen, cancelled)) {
+                                        callback.onVideoSize(w, h);
+                                    }
                                 } else if (outIdx >= 0) {
-                                    vCodec.releaseOutputBuffer(outIdx, true);
-                                    if (!notifiedPlaying) {
+                                    boolean render = isSessionAlive(gen, cancelled);
+                                    vCodec.releaseOutputBuffer(outIdx, render);
+                                    if (render && !notifiedPlaying) {
                                         notifiedPlaying = true;
-                                        notifyState("LIVE", true);
+                                        notifyState(gen, cancelled, "LIVE", true);
                                     }
                                 }
                             }
@@ -251,18 +297,22 @@ public final class FlvHardwarePlayer {
                 else if (tagType == 8 && dataSize > 2) {
                     int soundFmt = (payload[0] >> 4) & 0x0F;
                     if (soundFmt == 2) {
-                        // MP3 audio (Dom.ru standard!)
                         if (!mp3Configured && aCodec == null) {
+                            MediaCodec tmpA = null;
                             try {
                                 int[] rates = {5512, 11025, 22050, 44100};
                                 int sr = rates[(payload[0] >> 2) & 0x03];
                                 int ch = (payload[0] & 0x01) == 1 ? 2 : 1;
                                 MediaFormat af = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_MPEG, sr, ch);
-                                aCodec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_AUDIO_MPEG);
-                                aCodec.configure(af, null, null, 0);
-                                aCodec.start();
+                                tmpA = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_AUDIO_MPEG);
+                                tmpA.configure(af, null, null, 0);
+                                tmpA.start();
+                                aCodec = tmpA;
                                 mp3Configured = true;
                             } catch (Exception ignored) {
+                                if (tmpA != null) {
+                                    try { tmpA.release(); } catch (Exception ignored2) {}
+                                }
                                 mp3Configured = true;
                             }
                         }
@@ -270,20 +320,24 @@ public final class FlvHardwarePlayer {
                             audioTrack = decodeAndPlayAudio(aCodec, audioTrack, aInfo, payload, 1, dataSize - 1, tsMs * 1000L);
                         }
                     } else if (soundFmt == 10 && dataSize > 2) {
-                        // AAC fallback for cameras using AAC
                         int aacPkt = payload[1] & 0xFF;
                         if (aacPkt == 0 && !aacConfigured && aCodec == null) {
+                            MediaCodec tmpA = null;
                             try {
                                 int sr = 44100, ch = 1;
                                 MediaFormat af = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, sr, ch);
                                 byte[] asc = new byte[dataSize - 2];
                                 System.arraycopy(payload, 2, asc, 0, asc.length);
                                 af.setByteBuffer("csd-0", ByteBuffer.wrap(asc));
-                                aCodec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_AUDIO_AAC);
-                                aCodec.configure(af, null, null, 0);
-                                aCodec.start();
+                                tmpA = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_AUDIO_AAC);
+                                tmpA.configure(af, null, null, 0);
+                                tmpA.start();
+                                aCodec = tmpA;
                                 aacConfigured = true;
                             } catch (Exception ignored) {
+                                if (tmpA != null) {
+                                    try { tmpA.release(); } catch (Exception ignored2) {}
+                                }
                                 aacConfigured = true;
                             }
                         } else if (aacPkt == 1 && aCodec != null) {
@@ -293,15 +347,29 @@ public final class FlvHardwarePlayer {
                 }
             }
         } catch (EOFException eof) {
-            if (running) notifyState("Поток завершён", false);
+            notifyState(gen, cancelled, "Поток завершён", false);
         } catch (Exception e) {
-            if (running) notifyState("Нет видеопотока", false);
+            notifyState(gen, cancelled, "Нет видеопотока", false);
         } finally {
-            try { if (vCodec != null) { vCodec.stop(); vCodec.release(); } } catch (Exception ignored) {}
-            try { if (aCodec != null) { aCodec.stop(); aCodec.release(); } } catch (Exception ignored) {}
-            try { if (audioTrack != null) { audioTrack.stop(); audioTrack.release(); } } catch (Exception ignored) {}
-            try { if (activeConn != null) activeConn.disconnect(); } catch (Exception ignored) {}
-            activeConn = null;
+            // Independent try/catch for stop() AND release() so hardware decoders NEVER leak!
+            if (vCodec != null) {
+                try { vCodec.stop(); } catch (Exception ignored) {}
+                try { vCodec.release(); } catch (Exception ignored) {}
+            }
+            if (aCodec != null) {
+                try { aCodec.stop(); } catch (Exception ignored) {}
+                try { aCodec.release(); } catch (Exception ignored) {}
+            }
+            if (audioTrack != null) {
+                try { audioTrack.stop(); } catch (Exception ignored) {}
+                try { audioTrack.release(); } catch (Exception ignored) {}
+            }
+            if (localConn != null) {
+                try { localConn.disconnect(); } catch (Exception ignored) {}
+                synchronized (controlLock) {
+                    if (activeConn == localConn) activeConn = null;
+                }
+            }
         }
     }
 
@@ -330,7 +398,8 @@ public final class FlvHardwarePlayer {
                     int chMask = (ch >= 2) ? AudioFormat.CHANNEL_OUT_STEREO : AudioFormat.CHANNEL_OUT_MONO;
                     int minBuf = AudioTrack.getMinBufferSize(sr, chMask, AudioFormat.ENCODING_PCM_16BIT);
                     if (track != null) {
-                        try { track.stop(); track.release(); } catch (Exception ignored) {}
+                        try { track.stop(); } catch (Exception ignored) {}
+                        try { track.release(); } catch (Exception ignored) {}
                     }
                     track = new AudioTrack.Builder()
                         .setAudioAttributes(new AudioAttributes.Builder()

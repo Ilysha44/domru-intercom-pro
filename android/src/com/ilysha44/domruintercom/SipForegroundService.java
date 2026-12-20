@@ -22,6 +22,8 @@ import android.os.PowerManager;
 import android.os.VibrationEffect;
 import android.os.Vibrator;
 
+import java.util.concurrent.atomic.AtomicInteger;
+
 public final class SipForegroundService extends Service {
     public static final String CH_SERVICE = "domru_sip_service";
     public static final String CH_CALL = "domru_incoming_call_v2";
@@ -30,6 +32,7 @@ public final class SipForegroundService extends Service {
     public static final int NOTIF_AUTO_OPEN_ID = 303;
 
     public static final String ACTION_RESTART_SIP = "com.ilysha44.domruintercom.RESTART_SIP";
+    public static final String ACTION_REFRESH_PROX = "com.ilysha44.domruintercom.REFRESH_PROX";
     public static final String ACTION_ANCHOR_POS = "com.ilysha44.domruintercom.ANCHOR_POS";
     public static final String ACTION_ANCHOR_HOME = "com.ilysha44.domruintercom.ANCHOR_HOME";
     public static final String ACTION_FORCE_ARM = "com.ilysha44.domruintercom.FORCE_ARM";
@@ -42,16 +45,28 @@ public final class SipForegroundService extends Service {
     private static volatile boolean isRinging = false;
     private static volatile ProximityGyroController.Telemetry lastTelemetry = new ProximityGyroController.Telemetry();
 
-    private DomruSipClient sipClient;
+    private final Object sipLock = new Object();
+    private final AtomicInteger sipGen = new AtomicInteger(0);
+    private volatile DomruSipClient sipClient;
+    private volatile boolean sipProvisioning = false;
+    private volatile boolean destroyed = false;
+    private long sipRetryBackoffMs = 5_000L;
+
     private ProximityGyroController proxController;
     private Vibrator vibrator;
     private Ringtone ringtone;
-    private PowerManager.WakeLock wakeLock;
+    private PowerManager.WakeLock callWakeLock;
     private ConnectivityManager.NetworkCallback netCallback;
+    private final Object notifLock = new Object();
     private long lastNotifProxUpdateMs = 0L;
     private String lastNotifSummary = "";
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final Runnable autoStopRingRunnable = () -> stopAllRingingNow(this);
+    private final Runnable retrySipRunnable = () -> {
+        if (!destroyed && sipClient == null && !sipProvisioning && Prefs.isConfigured(this)) {
+            connectSipAsync();
+        }
+    };
 
     public static boolean isSipRegistered() { return sipRegistered; }
     public static boolean isCurrentlyRinging() { return isRinging; }
@@ -59,81 +74,109 @@ public final class SipForegroundService extends Service {
     public static boolean isLastProxInZone() { return lastTelemetry != null && lastTelemetry.inZone; }
     public static ProximityGyroController.Telemetry getLastTelemetry() { return lastTelemetry; }
 
+    private static void safeStartFgs(Context ctx, Intent i) {
+        try {
+            if (Build.VERSION.SDK_INT >= 26) ctx.getApplicationContext().startForegroundService(i);
+            else ctx.getApplicationContext().startService(i);
+        } catch (Exception ignored) {
+            // Prevents ForegroundServiceStartNotAllowedException crash on Android 12-14 background starts
+        }
+    }
+
     public static void anchorCurrentPositionNow(Context ctx) {
         SipForegroundService svc = instance;
         if (svc != null && svc.proxController != null) {
-            svc.promoteForeground(sipRegistered);
+            svc.promoteForeground(sipRegistered, true);
             svc.proxController.anchorHere();
             return;
         }
         if (!Prefs.isConfigured(ctx)) return;
         Intent i = new Intent(ctx.getApplicationContext(), SipForegroundService.class);
         i.setAction(ACTION_ANCHOR_POS);
-        if (Build.VERSION.SDK_INT >= 26) ctx.getApplicationContext().startForegroundService(i);
-        else ctx.getApplicationContext().startService(i);
+        safeStartFgs(ctx, i);
     }
 
     public static void anchorHomeApartmentNow(Context ctx) {
         SipForegroundService svc = instance;
         if (svc != null && svc.proxController != null) {
-            svc.promoteForeground(sipRegistered);
+            svc.promoteForeground(sipRegistered, true);
             svc.proxController.anchorHomeApartment();
             return;
         }
         if (!Prefs.isConfigured(ctx)) return;
         Intent i = new Intent(ctx.getApplicationContext(), SipForegroundService.class);
         i.setAction(ACTION_ANCHOR_HOME);
-        if (Build.VERSION.SDK_INT >= 26) ctx.getApplicationContext().startForegroundService(i);
-        else ctx.getApplicationContext().startService(i);
+        safeStartFgs(ctx, i);
     }
 
     public static void forceArmForTestNow(Context ctx) {
         SipForegroundService svc = instance;
         if (svc != null && svc.proxController != null) {
-            svc.promoteForeground(sipRegistered);
+            svc.promoteForeground(sipRegistered, true);
             svc.proxController.forceArmForTest();
             return;
         }
         if (!Prefs.isConfigured(ctx)) return;
         Intent i = new Intent(ctx.getApplicationContext(), SipForegroundService.class);
         i.setAction(ACTION_FORCE_ARM);
-        if (Build.VERSION.SDK_INT >= 26) ctx.getApplicationContext().startForegroundService(i);
-        else ctx.getApplicationContext().startService(i);
+        safeStartFgs(ctx, i);
     }
 
     public static void startOrRefresh(Context ctx) {
         if (!Prefs.isConfigured(ctx)) return;
         Intent i = new Intent(ctx.getApplicationContext(), SipForegroundService.class);
         i.setAction(ACTION_RESTART_SIP);
-        if (Build.VERSION.SDK_INT >= 26) ctx.getApplicationContext().startForegroundService(i);
-        else ctx.getApplicationContext().startService(i);
+        safeStartFgs(ctx, i);
     }
 
-    /** Starts service ONLY if not already alive (never resets armed/RF state on MainActivity.onResume!). */
+    /** Refreshes proximity/tracker settings ONLY, without tearing down an active SIP connection! */
+    public static void refreshProxOnly(Context ctx) {
+        if (!Prefs.isConfigured(ctx)) return;
+        SipForegroundService svc = instance;
+        if (svc != null && svc.proxController != null) {
+            svc.promoteForeground(sipRegistered, true);
+            svc.proxController.startOrRefresh();
+            if (svc.sipClient == null && !svc.sipProvisioning) {
+                svc.connectSipAsync();
+            }
+            return;
+        }
+        Intent i = new Intent(ctx.getApplicationContext(), SipForegroundService.class);
+        i.setAction(ACTION_REFRESH_PROX);
+        safeStartFgs(ctx, i);
+    }
+
+    /** Starts service if not alive, and recovers SIP if previous offline boot failed provisioning! */
     public static void ensureRunning(Context ctx) {
         if (!Prefs.isConfigured(ctx)) return;
         SipForegroundService svc = instance;
         if (svc != null) {
-            svc.promoteForeground(sipRegistered);
+            svc.promoteForeground(sipRegistered, true);
+            if (svc.sipClient == null && !svc.sipProvisioning) {
+                svc.connectSipAsync();
+            }
             return;
         }
         startOrRefresh(ctx);
     }
 
-    /** Called directly by ProxWakeReceiver (PendingIntent.getBroadcast) — NEVER blocked on Android 14! */
+    /** Called by ProxWakeReceiver (PendingIntent.getBroadcast) — survives Android 14 background restrictions. */
     public static void dispatchWakePulse(Context ctx) {
         SipForegroundService svc = instance;
         if (svc != null && svc.proxController != null) {
+            if (!svc.proxController.isRunning() && Prefs.isProxEnabled(ctx)) {
+                svc.proxController.startOrRefresh();
+            }
             svc.proxController.onWakePulse();
+            if (svc.sipClient == null && !svc.sipProvisioning && Prefs.isConfigured(ctx)) {
+                svc.connectSipAsync();
+            }
             return;
         }
         if (!Prefs.isConfigured(ctx) || !Prefs.isProxEnabled(ctx)) return;
-        try {
-            Intent i = new Intent(ctx.getApplicationContext(), SipForegroundService.class);
-            i.setAction(ProximityGyroController.ACTION_PROX_WAKE_TICK);
-            if (Build.VERSION.SDK_INT >= 26) ctx.getApplicationContext().startForegroundService(i);
-            else ctx.getApplicationContext().startService(i);
-        } catch (Exception ignored) {}
+        Intent i = new Intent(ctx.getApplicationContext(), SipForegroundService.class);
+        i.setAction(ProximityGyroController.ACTION_PROX_WAKE_TICK);
+        safeStartFgs(ctx, i);
     }
 
     public static String getBgLogText() {
@@ -162,10 +205,11 @@ public final class SipForegroundService extends Service {
     @Override
     public void onCreate() {
         super.onCreate();
+        destroyed = false;
         instance = this;
         vibrator = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
         createChannels();
-        promoteForeground(false);
+        promoteForeground(false, false);
         registerNetworkCallback();
         proxController = new ProximityGyroController(this, new ProximityGyroController.Callback() {
             @Override
@@ -209,19 +253,42 @@ public final class SipForegroundService extends Service {
         });
     }
 
-    private void promoteForeground(boolean online) {
+    /**
+     * Android 14 (targetSdk 34) SAFE foreground promotion:
+     * - Only adds FOREGROUND_SERVICE_TYPE_LOCATION when ACCESS_BACKGROUND_LOCATION is granted
+     *   (or explicitly called while a foreground Activity is visible).
+     * - On SecurityException, retries strictly with FOREGROUND_SERVICE_TYPE_DATA_SYNC (NEVER 2-arg fallback on API 29+!).
+     */
+    private void promoteForeground(boolean online, boolean fromForegroundActivity) {
         Notification n = buildServiceNotification(online);
         if (Build.VERSION.SDK_INT >= 29) {
+            boolean allowLocType = Prefs.isProxEnabled(this) && (
+                ProximityGyroController.hasBackgroundLocationPermission(this)
+                    || (fromForegroundActivity && ProximityGyroController.hasLocationPermission(this))
+            );
             int fgsType = ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC;
-            if (Prefs.isProxEnabled(this) && ProximityGyroController.hasLocationPermission(this)) {
+            if (allowLocType) {
                 fgsType |= ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION;
             }
             try {
                 startForeground(NOTIF_SERVICE_ID, n, fgsType);
                 return;
-            } catch (Exception ignored) {}
+            } catch (Exception firstErr) {
+                // Retry strictly with DATA_SYNC only — never use 2-arg startForeground on API 29+!
+                try {
+                    startForeground(NOTIF_SERVICE_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
+                    return;
+                } catch (Exception ignored) {
+                    stopSelf();
+                    return;
+                }
+            }
         }
-        startForeground(NOTIF_SERVICE_ID, n);
+        try {
+            startForeground(NOTIF_SERVICE_ID, n);
+        } catch (Exception ignored) {
+            stopSelf();
+        }
     }
 
     @Override
@@ -230,29 +297,37 @@ public final class SipForegroundService extends Service {
             stopSelf();
             return START_NOT_STICKY;
         }
-        promoteForeground(sipRegistered);
+        promoteForeground(sipRegistered, false);
         String act = (intent != null) ? intent.getAction() : null;
+
         if (ProximityGyroController.ACTION_PROX_WAKE_TICK.equals(act)) {
             if (proxController != null) {
+                // Critical fix: if OS killed & restarted us via ProxWakeReceiver, bootstrap both prox & SIP!
+                if (!proxController.isRunning() && Prefs.isProxEnabled(this)) {
+                    proxController.startOrRefresh();
+                }
                 proxController.onWakePulse();
+            }
+            if (sipClient == null && !sipProvisioning) {
+                connectSipAsync();
             }
             return START_STICKY;
         }
+
         if (ACTION_ANCHOR_POS.equals(act)) {
-            if (proxController != null) {
-                proxController.anchorHere();
-            }
+            if (proxController != null) proxController.anchorHere();
         } else if (ACTION_ANCHOR_HOME.equals(act)) {
-            if (proxController != null) {
-                proxController.anchorHomeApartment();
-            }
+            if (proxController != null) proxController.anchorHomeApartment();
         } else if (ACTION_FORCE_ARM.equals(act)) {
-            if (proxController != null) {
-                proxController.forceArmForTest();
+            if (proxController != null) proxController.forceArmForTest();
+        } else if (ACTION_REFRESH_PROX.equals(act)) {
+            if (proxController != null && !proxController.isCalibrating()) {
+                proxController.startOrRefresh();
             }
         } else if (proxController != null && !proxController.isCalibrating()) {
             proxController.startOrRefresh();
         }
+
         if (sipClient == null || ACTION_RESTART_SIP.equals(act)) {
             connectSipAsync();
         }
@@ -266,7 +341,18 @@ public final class SipForegroundService extends Service {
             netCallback = new ConnectivityManager.NetworkCallback() {
                 @Override
                 public void onAvailable(Network network) {
-                    if (sipClient != null) sipClient.reconnectNow();
+                    if (destroyed) return;
+                    DomruSipClient c = sipClient;
+                    if (c != null) {
+                        c.reconnectNow();
+                    } else if (!sipProvisioning && Prefs.isConfigured(SipForegroundService.this)) {
+                        sipRetryBackoffMs = 5_000L;
+                        mainHandler.post(() -> {
+                            if (!destroyed && sipClient == null && !sipProvisioning) {
+                                connectSipAsync();
+                            }
+                        });
+                    }
                 }
             };
             cm.registerDefaultNetworkCallback(netCallback);
@@ -274,53 +360,90 @@ public final class SipForegroundService extends Service {
     }
 
     private void connectSipAsync() {
-        if (sipClient != null) {
-            sipClient.stop();
-            sipClient = null;
+        if (destroyed) return;
+        final int gen = sipGen.incrementAndGet();
+        mainHandler.removeCallbacks(retrySipRunnable);
+
+        synchronized (sipLock) {
+            if (sipClient != null) {
+                try { sipClient.stop(); } catch (Exception ignored) {}
+                sipClient = null;
+            }
+            sipProvisioning = true;
         }
         sipRegistered = false;
         updateServiceNotification(false);
 
         new Thread(() -> {
-            DomruApi.SipCreds creds = DomruApi.provisionSipDevice(this);
-            if (creds == null) return;
-            DomruSipClient client = new DomruSipClient(creds.realm, creds.login, creds.password, new DomruSipClient.Listener() {
-                @Override
-                public void onSipStatus(boolean registered) {
-                    sipRegistered = registered;
-                    updateServiceNotification(registered);
-                    Intent st = new Intent(ACTION_SIP_STATUS);
-                    st.setPackage(getPackageName());
-                    st.putExtra("registered", registered);
-                    sendBroadcast(st);
-                }
+            DomruApi.SipCreds creds = null;
+            try {
+                creds = DomruApi.provisionSipDevice(this);
+            } catch (Exception ignored) {}
 
-                @Override
-                public void onRingStart(String callId) {
-                    handleIncomingRing(callId);
+            synchronized (sipLock) {
+                if (destroyed || gen != sipGen.get()) {
+                    return;
                 }
+                sipProvisioning = false;
+                if (creds == null) {
+                    // Offline at boot or server error: schedule exponential backoff retry (5s -> 60s)!
+                    long delay = sipRetryBackoffMs;
+                    sipRetryBackoffMs = Math.min(sipRetryBackoffMs * 2L, 60_000L);
+                    mainHandler.removeCallbacks(retrySipRunnable);
+                    mainHandler.postDelayed(retrySipRunnable, delay);
+                    return;
+                }
+                sipRetryBackoffMs = 5_000L;
+                DomruSipClient client = new DomruSipClient(creds.realm, creds.login, creds.password, new DomruSipClient.Listener() {
+                    @Override
+                    public void onSipStatus(boolean registered) {
+                        if (destroyed || gen != sipGen.get()) return;
+                        sipRegistered = registered;
+                        updateServiceNotification(registered);
+                        Intent st = new Intent(ACTION_SIP_STATUS);
+                        st.setPackage(getPackageName());
+                        st.putExtra("registered", registered);
+                        sendBroadcast(st);
+                    }
 
-                @Override
-                public void onRingEnd(String callId) {
-                    stopAllRingingNow(SipForegroundService.this);
-                }
-            });
-            sipClient = client;
-            client.start();
-        }, "SipProvision").start();
+                    @Override
+                    public void onRingStart(String callId) {
+                        if (destroyed || gen != sipGen.get()) return;
+                        handleIncomingRing(callId);
+                    }
+
+                    @Override
+                    public void onRingEnd(String callId) {
+                        if (destroyed || gen != sipGen.get()) return;
+                        stopAllRingingNow(SipForegroundService.this);
+                    }
+
+                    @Override
+                    public void onAuthFailed() {
+                        if (destroyed || gen != sipGen.get()) return;
+                        synchronized (sipLock) {
+                            if (gen == sipGen.get()) sipClient = null;
+                        }
+                        mainHandler.removeCallbacks(retrySipRunnable);
+                        mainHandler.postDelayed(retrySipRunnable, 8_000L);
+                    }
+                });
+                sipClient = client;
+                client.start();
+            }
+        }, "SipProvision-" + gen).start();
     }
 
     private void handleIncomingRing(String callId) {
-        // Courier Mode auto-open!
         long courierUntil = Prefs.getCourierUntil(this);
         if (courierUntil > System.currentTimeMillis()) {
             Prefs.setCourierUntil(this, 0L);
-            if (sipClient != null) sipClient.declineActiveCall();
+            DomruSipClient c = sipClient;
+            if (c != null) c.declineActiveCall();
             new Thread(() -> DomruApi.openDoor(this), "CourierOpen").start();
             return;
         }
 
-        // Quiet hours (DND): suppress ringtone, vibration & full-screen wake at night
         if (Prefs.isDndNow(this)) {
             return;
         }
@@ -329,19 +452,26 @@ public final class SipForegroundService extends Service {
         mainHandler.removeCallbacks(autoStopRingRunnable);
         mainHandler.postDelayed(autoStopRingRunnable, 35_000L);
 
-        // Wake screen briefly
-        try {
-            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
-            if (pm != null) {
-                wakeLock = pm.newWakeLock(PowerManager.FULL_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP | PowerManager.ON_AFTER_RELEASE, "domru:call");
-                wakeLock.acquire(10_000L);
-            }
-        } catch (Exception ignored) {}
+        mainHandler.post(() -> {
+            if (!isRinging || destroyed) return;
+            try {
+                PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                if (pm != null) {
+                    if (callWakeLock == null) {
+                        callWakeLock = pm.newWakeLock(
+                            PowerManager.FULL_WAKE_LOCK | PowerManager.ACQUIRE_CAUSES_WAKEUP | PowerManager.ON_AFTER_RELEASE,
+                            "domru:call"
+                        );
+                        callWakeLock.setReferenceCounted(false);
+                    }
+                    callWakeLock.acquire(15_000L);
+                }
+            } catch (Exception ignored) {}
+        });
 
         startVibrationAndRingtone();
         showIncomingCallNotification();
 
-        // Also launch full-screen incoming call activity immediately!
         try {
             Intent callIntent = new Intent(this, IncomingCallActivity.class);
             callIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_SINGLE_TOP | Intent.FLAG_ACTIVITY_CLEAR_TOP);
@@ -384,7 +514,8 @@ public final class SipForegroundService extends Service {
 
     private void stopLocalAlertAndDecline() {
         mainHandler.removeCallbacks(autoStopRingRunnable);
-        if (sipClient != null) sipClient.declineActiveCall();
+        DomruSipClient c = sipClient;
+        if (c != null) c.declineActiveCall();
         try {
             if (vibrator != null) vibrator.cancel();
         } catch (Exception ignored) {}
@@ -403,7 +534,7 @@ public final class SipForegroundService extends Service {
                 if (nm != null) nm.cancel(NOTIF_CALL_ID);
             } catch (Exception ignored) {}
             try {
-                if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+                if (callWakeLock != null && callWakeLock.isHeld()) callWakeLock.release();
             } catch (Exception ignored) {}
         });
     }
@@ -415,6 +546,7 @@ public final class SipForegroundService extends Service {
 
         Intent openIntent = new Intent(this, CallActionReceiver.class);
         openIntent.setAction(CallActionReceiver.ACTION_OPEN);
+        openIntent.putExtra(CallActionReceiver.EXTRA_FROM_PERSISTENT, false);
         PendingIntent openPi = PendingIntent.getBroadcast(this, 2, openIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
         Intent declineIntent = new Intent(this, CallActionReceiver.class);
@@ -445,10 +577,16 @@ public final class SipForegroundService extends Service {
         else if (t.armedForReturn) summary = "⚡ ВЗВЕДЁН • RF " + t.rfMatchPct + "% • Wi-Fi " + t.wifiMatched + "/" + t.wifiTotal;
         else summary = "RF " + t.rfMatchPct + "% • Wi-Fi " + t.wifiMatched + "/" + t.wifiTotal;
 
+        boolean shouldUpdate = false;
         long now = System.currentTimeMillis();
-        if (!summary.equals(lastNotifSummary) && (now - lastNotifProxUpdateMs >= 6_000L)) {
-            lastNotifSummary = summary;
-            lastNotifProxUpdateMs = now;
+        synchronized (notifLock) {
+            if (!summary.equals(lastNotifSummary) && (now - lastNotifProxUpdateMs >= 6_000L)) {
+                lastNotifSummary = summary;
+                lastNotifProxUpdateMs = now;
+                shouldUpdate = true;
+            }
+        }
+        if (shouldUpdate) {
             updateServiceNotification(sipRegistered);
         }
     }
@@ -458,14 +596,23 @@ public final class SipForegroundService extends Service {
         PendingIntent pi = PendingIntent.getActivity(this, 0, i, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
         Intent openIntent = new Intent(this, CallActionReceiver.class);
         openIntent.setAction(CallActionReceiver.ACTION_OPEN);
+        openIntent.putExtra(CallActionReceiver.EXTRA_FROM_PERSISTENT, true);
         PendingIntent openPi = PendingIntent.getBroadcast(this, 11, openIntent, PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+
+        String sum;
+        synchronized (notifLock) { sum = lastNotifSummary; }
         String text;
         if (online) {
-            text = (Prefs.isProxEnabled(this) && !lastNotifSummary.isEmpty())
-                ? ("SIP онлайн • " + lastNotifSummary)
+            text = (Prefs.isProxEnabled(this) && !sum.isEmpty())
+                ? ("SIP онлайн • " + sum)
                 : "SIP онлайн • Мгновенный вызов";
         } else {
             text = "Подключение к домофону...";
+        }
+
+        Notification.Action.Builder openAct = new Notification.Action.Builder(null, "🔓 Открыть", openPi);
+        if (Build.VERSION.SDK_INT >= 31) {
+            openAct.setAuthenticationRequired(true);
         }
         return new Notification.Builder(this, CH_SERVICE)
             .setSmallIcon(R.mipmap.ic_launcher)
@@ -473,14 +620,17 @@ public final class SipForegroundService extends Service {
             .setContentText(text)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
             .setContentIntent(pi)
-            .addAction(new Notification.Action.Builder(null, "🔓 Открыть", openPi).build())
+            .addAction(openAct.build())
             .build();
     }
 
     private void updateServiceNotification(boolean online) {
-        NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
-        if (nm != null) nm.notify(NOTIF_SERVICE_ID, buildServiceNotification(online));
+        try {
+            NotificationManager nm = (NotificationManager) getSystemService(Context.NOTIFICATION_SERVICE);
+            if (nm != null) nm.notify(NOTIF_SERVICE_ID, buildServiceNotification(online));
+        } catch (Exception ignored) {}
     }
 
     private void createChannels() {
@@ -490,11 +640,11 @@ public final class SipForegroundService extends Service {
 
         NotificationChannel svc = new NotificationChannel(CH_SERVICE, "Фоновый SIP домофона", NotificationManager.IMPORTANCE_LOW);
         svc.setShowBadge(false);
+        svc.setLockscreenVisibility(Notification.VISIBILITY_PRIVATE);
         nm.createNotificationChannel(svc);
 
         NotificationChannel call = new NotificationChannel(CH_CALL, "Входящий звонок домофона", NotificationManager.IMPORTANCE_HIGH);
         call.setLockscreenVisibility(Notification.VISIBILITY_PUBLIC);
-        // Ringtone & vibration are controlled directly so we can kill them in 0ms!
         call.setSound(null, null);
         call.enableVibration(false);
         nm.createNotificationChannel(call);
@@ -515,9 +665,17 @@ public final class SipForegroundService extends Service {
 
     @Override
     public void onDestroy() {
+        destroyed = true;
+        sipGen.incrementAndGet();
+        mainHandler.removeCallbacksAndMessages(null);
         stopLocalAlertAndDecline();
         if (proxController != null) proxController.stop();
-        if (sipClient != null) sipClient.stop();
+        synchronized (sipLock) {
+            if (sipClient != null) {
+                try { sipClient.stop(); } catch (Exception ignored) {}
+                sipClient = null;
+            }
+        }
         try {
             ConnectivityManager cm = (ConnectivityManager) getSystemService(Context.CONNECTIVITY_SERVICE);
             if (cm != null && netCallback != null) cm.unregisterNetworkCallback(netCallback);

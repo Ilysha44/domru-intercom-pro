@@ -1,17 +1,28 @@
 import copy
 import json
 import os
+import shutil
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Tuple
 
 import requests
-import urllib3
 
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+_CONFIG_LOCK = threading.RLock()
+_FFMPEG_BIN: Optional[str] = None
+_FFMPEG_CHECKED = False
+
+
+def _has_ffmpeg() -> bool:
+    global _FFMPEG_BIN, _FFMPEG_CHECKED
+    if not _FFMPEG_CHECKED:
+        _FFMPEG_BIN = shutil.which("ffmpeg")
+        _FFMPEG_CHECKED = True
+    return bool(_FFMPEG_BIN)
 
 
 def get_app_dir() -> str:
@@ -115,25 +126,40 @@ def _migrate_config_if_needed(raw: Dict[str, Any]) -> Dict[str, Any]:
 
 
 def load_config(path: str = DEFAULT_CONFIG_PATH) -> Dict[str, Any]:
-    raw: Dict[str, Any] = {}
-    existed = os.path.exists(path)
-    if existed:
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                raw = json.load(f)
-        except Exception:
-            raw = {}
-    elif os.path.exists(EXAMPLE_CONFIG_PATH):
-        try:
-            with open(EXAMPLE_CONFIG_PATH, "r", encoding="utf-8") as f:
-                raw = json.load(f)
-        except Exception:
-            raw = {}
+    with _CONFIG_LOCK:
+        raw: Dict[str, Any] = {}
+        existed = os.path.exists(path)
+        corrupt = False
+        if existed:
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    parsed = json.load(f)
+                if isinstance(parsed, dict):
+                    raw = parsed
+                else:
+                    corrupt = True
+            except Exception:
+                corrupt = True
+                raw = {}
+        elif os.path.exists(EXAMPLE_CONFIG_PATH):
+            try:
+                with open(EXAMPLE_CONFIG_PATH, "r", encoding="utf-8") as f:
+                    raw = json.load(f)
+            except Exception:
+                raw = {}
 
-    cfg = _migrate_config_if_needed(raw)
-    if not existed or "accounts" not in raw:
-        save_config(cfg, path)
-    return cfg
+        if corrupt and existed:
+            try:
+                bak = path + ".corrupt"
+                shutil.copy2(path, bak)
+            except Exception:
+                pass
+            return _migrate_config_if_needed({})
+
+        cfg = _migrate_config_if_needed(raw)
+        if not existed or "accounts" not in raw:
+            save_config(cfg, path)
+        return cfg
 
 
 def is_account_ready(acc: Optional[Dict[str, Any]]) -> bool:
@@ -173,8 +199,23 @@ def is_config_ready(cfg: Dict[str, Any]) -> bool:
 
 
 def save_config(cfg: Dict[str, Any], path: str = DEFAULT_CONFIG_PATH) -> None:
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, ensure_ascii=False, indent=2)
+    with _CONFIG_LOCK:
+        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(cfg, f, ensure_ascii=False, indent=2)
+                f.flush()
+                try:
+                    os.fsync(f.fileno())
+                except Exception:
+                    pass
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                try:
+                    os.remove(tmp)
+                except Exception:
+                    pass
 
 
 @dataclass
@@ -212,7 +253,6 @@ class DomruAPI:
 
     def __init__(self, config: Dict[str, Any]):
         self.session = requests.Session()
-        self.session.verify = False
         self.update_config(config)
 
     def update_config(self, config: Dict[str, Any]) -> None:
@@ -221,7 +261,10 @@ class DomruAPI:
         self.place_id = str(config.get("place_id") or "")
         self.door_id = str(config.get("door_id") or "")
         self.camera_id = str(config.get("camera_id") or "")
-        self.tz_offset = int(config.get("timezone_offset", 10800))
+        try:
+            self.tz_offset = int(config.get("timezone_offset") or 10800)
+        except (TypeError, ValueError):
+            self.tz_offset = 10800
         op = str(config.get("operator") or "2")
         ua = str(config.get("user_agent") or DEFAULT_ACCOUNT["user_agent"])
         # Keep Operator & Place inside User-Agent aligned if using default template
@@ -253,7 +296,6 @@ class DomruAPI:
             r = requests.get(
                 f"{self.base_url}/auth/v2/login/{clean}",
                 headers={"User-Agent": self.session.headers["User-Agent"]},
-                verify=False,
                 timeout=8.0,
             )
             if r.status_code in (200, 300):
@@ -283,7 +325,6 @@ class DomruAPI:
                     "Operator": op,
                     "Content-Type": "application/json",
                 },
-                verify=False,
                 timeout=8.0,
             )
             if 200 <= r.status_code < 300:
@@ -319,7 +360,6 @@ class DomruAPI:
                     "Operator": str(op),
                     "Content-Type": "application/json",
                 },
-                verify=False,
                 timeout=8.0,
             )
             if 200 <= r.status_code < 300:
@@ -404,15 +444,18 @@ class DomruAPI:
                         last_err_status = r.status_code
                         continue
                     raw_places = r.json().get("data") or []
+                    found_from_api = False
                     for item in raw_places:
                         if not isinstance(item, dict):
                             continue
                         p_obj = item.get("place") if isinstance(item.get("place"), dict) else item
                         pid = str(p_obj.get("id") or item.get("placeId") or "").strip()
                         op = str(p_obj.get("operatorId") or item.get("operatorId") or default_op).strip()
-                        if pid and all(x[0] != pid for x in candidates):
-                            candidates.append((pid, op))
-                    if candidates:
+                        if pid:
+                            found_from_api = True
+                            if all(x[0] != pid for x in candidates):
+                                candidates.append((pid, op))
+                    if found_from_api:
                         break
                 except Exception:
                     continue
@@ -583,6 +626,8 @@ class DomruAPI:
 
     def open_door(self) -> Tuple[bool, str]:
         """Send unlock command to the intercom door."""
+        if not self.place_id or not self.door_id:
+            return False, "Дверь не настроена для этого аккаунта"
         path = f"/rest/v1/places/{self.place_id}/accesscontrols/{self.door_id}/actions"
         try:
             r = self._post(path, {"name": "accessControlOpen"}, timeout=8.0)
@@ -618,6 +663,9 @@ class DomruAPI:
             return None
         if age <= 8:
             return self.get_snapshot(timestamp=None)
+
+        if not _has_ffmpeg():
+            return None
 
         url, _ = self.get_stream_url(timestamp=int(timestamp), light_stream=False, speed=1.0)
         if not url:

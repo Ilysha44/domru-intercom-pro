@@ -1,4 +1,5 @@
 import os
+import re
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -6,7 +7,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
-APP_VERSION = "2.3.3"
+APP_VERSION = "2.4.0"
 GITHUB_REPO = "Ilysha44/domru-intercom-pro"
 GITHUB_BRANCH = "main"
 GITHUB_REPO_URL = f"https://github.com/{GITHUB_REPO}"
@@ -37,6 +38,21 @@ class UpdateInfo:
     error: Optional[str] = None
 
 
+def _parse_version_tuple(ver_str: str) -> Tuple[int, ...]:
+    cleaned = str(ver_str or "").strip().lstrip("vV")
+    nums = [int(p) for p in re.findall(r"\d+", cleaned)[:4]]
+    return tuple(nums) if nums else (0,)
+
+
+def is_remote_version_newer(remote_tag: str, local_ver: str) -> bool:
+    rt = _parse_version_tuple(remote_tag)
+    lt = _parse_version_tuple(local_ver)
+    max_len = max(len(rt), len(lt))
+    rt = rt + (0,) * (max_len - len(rt))
+    lt = lt + (0,) * (max_len - len(lt))
+    return rt > lt
+
+
 def get_local_commit(app_dir: str, cfg: Optional[Dict[str, Any]] = None) -> str:
     """Return local 7-char commit SHA from config.json or .git."""
     saved = str((cfg or {}).get("installed_commit") or "").strip()
@@ -54,12 +70,11 @@ def get_local_commit(app_dir: str, cfg: Optional[Dict[str, Any]] = None) -> str:
             git_sha = out.decode("utf-8", "ignore").strip()
         except Exception:
             pass
-    # Prefer saved SHA if app updated itself via raw download, otherwise git HEAD
     return (saved[:7] or git_sha[:7])
 
 
 def check_for_updates(app_dir: str, cfg: Optional[Dict[str, Any]] = None) -> UpdateInfo:
-    """Check GitHub repository for newer commits/releases on main."""
+    """Check GitHub Releases (in frozen EXE mode) or main commits (in source mode)."""
     local_sha = get_local_commit(app_dir, cfg)
     headers = {
         "Accept": "application/vnd.github+json",
@@ -67,6 +82,40 @@ def check_for_updates(app_dir: str, cfg: Optional[Dict[str, Any]] = None) -> Upd
     }
 
     try:
+        # In frozen EXE mode, compare strictly against published GitHub Releases (with .exe asset!)
+        if getattr(sys, "frozen", False):
+            rr = requests.get(
+                f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest",
+                headers=headers,
+                timeout=10.0,
+            )
+            if rr.status_code != 200:
+                return UpdateInfo(
+                    ok=False,
+                    local_ref=f"v{APP_VERSION}",
+                    error=f"GitHub Releases вернул HTTP {rr.status_code}",
+                )
+            rel = rr.json()
+            tag = str(rel.get("tag_name") or "").strip()
+            html_url = str(rel.get("html_url") or GITHUB_REPO_URL)
+            raw_date = str(rel.get("published_at") or "")
+            date_clean = raw_date.replace("T", " ").replace("Z", " UTC")[:16] if raw_date else ""
+            title = str(rel.get("name") or tag or "Новый релиз").strip()
+            has_exe = any(str(a.get("name") or "").lower().endswith(".exe") for a in (rel.get("assets") or []))
+            newer = bool(tag) and is_remote_version_newer(tag, APP_VERSION) and has_exe
+            return UpdateInfo(
+                ok=True,
+                has_update=newer,
+                local_ref=f"v{APP_VERSION}",
+                remote_ref=tag or f"v{APP_VERSION}",
+                remote_sha=tag,
+                remote_full_sha=tag,
+                summary=title if has_exe else f"{title} (сборка EXE ещё идёт...)",
+                date_str=date_clean,
+                url=html_url,
+            )
+
+        # Source / Python script mode: check latest commit on main
         r = requests.get(
             f"https://api.github.com/repos/{GITHUB_REPO}/commits/{GITHUB_BRANCH}",
             headers=headers,
@@ -105,7 +154,6 @@ def check_for_updates(app_dir: str, cfg: Optional[Dict[str, Any]] = None) -> Upd
             pass
 
         if not local_sha:
-            # Downloaded as ZIP without .git or first check: allow one-click update!
             has_update = True
             local_label = f"v{APP_VERSION} (ZIP)"
         else:
@@ -154,13 +202,15 @@ def _fetch_file_bytes(ref: str, fname: str) -> Tuple[Optional[bytes], str]:
 
 def download_and_apply_update(app_dir: str, remote_sha: str) -> Tuple[bool, str, List[str]]:
     """
-    Download latest Python modules pinned to exact commit SHA (zero CDN caching!),
-    syntax-check every file before touching disk, and never touch config.json or captures/.
+    Download latest EXE (frozen mode) or Python modules pinned to exact commit SHA (source mode),
+    verifying integrity before atomically replacing files.
     """
     ref = (remote_sha or GITHUB_BRANCH).strip()
 
     # Frozen standalone EXE mode: download latest Windows EXE from GitHub Releases
     if getattr(sys, "frozen", False):
+        cur_exe = os.path.abspath(sys.executable)
+        new_exe = cur_exe + ".new"
         try:
             headers = {
                 "Accept": "application/vnd.github+json",
@@ -175,38 +225,54 @@ def download_and_apply_update(app_dir: str, remote_sha: str) -> Tuple[bool, str,
                 return False, f"GitHub Releases недоступен (HTTP {rel_resp.status_code})", []
             rel = rel_resp.json()
             exe_url = ""
+            expected_asset_size = 0
             for asset in rel.get("assets") or []:
                 name = str(asset.get("name") or "").lower()
                 if name.endswith(".exe"):
                     exe_url = str(asset.get("browser_download_url") or "")
+                    expected_asset_size = int(asset.get("size") or 0)
                     break
             if not exe_url:
                 return False, "В последнем релизе нет .exe файла — откройте GitHub Releases.", []
 
-            cur_exe = os.path.abspath(sys.executable)
-            new_exe = cur_exe + ".new"
+            written_bytes = 0
+            expected_len = expected_asset_size
             with requests.get(exe_url, headers={"User-Agent": f"DomruIntercomPro/{APP_VERSION}"}, stream=True, timeout=60.0) as dl:
                 if dl.status_code != 200:
                     return False, f"Не удалось скачать новый EXE (HTTP {dl.status_code})", []
+                cl_hdr = dl.headers.get("Content-Length")
+                if cl_hdr and cl_hdr.isdigit():
+                    expected_len = int(cl_hdr)
                 with open(new_exe, "wb") as f:
                     for chunk in dl.iter_content(chunk_size=65536):
                         if chunk:
                             f.write(chunk)
+                            written_bytes += len(chunk)
+
+            if written_bytes < 5_000_000 or (expected_len > 0 and written_bytes != expected_len):
+                try:
+                    os.remove(new_exe)
+                except Exception:
+                    pass
+                return False, f"Файл EXE скачался не полностью ({written_bytes} из {expected_len} байт).", []
+
             with open(new_exe, "rb") as f:
                 if f.read(2) != b"MZ":
                     os.remove(new_exe)
                     return False, "Скачанный файл не является Windows EXE.", []
 
-            # Spawn resilient helper batch that waits for process exit, swaps EXE, and relaunches
+            # UTF-8 batch with chcp 65001 so Cyrillic folder paths work cleanly!
             bat_path = os.path.join(app_dir, "_apply_update.cmd")
             bat = (
                 "@echo off\r\n"
+                "chcp 65001 >nul\r\n"
                 "setlocal\r\n"
-                "for /L %%i in (1,1,25) do (\r\n"
+                "for /L %%i in (1,1,30) do (\r\n"
                 f'  move /Y "{new_exe}" "{cur_exe}" >nul 2>&1\r\n'
                 "  if not errorlevel 1 goto launch\r\n"
                 "  ping 127.0.0.1 -n 2 >nul\r\n"
                 ")\r\n"
+                f'if exist "{new_exe}" del /F /Q "{new_exe}" >nul 2>&1\r\n'
                 ":launch\r\n"
                 f'start "" "{cur_exe}"\r\n'
                 'del "%~f0"\r\n'
@@ -218,6 +284,11 @@ def download_and_apply_update(app_dir: str, remote_sha: str) -> Tuple[bool, str,
             tag = str(rel.get("tag_name") or ref[:7])
             return True, f"Скачан новый EXE ({tag}). Перезапускаю приложение...", [os.path.basename(cur_exe)]
         except Exception as e:
+            if os.path.exists(new_exe):
+                try:
+                    os.remove(new_exe)
+                except Exception:
+                    pass
             return False, f"Ошибка обновления EXE: {e}", []
 
     # If local folder is a clean git checkout, try fast-forward pull first
@@ -237,6 +308,7 @@ def download_and_apply_update(app_dir: str, remote_sha: str) -> Tuple[bool, str,
             pass
 
     staged: Dict[str, bytes] = {}
+    tmp_paths: List[str] = []
     try:
         for fname in UPDATABLE_FILES:
             content, err = _fetch_file_bytes(ref, fname)
@@ -248,13 +320,26 @@ def download_and_apply_update(app_dir: str, remote_sha: str) -> Tuple[bool, str,
                 return False, f"Ошибка синтаксиса в {fname}: {syn_err}", []
             staged[fname] = content
 
-        written: List[str] = []
+        # Stage all temp files first, then atomically os.replace()
         for fname, content in staged.items():
-            target = os.path.join(app_dir, fname)
-            with open(target, "wb") as f:
+            tmp_path = os.path.join(app_dir, f".{fname}.upd.tmp")
+            with open(tmp_path, "wb") as f:
                 f.write(content)
+                f.flush()
+            tmp_paths.append(tmp_path)
+
+        written: List[str] = []
+        for fname, tmp_path in zip(staged.keys(), tmp_paths):
+            target = os.path.join(app_dir, fname)
+            os.replace(tmp_path, target)
             written.append(fname)
 
         return True, f"Обновлено {len(written)} файлов до {ref[:7]}. Нажмите «Перезапустить».", written
     except Exception as e:
+        for tp in tmp_paths:
+            if os.path.exists(tp):
+                try:
+                    os.remove(tp)
+                except Exception:
+                    pass
         return False, f"Ошибка загрузки обновления: {e}", []

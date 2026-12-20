@@ -1,7 +1,6 @@
 package com.ilysha44.domruintercom;
 
 import android.app.Activity;
-import android.app.KeyguardManager;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
@@ -23,15 +22,20 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 
 public final class IncomingCallActivity extends Activity {
-    private TextView statusLbl;
+    private TextView statusLbl, titleLbl;
     private Button openBtn;
+    private SurfaceView sv;
     private FlvHardwarePlayer player;
     private volatile boolean active = true;
+    private volatile boolean openingDoor = false;
+    private volatile boolean surfaceReady = false;
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     private final BroadcastReceiver endReceiver = new BroadcastReceiver() {
         @Override
         public void onReceive(Context context, Intent intent) {
+            // Do NOT auto-close while our own "Открываю..." HTTP request is in flight!
+            if (openingDoor) return;
             if (!isFinishing()) finish();
         }
     };
@@ -49,16 +53,15 @@ public final class IncomingCallActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
+        // Always keep screen on during an incoming call; show over lockscreen WITHOUT forcing PIN prompt!
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         if (Build.VERSION.SDK_INT >= 27) {
             setShowWhenLocked(true);
             setTurnScreenOn(true);
-            KeyguardManager km = (KeyguardManager) getSystemService(Context.KEYGUARD_SERVICE);
-            if (km != null) km.requestDismissKeyguard(this, null);
         } else {
             getWindow().addFlags(
                 WindowManager.LayoutParams.FLAG_SHOW_WHEN_LOCKED
                     | WindowManager.LayoutParams.FLAG_TURN_SCREEN_ON
-                    | WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
             );
         }
 
@@ -78,14 +81,14 @@ public final class IncomingCallActivity extends Activity {
         badgeLp.gravity = Gravity.CENTER_HORIZONTAL;
         root.addView(badge, badgeLp);
 
-        TextView title = new TextView(this);
-        title.setText(Prefs.getLabel(this));
-        title.setTextColor(Color.parseColor("#f1f5f9"));
-        title.setTextSize(22);
-        title.setTypeface(null, Typeface.BOLD);
-        title.setGravity(Gravity.CENTER);
-        title.setPadding(0, dp(12), 0, dp(4));
-        root.addView(title);
+        titleLbl = new TextView(this);
+        titleLbl.setText(Prefs.getLabel(this));
+        titleLbl.setTextColor(Color.parseColor("#f1f5f9"));
+        titleLbl.setTextSize(22);
+        titleLbl.setTypeface(null, Typeface.BOLD);
+        titleLbl.setGravity(Gravity.CENTER);
+        titleLbl.setPadding(0, dp(12), 0, dp(4));
+        root.addView(titleLbl);
 
         statusLbl = new TextView(this);
         statusLbl.setText("Подключаю живое видео...");
@@ -95,12 +98,11 @@ public final class IncomingCallActivity extends Activity {
         statusLbl.setPadding(0, 0, 0, dp(16));
         root.addView(statusLbl);
 
-        // Live hardware H.264 16:9 SurfaceView right on the lockscreen!
         int screenW = getResources().getDisplayMetrics().widthPixels;
         int playerH = Math.round((screenW - dp(32)) * 9f / 16f);
         FrameLayout vidWrap = new FrameLayout(this);
         vidWrap.setBackgroundColor(Color.parseColor("#050608"));
-        SurfaceView sv = new SurfaceView(this);
+        sv = new SurfaceView(this);
         vidWrap.addView(sv, new FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
         LinearLayout spacerTop = new LinearLayout(this);
@@ -132,48 +134,71 @@ public final class IncomingCallActivity extends Activity {
         player = new FlvHardwarePlayer(new FlvHardwarePlayer.Callback() {
             @Override
             public void onStateChanged(String stateText, boolean playing) {
-                if (active) {
-                    ui.post(() -> statusLbl.setText(playing ? "● Прямой эфир с подъезда" : stateText));
+                if (active && !openingDoor) {
+                    ui.post(() -> {
+                        if (!isFinishing() && !openingDoor) {
+                            statusLbl.setText(playing ? "● Прямой эфир с подъезда" : stateText);
+                        }
+                    });
                 }
             }
             @Override
             public void onVideoSize(int width, int height) {}
         });
-        player.setMuted(true); // Muted while phone is ringing so audio doesn't clash
+        player.setMuted(true);
 
         sv.getHolder().addCallback(new SurfaceHolder.Callback() {
             @Override
             public void surfaceCreated(SurfaceHolder holder) {
+                surfaceReady = true;
                 player.setSurface(holder.getSurface());
-                new Thread(() -> {
-                    String url = DomruApi.getStreamUrl(IncomingCallActivity.this, -1L, false);
-                    if (url != null && active) player.playUrl(url);
-                }, "CallVidStart").start();
+                startLivePreviewAsync();
             }
             @Override
-            public void surfaceChanged(SurfaceHolder holder, int f, int w, int h) { player.setSurface(holder.getSurface()); }
+            public void surfaceChanged(SurfaceHolder holder, int f, int w, int h) {
+                player.setSurface(holder.getSurface());
+            }
             @Override
-            public void surfaceDestroyed(SurfaceHolder holder) { player.stop(); player.setSurface(null); }
+            public void surfaceDestroyed(SurfaceHolder holder) {
+                surfaceReady = false;
+                player.stopAndWait(300L);
+                player.setSurface(null);
+            }
         });
 
         openBtn.setOnClickListener(v -> {
-            // 0ms INSTANT stop of vibration + ringtone + SIP call BEFORE HTTP even finishes!
+            // Set openingDoor BEFORE stopAllRingingNow so endReceiver doesn't kill us prematurely!
+            openingDoor = true;
             active = false;
             SipForegroundService.stopAllRingingNow(this);
             openBtn.setEnabled(false);
             openBtn.setText("Открываю...");
+            openBtn.setBackground(pill(Color.parseColor("#059669"), 16));
             statusLbl.setText("Вибрация остановлена, открываю дверь...");
             new Thread(() -> {
                 boolean ok = DomruApi.openDoor(this);
                 ui.post(() -> {
-                    openBtn.setText(ok ? "✓ ДВЕРЬ ОТКРЫТА" : "Ошибка открытия");
-                    statusLbl.setText(ok ? "Замок открыт!" : "Не удалось открыть");
-                    ui.postDelayed(this::finish, 1000);
+                    if (isFinishing() || isDestroyed()) return;
+                    if (ok) {
+                        openBtn.setText("✓ ДВЕРЬ ОТКРЫТА");
+                        openBtn.setBackground(pill(Color.parseColor("#10b981"), 16));
+                        statusLbl.setText("Замок открыт!");
+                        ui.postDelayed(() -> {
+                            if (!isFinishing()) finish();
+                        }, 1000L);
+                    } else {
+                        openingDoor = false;
+                        openBtn.setEnabled(true);
+                        openBtn.setText("↻ Повторить открытие");
+                        openBtn.setBackground(pill(Color.parseColor("#e11d48"), 16));
+                        statusLbl.setText("✕ Не удалось открыть — нажмите ещё раз");
+                    }
                 });
-            }).start();
+            }, "CallOpenDoor").start();
         });
 
         declineBtn.setOnClickListener(v -> {
+            openingDoor = false;
             active = false;
             SipForegroundService.stopAllRingingNow(this);
             finish();
@@ -187,9 +212,42 @@ public final class IncomingCallActivity extends Activity {
     }
 
     @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        setIntent(intent);
+        ui.removeCallbacksAndMessages(null);
+        active = true;
+        openingDoor = false;
+        titleLbl.setText(Prefs.getLabel(this));
+        statusLbl.setText("Подключаю живое видео...");
+        openBtn.setEnabled(true);
+        openBtn.setText("ОТКРЫТЬ ДВЕРЬ");
+        openBtn.setBackground(pill(Color.parseColor("#10b981"), 16));
+        if (surfaceReady) startLivePreviewAsync();
+    }
+
+    private void startLivePreviewAsync() {
+        new Thread(() -> {
+            String url = DomruApi.getStreamUrl(IncomingCallActivity.this, -1L, false);
+            if (!active) return;
+            if (url != null) {
+                player.playUrl(url);
+            } else {
+                ui.post(() -> {
+                    if (active && !openingDoor && !isFinishing()) {
+                        statusLbl.setText("Видео недоступно (можно открыть дверь)");
+                    }
+                });
+            }
+        }, "CallVidStart").start();
+    }
+
+    @Override
     protected void onDestroy() {
         active = false;
-        if (player != null) player.stop();
+        openingDoor = false;
+        ui.removeCallbacksAndMessages(null);
+        if (player != null) player.stopAndWait(300L);
         try { unregisterReceiver(endReceiver); } catch (Exception ignored) {}
         super.onDestroy();
     }

@@ -11,6 +11,7 @@ import uuid
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Callable, Dict, List, Optional, Tuple
+from xml.sax.saxutils import escape as _xml_escape
 
 import customtkinter as ctk
 import vlc
@@ -30,6 +31,7 @@ from api import (
 )
 from icons import IconPack, make_placeholder_thumbnail, make_rounded_thumbnail
 from modals import (
+    C_ACCENT_TEXT,
     C_AMBER,
     C_ARCHIVE,
     C_ARCHIVE_BG,
@@ -121,8 +123,8 @@ def send_windows_toast(title: str, body: str) -> None:
 
     def _run():
         try:
-            t_esc = title.replace("'", "''")
-            b_esc = body.replace("'", "''")
+            t_esc = _xml_escape(str(title)).replace("'", "''")
+            b_esc = _xml_escape(str(body)).replace("'", "''")
             ps = (
                 "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, "
                 "ContentType = WindowsRuntime] | Out-Null; "
@@ -247,7 +249,7 @@ class SecondaryCameraTile(ctk.CTkFrame):
             url, _ = self.api.get_stream_url(timestamp=None, light_stream=self.light_stream, speed=-1.0)
             if not self.running or not url:
                 if self.running:
-                    self.after(0, lambda: self.dot.configure(text_color=C_DOOR))
+                    self.after(0, lambda: self.dot.configure(text_color=C_DOOR) if (self.running and self.dot.winfo_exists()) else None)
                 return
             try:
                 media = self.vlc_instance.media_new(url)
@@ -256,7 +258,7 @@ class SecondaryCameraTile(ctk.CTkFrame):
                 self.player.audio_set_mute(self.is_muted)
                 self.player.audio_set_volume(80)
                 if self.running:
-                    self.after(0, lambda: self.dot.configure(text_color=C_LIVE))
+                    self.after(0, lambda: self.dot.configure(text_color=C_LIVE) if (self.running and self.dot.winfo_exists()) else None)
             except Exception:
                 pass
 
@@ -676,7 +678,11 @@ class VmemVideoRenderer:
 
     def _on_lock(self, _opaque, planes):
         with self._lock:
-            if not self._ptrs or self._detaching:
+            if not self._ptrs:
+                return None
+            # Always supply a valid writable plane pointer even while detaching so libVLC never segfaults!
+            if self._detaching:
+                planes[0] = self._ptrs[0]
                 return None
             # Pick a buffer index that is neither the latest completed frame nor currently read by UI
             chosen = 0
@@ -719,15 +725,16 @@ class VmemVideoRenderer:
             resolved = self._vis_resolved
             buf_ref = self._bufs[idx]
 
-        # Resolve visible stream dimensions ONCE per format change (avoids VLC mutex every frame!)
+        # Resolve visible stream dimensions ONCE per format change (verify dims match current buffer!)
         if not resolved:
             try:
                 sz = self.player.video_get_size(0)
                 if sz and sz[0] > 0 and sz[1] > 0 and sz[0] <= bw and sz[1] <= bh:
                     vw, vh = int(sz[0]), int(sz[1])
                     with self._lock:
-                        self._vis_w, self._vis_h = vw, vh
-                        self._vis_resolved = True
+                        if self._buf_w == bw and self._buf_h == bh:
+                            self._vis_w, self._vis_h = vw, vh
+                            self._vis_resolved = True
             except Exception:
                 pass
         return seq, bw, bh, vw, vh, buf_ref
@@ -799,7 +806,7 @@ class ZoomMinimapPanel(ctk.CTkFrame):
         hdr.pack(fill="x", padx=8, pady=(6, 4))
         ctk.CTkLabel(hdr, text="Зум и область", font=(FONT_FAMILY, 10, "bold"), text_color=C_TEXT_SUB).pack(side="left")
         self._badge = ctk.CTkLabel(
-            hdr, text="1.0x", fg_color=C_ARCHIVE_BG, text_color="#93c5fd",
+            hdr, text="1.0x", fg_color=C_ARCHIVE_BG, text_color=C_ACCENT_TEXT,
             corner_radius=6, font=("Consolas", 10, "bold"), padx=6, pady=1,
         )
         self._badge.pack(side="right")
@@ -911,12 +918,20 @@ class IntercomProApp:
 
         # Multi-account API & instant SIP listener registries
         self.account_apis: Dict[str, DomruAPI] = {}
+        self._sip_lock = threading.RLock()
+        self._sip_retry_after_id: Optional[str] = None
+        self._sip_retry_backoff = 15000
+        self._sip_reprovisioning: set = set()
         self.sip_listeners: Dict[str, DomruSipListener] = {}
         self.sip_online: Dict[str, bool] = {}
         self._last_sip_ring_ts: Dict[str, float] = {}
         self.active_account: Dict[str, Any] = get_active_account(self.cfg)
         self._rebuild_api_registry()
-        self.device_info = DeviceInfo(timezone_offset=int(self.active_account.get("timezone_offset", 10800)))
+        try:
+            _tz_off = int(self.active_account.get("timezone_offset") or 10800)
+        except (TypeError, ValueError):
+            _tz_off = 10800
+        self.device_info = DeviceInfo(timezone_offset=_tz_off)
 
         # Directories
         self.base_dir = os.path.dirname(self.script_path)
@@ -930,6 +945,8 @@ class IntercomProApp:
         # App state
         self.running = True
         self.is_sleeping = False
+        self._initial_layout_applied = False
+        self._rec_starting = False
         self.view_mode = str(self.cfg.get("view_mode") or "single")  # single | grid
         self.is_live = True
         self.archive_ts = int(time.time())
@@ -1067,7 +1084,9 @@ class IntercomProApp:
 
         if not is_config_ready(self.cfg):
             self._set_status_pill("error", "ТРЕБУЕТСЯ НАСТРОЙКА")
-            if not start_in_tray:
+            if start_in_tray:
+                self.minimize_to_tray(silent=True)
+            else:
                 self.root.after(20, lambda: self._reveal_main_window_on_start(open_cfg=True))
         else:
             self._refresh_account_switcher_ui()
@@ -1080,6 +1099,7 @@ class IntercomProApp:
 
     def _reveal_main_window_on_start(self, open_cfg: bool = False) -> None:
         """Reliably show and focus window inside mainloop so Windows never leaves it hidden."""
+        self._initial_layout_applied = True
         self._apply_view_mode_layout()
         self.root.update_idletasks()
         self.root.deiconify()
@@ -1113,7 +1133,9 @@ class IntercomProApp:
             try:
                 import ctypes
                 hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id()) or self.root.winfo_id()
-                exe_path = os.path.join(self.base_dir, "DomruIntercom.exe")
+                exe_path = os.path.join(self.base_dir, "DomruIntercomPro-Windows.exe")
+                if not os.path.exists(exe_path):
+                    exe_path = os.path.join(self.base_dir, "DomruIntercom.exe")
                 ico_path = os.path.join(self.captures_dir, ".app_icon.ico")
                 if getattr(sys, "frozen", False):
                     cmd = f'"{sys.executable}"'
@@ -1289,7 +1311,7 @@ class IntercomProApp:
             hover_color=C_CARD_HOVER,
             border_width=1,
             border_color=C_ARCHIVE if not self.light_stream else C_BORDER,
-            text_color="#93c5fd" if not self.light_stream else C_TEXT_SUB,
+            text_color=C_ACCENT_TEXT if not self.light_stream else C_TEXT_SUB,
             font=(FONT_FAMILY, 11, "bold"),
             command=self.toggle_quality,
         )
@@ -1389,7 +1411,7 @@ class IntercomProApp:
         )
         self.primary_tile_title.pack(side="left", fill="x", expand=True)
         ctk.CTkLabel(
-            self.primary_tile_hdr, text="АКТИВНАЯ", fg_color=C_ARCHIVE_BG, text_color="#93c5fd",
+            self.primary_tile_hdr, text="АКТИВНАЯ", fg_color=C_ARCHIVE_BG, text_color=C_ACCENT_TEXT,
             corner_radius=5, font=(FONT_FAMILY, 9, "bold"), padx=6, pady=1,
         ).pack(side="right", padx=(4, 6))
         ctk.CTkButton(
@@ -1667,7 +1689,7 @@ class IntercomProApp:
             image=self.icons.get("grid", 14, "#93c5fd" if is_grid else C_TEXT_SUB),
             fg_color=C_ARCHIVE_BG if is_grid else C_CARD,
             border_color=C_ARCHIVE if is_grid else C_BORDER,
-            text_color="#93c5fd" if is_grid else C_TEXT_SUB,
+            text_color=C_ACCENT_TEXT if is_grid else C_TEXT_SUB,
         )
 
     def _on_header_account_select(self, choice: str) -> None:
@@ -2029,24 +2051,44 @@ class IntercomProApp:
             return start <= hour < end
         return hour >= start or hour < end
 
+    def _cancel_sip_retry_timer(self) -> None:
+        aid = self._sip_retry_after_id
+        self._sip_retry_after_id = None
+        if aid:
+            try:
+                self.root.after_cancel(aid)
+            except Exception:
+                pass
+
     def _stop_sip_listeners(self) -> None:
-        for listener in list(self.sip_listeners.values()):
+        self.root.after(0, self._cancel_sip_retry_timer)
+        with self._sip_lock:
+            listeners = list(self.sip_listeners.values())
+            self.sip_listeners.clear()
+            self.sip_online.clear()
+            self._sip_reprovisioning.clear()
+        for listener in listeners:
             try:
                 listener.stop()
             except Exception:
                 pass
-        self.sip_listeners.clear()
-        self.sip_online.clear()
 
-    def _start_sip_listeners(self) -> None:
-        """Start persistent TCP SIP listeners for all ready accounts (~100ms instant call alerts)."""
-        self._stop_sip_listeners()
+    def _start_sip_listeners(self, only_missing: bool = False) -> None:
+        """Start persistent TCP SIP listeners for ready accounts (~100ms instant call alerts)."""
+        if not only_missing:
+            self._stop_sip_listeners()
+            self._sip_retry_backoff = 15000
+
         cfg_dirty = False
         any_failed = False
         for acc in list(get_ready_accounts(self.cfg)):
             if not self.running:
                 return
             acc_id = str(acc["id"])
+            if only_missing:
+                with self._sip_lock:
+                    if acc_id in self.sip_listeners:
+                        continue
             api = self.account_apis.get(acc_id)
             if not api or not acc.get("door_id"):
                 continue
@@ -2069,7 +2111,15 @@ class IntercomProApp:
                 on_status_change=lambda aid, ok: self._on_sip_status(aid, ok),
                 on_auth_failed=lambda aid: self._schedule_sip_reprovision(aid),
             )
-            self.sip_listeners[acc_id] = listener
+            old = None
+            with self._sip_lock:
+                old = self.sip_listeners.get(acc_id)
+                self.sip_listeners[acc_id] = listener
+            if old:
+                try:
+                    old.stop()
+                except Exception:
+                    pass
             listener.start()
         if cfg_dirty:
             try:
@@ -2077,44 +2127,70 @@ class IntercomProApp:
             except Exception:
                 pass
         if any_failed and self.running:
-            # Retry SIP provisioning in 15s if network wasn't ready at Windows boot
-            self.root.after(15000, lambda: threading.Thread(target=self._start_sip_listeners, daemon=True).start())
+            delay = self._sip_retry_backoff
+            self._sip_retry_backoff = min(self._sip_retry_backoff * 2, 120000)
+
+            def _sched():
+                self._cancel_sip_retry_timer()
+                if self.running:
+                    self._sip_retry_after_id = self.root.after(
+                        delay,
+                        lambda: threading.Thread(
+                            target=self._start_sip_listeners, kwargs={"only_missing": True}, daemon=True
+                        ).start(),
+                    )
+
+            try:
+                self.root.after(0, _sched)
+            except Exception:
+                pass
+        else:
+            self._sip_retry_backoff = 15000
 
     def _schedule_sip_reprovision(self, acc_id: str) -> None:
         if not self.running:
             return
+        with self._sip_lock:
+            if acc_id in self._sip_reprovisioning:
+                return
+            self._sip_reprovisioning.add(acc_id)
         threading.Thread(target=self._reprovision_single_sip, args=(acc_id,), daemon=True).start()
 
     def _reprovision_single_sip(self, acc_id: str) -> None:
-        time.sleep(3.0)
-        if not self.running:
-            return
-        acc = next((a for a in get_ready_accounts(self.cfg) if str(a.get("id")) == acc_id), None)
-        api = self.account_apis.get(acc_id)
-        if not acc or not api or not acc.get("door_id"):
-            return
-        inst_id = str(acc.get("sip_installation_id") or str(uuid.uuid4())).strip()
-        creds = api.provision_sip_device(inst_id)
-        if not creds or not self.running:
-            return
-        old = self.sip_listeners.pop(acc_id, None)
-        if old:
-            try:
-                old.stop()
-            except Exception:
-                pass
-        listener = DomruSipListener(
-            acc_id=acc_id,
-            realm=creds["realm"],
-            login=creds["login"],
-            password=creds["password"],
-            on_ring_start=lambda aid, cid: self.root.after(0, lambda: self._on_sip_ring_start(aid, cid)),
-            on_ring_end=lambda aid, cid: self.root.after(0, lambda: self._on_sip_ring_end(aid, cid)),
-            on_status_change=lambda aid, ok: self._on_sip_status(aid, ok),
-            on_auth_failed=lambda aid: self._schedule_sip_reprovision(aid),
-        )
-        self.sip_listeners[acc_id] = listener
-        listener.start()
+        try:
+            time.sleep(5.0)
+            if not self.running:
+                return
+            acc = next((a for a in get_ready_accounts(self.cfg) if str(a.get("id")) == acc_id), None)
+            api = self.account_apis.get(acc_id)
+            if not acc or not api or not acc.get("door_id"):
+                return
+            inst_id = str(acc.get("sip_installation_id") or str(uuid.uuid4())).strip()
+            creds = api.provision_sip_device(inst_id)
+            if not creds or not self.running:
+                return
+            listener = DomruSipListener(
+                acc_id=acc_id,
+                realm=creds["realm"],
+                login=creds["login"],
+                password=creds["password"],
+                on_ring_start=lambda aid, cid: self.root.after(0, lambda: self._on_sip_ring_start(aid, cid)),
+                on_ring_end=lambda aid, cid: self.root.after(0, lambda: self._on_sip_ring_end(aid, cid)),
+                on_status_change=lambda aid, ok: self._on_sip_status(aid, ok),
+                on_auth_failed=lambda aid: self._schedule_sip_reprovision(aid),
+            )
+            with self._sip_lock:
+                old = self.sip_listeners.pop(acc_id, None)
+                self.sip_listeners[acc_id] = listener
+            if old:
+                try:
+                    old.stop()
+                except Exception:
+                    pass
+            listener.start()
+        finally:
+            with self._sip_lock:
+                self._sip_reprovisioning.discard(acc_id)
 
     def _on_sip_status(self, acc_id: str, ok: bool) -> None:
         self.sip_online[acc_id] = ok
@@ -2161,6 +2237,8 @@ class IntercomProApp:
                 try:
                     calls = api.get_call_events(include_notifications=False)
                     if not calls:
+                        if acc_id not in self.last_seen_by_account:
+                            self.last_seen_by_account[acc_id] = ""
                         continue
                     newest = calls[0]
                     if acc_id not in self.last_seen_by_account:
@@ -2173,9 +2251,15 @@ class IntercomProApp:
                             self.root.after(0, self._render_events_list)
                         # Only fire alert from REST polling if:
                         #  1) SIP didn't already alert in last 45s
-                        #  2) The call is actually FRESH (<= 22s old) — never ring AFTER user already opened door!
+                        #  2) The call is actually FRESH (<= 22s old)
+                        #  3) It wasn't already answered/accepted (avoids double Courier open!)
                         call_age = abs(time.time() - float(newest.timestamp or 0))
-                        if (time.time() - self._last_sip_ring_ts.get(acc_id, 0) > 45) and call_age <= 22.0:
+                        already_answered = (newest.event_type == "accessControlCallAccepted")
+                        if (
+                            (time.time() - self._last_sip_ring_ts.get(acc_id, 0) > 45)
+                            and call_age <= 22.0
+                            and not already_answered
+                        ):
                             self.root.after(0, lambda a=acc, ev=newest: self._on_new_incoming_call(a, ev, from_sip=False))
                 except Exception:
                     pass
@@ -2412,10 +2496,10 @@ class IntercomProApp:
 
             self._fast_btn(
                 actions_row, "▶ Видео", _play_video,
-                bg=C_ARCHIVE_BG, fg="#93c5fd", hover_bg="#1b3566", border_col=C_ARCHIVE,
+                bg=C_ARCHIVE_BG, fg=C_ACCENT_TEXT, hover_bg="#1b3566", border_col=C_ARCHIVE,
             ).pack(side="left", padx=(0, 4))
 
-            is_exp = ev.timestamp in self._exporting_clips
+            is_exp = (ev.timestamp - 10) in self._exporting_clips
             dl_lbl = self._fast_btn(
                 actions_row, "..." if is_exp else "⬇ MP4", None,
                 bg=C_CARD_HOVER, fg=C_TEXT_SUB,
@@ -2466,7 +2550,7 @@ class IntercomProApp:
             ).pack(side="left", padx=(0, 5))
             self._fast_btn(
                 actions_row, "▶ Видео", lambda: self.seek_archive(ce.timestamp),
-                bg=C_ARCHIVE_BG, fg="#93c5fd", hover_bg="#1b3566", border_col=C_ARCHIVE,
+                bg=C_ARCHIVE_BG, fg=C_ACCENT_TEXT, hover_bg="#1b3566", border_col=C_ARCHIVE,
             ).pack(side="left", padx=(0, 5))
             dl_lbl = self._fast_btn(actions_row, "⬇ MP4", None, bg=C_CARD_HOVER, fg=C_TEXT_SUB)
             dl_lbl.bind("<Button-1>", lambda _e, ts=ce.timestamp, b=dl_lbl, a=api: self._export_event_clip(ts, 60, b, a))
@@ -2521,7 +2605,11 @@ class IntercomProApp:
                 try:
                     if btn_widget.winfo_exists():
                         if isinstance(btn_widget, tk.Label):
-                            btn_widget.configure(text=" ✓ MP4 " if ok else " ⬇ MP4 ", fg=C_SUCCESS if ok else C_TEXT_SUB)
+                            btn_widget.configure(
+                                text=" ✓ MP4 " if ok else " ⬇ MP4 ",
+                                fg=C_SUCCESS if ok else C_TEXT_SUB,
+                                state="normal",
+                            )
                         else:
                             btn_widget.configure(text="✓ MP4" if ok else "MP4", state="normal")
                 except Exception:
@@ -2607,7 +2695,7 @@ class IntercomProApp:
             badge.pack_propagate(False)
             fl = ctk.CTkLabel(
                 badge, text=" MP4", image=self.icons.get("film", 16, "#93c5fd"), compound="left",
-                font=(FONT_FAMILY, 11, "bold"), text_color="#93c5fd",
+                font=(FONT_FAMILY, 11, "bold"), text_color=C_ACCENT_TEXT,
             )
             fl.pack(expand=True)
             badge.bind("<Button-1>", lambda _e, p=full_path: self._open_gallery_file(kind, p))
@@ -2633,7 +2721,7 @@ class IntercomProApp:
             fg_color=C_ARCHIVE_BG if kind == "video" else C_CARD_HOVER,
             hover_color="#1b3566" if kind == "video" else "#2a344d",
             border_width=1, border_color=C_ARCHIVE if kind == "video" else C_BORDER,
-            text_color="#93c5fd" if kind == "video" else C_TEXT,
+            text_color=C_ACCENT_TEXT if kind == "video" else C_TEXT,
             font=(FONT_FAMILY, 10, "bold"),
             command=lambda k=kind, p=full_path: self._open_gallery_file(k, p),
         ).pack(side="left", padx=(0, 4))
@@ -2725,8 +2813,9 @@ class IntercomProApp:
         if not data or not self.running:
             return
         try:
+            # PIL-only work on worker thread; NEVER construct ImageTk.PhotoImage off Tk main thread!
             ctk_thumb = make_rounded_thumbnail(data, size=size, radius=8)
-            tk_thumb = ImageTk.PhotoImage(ctk_thumb._light_image)
+            pil_img = ctk_thumb._light_image
         except Exception:
             return
 
@@ -2734,6 +2823,7 @@ class IntercomProApp:
             try:
                 if label_widget.winfo_exists():
                     if isinstance(label_widget, tk.Label):
+                        tk_thumb = ImageTk.PhotoImage(pil_img)
                         self._thumb_refs.append(tk_thumb)
                         label_widget.configure(image=tk_thumb)
                     else:
@@ -2889,7 +2979,7 @@ class IntercomProApp:
         lbl = f"{int(self.archive_speed)}x"
         self.speed_btn.configure(
             text=lbl,
-            text_color="#93c5fd" if self.archive_speed > 1.0 else C_TEXT_SUB,
+            text_color=C_ACCENT_TEXT if self.archive_speed > 1.0 else C_TEXT_SUB,
             border_color=C_ARCHIVE if self.archive_speed > 1.0 else C_BORDER,
         )
         if not self.is_live:
@@ -3115,6 +3205,11 @@ class IntercomProApp:
     def _on_ctrl_wheel_zoom(self, event) -> None:
         if self.is_sleeping or self.view_mode == "grid":
             return
+        try:
+            if event.widget.winfo_toplevel() is not self.root:
+                return
+        except Exception:
+            pass
         # Finer multiplicative step + smooth 60fps easing toward cursor
         factor = 1.12 if getattr(event, "delta", 0) > 0 else (1.0 / 1.12)
         old_zoom = self._target_zoom
@@ -3214,7 +3309,7 @@ class IntercomProApp:
                 text=lbl,
                 fg_color=C_ARCHIVE_BG if active else C_CARD,
                 border_color=C_ARCHIVE if active else C_BORDER,
-                text_color="#93c5fd" if active else C_TEXT_SUB,
+                text_color=C_ACCENT_TEXT if active else C_TEXT_SUB,
                 image=self.icons.get("zoom", 13, "#93c5fd" if active else C_TEXT_SUB),
             )
             try:
@@ -3239,7 +3334,7 @@ class IntercomProApp:
             text="HD" if is_hd else "SD",
             fg_color=C_ARCHIVE_BG if is_hd else C_CARD,
             border_color=C_ARCHIVE if is_hd else C_BORDER,
-            text_color="#93c5fd" if is_hd else C_TEXT_SUB,
+            text_color=C_ACCENT_TEXT if is_hd else C_TEXT_SUB,
         )
         quota_h = max(1, self.device_info.quota_seconds // 3600)
         self.subtitle_label.configure(text=f"Дом.ру • Архив {quota_h}ч • {'HD' if is_hd else 'SD'}")
@@ -3313,7 +3408,7 @@ class IntercomProApp:
 
         def _worker():
             ts = None if self.is_live else self.archive_ts
-            data = api.get_snapshot(timestamp=ts)
+            data = api.get_snapshot(timestamp=ts, quota_seconds=self.device_info.quota_seconds)
             if data:
                 self.root.after(0, lambda: self._save_jpeg_bytes(data, prefix=mode_tag))
             else:
@@ -3336,44 +3431,48 @@ class IntercomProApp:
     def toggle_recording(self) -> None:
         if self.rec_process is not None:
             self._stop_recording()
-        else:
+        elif not self._rec_starting:
             self._start_recording()
 
     def _start_recording(self) -> None:
+        self._rec_starting = True
         self.show_toast("Запуск записи MP4...", accent=C_ARCHIVE)
         api = self.api
 
         def _worker():
-            ts = None if self.is_live else self.archive_ts
-            spd = -1.0 if self.is_live else self.archive_speed
-            url, err = api.get_stream_url(timestamp=ts, light_stream=False, speed=spd)
-            if not url:
-                url = self.current_rtsp_url
-            if not url:
-                self.root.after(0, lambda: self.show_toast(f"Не удалось начать запись: {err}", accent=C_DOOR))
-                return
-
-            stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-            out_path = os.path.join(self.videos_dir, f"domru_{stamp}.mp4")
-            cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
-            if url.lower().startswith("rtsp://"):
-                cmd += ["-rtsp_transport", "tcp"]
-            cmd += ["-i", url, "-c", "copy", "-movflags", "+faststart", out_path]
             try:
-                creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-                proc = subprocess.Popen(
-                    cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                    creationflags=creationflags,
-                )
-                self.rec_process = proc
-                self.rec_start_time = time.time()
-                self.rec_output_path = out_path
-                self.root.after(0, self._update_rec_ui)
-                self.root.after(0, lambda: self.show_toast("Идёт запись HD-видео (без потери качества)", accent=C_LIVE))
-            except FileNotFoundError:
-                self.root.after(0, lambda: self.show_toast("ffmpeg не найден в PATH", accent=C_DOOR))
-            except Exception as e:
-                self.root.after(0, lambda: self.show_toast(f"Ошибка ffmpeg: {e}", accent=C_DOOR))
+                ts = None if self.is_live else self.archive_ts
+                spd = -1.0 if self.is_live else self.archive_speed
+                url, err = api.get_stream_url(timestamp=ts, light_stream=False, speed=spd)
+                if not url:
+                    url = self.current_rtsp_url
+                if not url:
+                    self.root.after(0, lambda e_msg=err: self.show_toast(f"Не удалось начать запись: {e_msg}", accent=C_DOOR))
+                    return
+
+                stamp = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+                out_path = os.path.join(self.videos_dir, f"domru_{stamp}.mp4")
+                cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
+                if url.lower().startswith("rtsp://"):
+                    cmd += ["-rtsp_transport", "tcp"]
+                cmd += ["-i", url, "-c", "copy", "-movflags", "+faststart", out_path]
+                try:
+                    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                    proc = subprocess.Popen(
+                        cmd, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        creationflags=creationflags,
+                    )
+                    self.rec_process = proc
+                    self.rec_start_time = time.time()
+                    self.rec_output_path = out_path
+                    self.root.after(0, self._update_rec_ui)
+                    self.root.after(0, lambda: self.show_toast("Идёт запись HD-видео (без потери качества)", accent=C_LIVE))
+                except FileNotFoundError:
+                    self.root.after(0, lambda: self.show_toast("ffmpeg не найден в PATH", accent=C_DOOR))
+                except Exception as e:
+                    self.root.after(0, lambda err_msg=str(e): self.show_toast(f"Ошибка ffmpeg: {err_msg}", accent=C_DOOR))
+            finally:
+                self._rec_starting = False
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -3440,14 +3539,6 @@ class IntercomProApp:
             info = check_for_updates(self.base_dir, self.cfg)
             if not self.running or not info.ok:
                 return
-            # Record baseline commit SHA on first check if empty
-            if not self.cfg.get("installed_commit") and info.remote_sha:
-                self.cfg["installed_commit"] = info.remote_sha
-                try:
-                    save_config(self.cfg)
-                except Exception:
-                    pass
-                return
             if info.has_update:
                 msg = f"Доступно обновление с GitHub ({info.remote_ref}): {info.summary[:50]}"
                 self.root.after(
@@ -3472,7 +3563,9 @@ class IntercomProApp:
 
     def restart_app(self, relaunch_self: bool = True) -> None:
         """Cleanly release single-instance mutex, optionally relaunch, and force-exit cleanly."""
-        exe_path = os.path.join(self.base_dir, "DomruIntercom.exe")
+        exe_path = os.path.join(self.base_dir, "DomruIntercomPro-Windows.exe")
+        if not os.path.exists(exe_path):
+            exe_path = os.path.join(self.base_dir, "DomruIntercom.exe")
         if getattr(sys, "frozen", False):
             cmd = [sys.executable]
         elif os.path.exists(exe_path):
@@ -3497,19 +3590,45 @@ class IntercomProApp:
                 pass
         self.quit_app()
 
-    def _apply_settings(self, new_cfg: Dict[str, Any], creds_changed: bool, silent: bool = False) -> None:
+    def _apply_settings(self, new_cfg: Dict[str, Any], creds_changed: bool = False, silent: bool = False) -> None:
+        prev_light = self.light_stream
         self.cfg = new_cfg
         save_config(self.cfg)
         self._rebuild_api_registry()
         self._refresh_account_switcher_ui()
+        new_light = bool(self.cfg.get("light_stream", False))
+        if new_light != prev_light:
+            self.light_stream = new_light
+            self.quality_btn.configure(
+                text="SD" if self.light_stream else "HD",
+                text_color=C_TEXT_SUB if self.light_stream else C_ACCENT_TEXT,
+            )
+            for tile in self.extra_tiles:
+                tile.light_stream = self.light_stream
+                if not self.is_sleeping:
+                    tile.start_live()
+            if not creds_changed and not self.is_sleeping and is_config_ready(self.cfg):
+                if self.is_live:
+                    self.switch_to_live()
+                else:
+                    self._start_stream_async(timestamp=self.archive_ts, speed=self.archive_speed)
         if not silent:
             self.show_toast("Настройки и аккаунты сохранены", accent=C_SUCCESS)
-        if creds_changed and is_config_ready(self.cfg):
-            self.timeline.clear_preview_cache()
-            self._apply_view_mode_layout()
-            threading.Thread(target=self._bootstrap_active_account, daemon=True).start()
-            threading.Thread(target=self._start_sip_listeners, daemon=True).start()
-            self.switch_to_live()
+        if creds_changed:
+            if is_config_ready(self.cfg):
+                self.timeline.clear_preview_cache()
+                self._apply_view_mode_layout()
+                threading.Thread(target=self._bootstrap_active_account, daemon=True).start()
+                threading.Thread(target=self._start_sip_listeners, daemon=True).start()
+                self.switch_to_live()
+            else:
+                self._stop_sip_listeners()
+                try:
+                    self.player.stop()
+                except Exception:
+                    pass
+                self._clear_extra_tiles()
+                self._set_status_pill("error", "ТРЕБУЕТСЯ НАСТРОЙКА")
 
     def minimize_to_tray(self, silent: bool = False) -> None:
         self.timeline.hide_preview()
@@ -3520,6 +3639,8 @@ class IntercomProApp:
             self.player.stop()
         except Exception:
             pass
+        if hasattr(self, "video_renderer"):
+            self.video_renderer.reset_frame_state()
         for tile in self.extra_tiles:
             try:
                 tile.player.stop()
@@ -3534,17 +3655,30 @@ class IntercomProApp:
             )
 
     def restore_from_tray(self) -> None:
+        was_sleeping = self.is_sleeping
         self.is_sleeping = False
+        if not self._initial_layout_applied:
+            self._initial_layout_applied = True
+            self._apply_view_mode_layout()
         self.root.deiconify()
+        try:
+            self.root.state("normal")
+        except Exception:
+            pass
         self.root.lift()
         try:
             self.root.focus_force()
         except Exception:
             pass
-        if is_config_ready(self.cfg):
-            self.switch_to_live()
+        if was_sleeping and is_config_ready(self.cfg):
+            if self.is_live:
+                self.switch_to_live()
+            else:
+                self._start_stream_async(timestamp=self.archive_ts, speed=self.archive_speed)
             for tile in self.extra_tiles:
                 tile.start_live()
+        if self.video_zoom > 1.01 and hasattr(self, "zoom_panel") and self.view_mode != "grid":
+            self._sync_zoom_ui()
 
     def toggle_sidebar(self) -> None:
         if self.is_pip:
@@ -3617,13 +3751,15 @@ class IntercomProApp:
             self.header_divider.pack(side="top", fill="x", before=self.workspace)
             self.dock.configure(height=70)
             self.door_btn.configure(width=162, height=42, text="Открыть дверь")
-            self.dock_left.pack(side="left", padx=(14, 6), fill="y")
+            self.dock_left.pack(side="left", padx=(14, 6), fill="y", before=self.dock_mid)
             self.vol_wrap.pack_forget()
+            self.shot_btn.pack_forget()
+            self.folder_btn.pack(side="right", padx=2, pady=17)
+            self.rec_btn.pack(side="right", padx=3, pady=17)
+            self.shot_btn.pack(side="right", padx=3, pady=17)
             self.vol_wrap.pack(side="left", fill="x", expand=True, padx=(4, 6), pady=17)
             self.vol_pct_label.pack(side="right", padx=(2, 8), pady=2)
             self.vol_slider.pack(side="left", fill="x", expand=True, padx=(2, 4), pady=2)
-            self.rec_btn.pack(side="right", padx=3, pady=17)
-            self.folder_btn.pack(side="right", padx=2, pady=17)
             self.timeline_bar.pack(side="bottom", fill="x", before=self.video_outer)
             self.timeline_divider.pack(side="bottom", fill="x", before=self.video_outer)
             if self.sidebar_visible:
@@ -3653,7 +3789,7 @@ class IntercomProApp:
         elif mode == "archive":
             self.status_pill.configure(fg_color=C_ARCHIVE_BG, border_color="#1d4ed8")
             self.status_dot.configure(text_color=C_ARCHIVE)
-            self.status_pill_text.configure(text=text, text_color="#93c5fd")
+            self.status_pill_text.configure(text=text, text_color=C_ACCENT_TEXT)
         elif mode == "error":
             self.status_pill.configure(fg_color="#35131f", border_color=C_DOOR)
             self.status_dot.configure(text_color=C_DOOR)
@@ -3677,7 +3813,7 @@ class IntercomProApp:
             self.live_return_btn.configure(fg_color=C_LIVE, border_color=C_LIVE, text_color="#ffffff")
             self.speed_btn.configure(
                 text=f"{int(self.archive_speed)}x",
-                text_color="#93c5fd" if self.archive_speed > 1.0 else C_TEXT,
+                text_color=C_ACCENT_TEXT if self.archive_speed > 1.0 else C_TEXT,
                 border_color=C_ARCHIVE if self.archive_speed > 1.0 else C_BORDER,
             )
 
@@ -3783,6 +3919,13 @@ class IntercomProApp:
         self.timeline.hide_preview()
         if hasattr(self, "zoom_panel"):
             self.zoom_panel.hide()
+        # Stop VLC BEFORE detaching vmem renderer so libVLC decoder never writes into detached buffers!
+        try:
+            t_stop = threading.Thread(target=self.player.stop, daemon=True)
+            t_stop.start()
+            t_stop.join(timeout=0.45)
+        except Exception:
+            pass
         if hasattr(self, "video_renderer"):
             self.video_renderer.detach()
         self._clear_extra_tiles()
@@ -3809,13 +3952,6 @@ class IntercomProApp:
         try:
             self.cfg["default_volume"] = self.volume
             save_config(self.cfg)
-        except Exception:
-            pass
-        # Stop VLC on a daemon thread with short timeout so libVLC can NEVER deadlock shutdown!
-        try:
-            t_stop = threading.Thread(target=self.player.stop, daemon=True)
-            t_stop.start()
-            t_stop.join(timeout=0.35)
         except Exception:
             pass
         try:

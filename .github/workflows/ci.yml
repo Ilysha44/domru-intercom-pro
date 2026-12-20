@@ -14,4 +14,4 @@ jobs:
         with:
           python-version: "3.12"
       - name: Compile Python modules
-        run: python -m py_compile api.py icons.py modals.py sip_client.py tray.py updater.py domru.py
+        run: python -m py_compile api.py themes.py icons.py modals.py sip_client.py tray.py updater.py domru.py

@@ -119,8 +119,10 @@ public final class UiKit {
         void onAddNewRequested();
     }
 
-    /** Modern Obsidian dark bottom/center modal for choosing or adding an intercom account. */
+    /** Themed modal for choosing or adding an intercom account. */
     public static void showAccountPickerDialog(Activity act, AccountPickListener listener) {
+        if (act == null || act.isFinishing() || act.isDestroyed()) return;
+        Theme t = theme(act);
         List<Prefs.Account> accs = Prefs.getAccounts(act);
         String activeId = Prefs.getActiveAccount(act).id;
 
@@ -129,7 +131,7 @@ public final class UiKit {
 
         LinearLayout sheet = new LinearLayout(act);
         sheet.setOrientation(LinearLayout.VERTICAL);
-        sheet.setBackground(boxHex(act, "#0f131d", "#263147", 18));
+        sheet.setBackground(boxHex(act, t.surface, t.border, 18));
         sheet.setPadding(dp(act, 16), dp(act, 16), dp(act, 16), dp(act, 16));
 
         // Header
@@ -138,20 +140,20 @@ public final class UiKit {
         hdr.setGravity(Gravity.CENTER_VERTICAL);
         TextView title = new TextView(act);
         title.setText("Выбор домофона");
-        title.setTextColor(Color.parseColor("#f1f5f9"));
+        title.setTextColor(Color.parseColor(t.text));
         title.setTextSize(sp(act, 17));
         title.setTypeface(null, Typeface.BOLD);
         hdr.addView(title, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
         Button xBtn = new Button(act);
         xBtn.setText("✕");
-        xBtn.setTextColor(Color.parseColor("#94a3b8"));
+        xBtn.setTextColor(Color.parseColor(t.textSub));
         xBtn.setTextSize(sp(act, 13));
         xBtn.setAllCaps(false);
         xBtn.setMinWidth(0);
         xBtn.setMinimumWidth(0);
         xBtn.setPadding(dp(act, 10), 0, dp(act, 10), 0);
-        xBtn.setBackground(boxHex(act, "#161b26", "#232a3b", 9));
+        xBtn.setBackground(boxHex(act, t.inputBg, t.border, 9));
         xBtn.setOnClickListener(v -> dlg.dismiss());
         hdr.addView(xBtn, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(act, 34)));
         LinearLayout.LayoutParams hdrLp = new LinearLayout.LayoutParams(
@@ -168,12 +170,12 @@ public final class UiKit {
             LinearLayout row = new LinearLayout(act);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
-            row.setBackground(boxHex(act, isAct ? "#10203a" : "#151a26", isAct ? "#3b82f6" : "#232a3b", 12));
+            row.setBackground(boxHex(act, isAct ? t.accentBg : t.inputBg, isAct ? t.accent : t.border, 12));
             row.setPadding(dp(act, 12), dp(act, 11), dp(act, 12), dp(act, 11));
 
             TextView dot = new TextView(act);
             dot.setText(a.isReady() ? "●" : "○");
-            dot.setTextColor(Color.parseColor(isAct ? "#34d399" : (a.isReady() ? "#60a5fa" : "#64748b")));
+            dot.setTextColor(Color.parseColor(isAct ? "#10b981" : (a.isReady() ? t.accent : t.textSub)));
             dot.setTextSize(sp(act, 14));
             dot.setPadding(0, 0, dp(act, 10), 0);
             row.addView(dot);
@@ -182,7 +184,7 @@ public final class UiKit {
             col.setOrientation(LinearLayout.VERTICAL);
             TextView name = new TextView(act);
             name.setText(a.label.isEmpty() ? "Домофон Дом.ру" : a.label);
-            name.setTextColor(Color.parseColor("#f1f5f9"));
+            name.setTextColor(Color.parseColor(t.text));
             name.setTextSize(sp(act, 14));
             name.setTypeface(null, Typeface.BOLD);
             name.setSingleLine(true);
@@ -191,7 +193,7 @@ public final class UiKit {
             long hrs = Math.max(1L, Math.round(a.quotaSeconds / 3600.0));
             TextView sub = new TextView(act);
             sub.setText(a.isReady() ? ("Подключён • Архив " + hrs + "ч") : "Не настроен (войдите по SMS)");
-            sub.setTextColor(Color.parseColor(a.isReady() ? "#94a3b8" : "#f59e0b"));
+            sub.setTextColor(Color.parseColor(a.isReady() ? t.textSub : "#d97706"));
             sub.setTextSize(sp(act, 11));
             col.addView(sub);
 
@@ -200,10 +202,10 @@ public final class UiKit {
             if (isAct) {
                 TextView pill = new TextView(act);
                 pill.setText("Активен");
-                pill.setTextColor(Color.parseColor("#34d399"));
+                pill.setTextColor(Color.parseColor(t.isLight ? "#047857" : "#34d399"));
                 pill.setTextSize(sp(act, 10.5f));
                 pill.setTypeface(null, Typeface.BOLD);
-                pill.setBackground(boxHex(act, "#0d2b22", "#10b981", 8));
+                pill.setBackground(boxHex(act, t.isLight ? "#d1fae5" : "#0d2b22", "#10b981", 8));
                 pill.setPadding(dp(act, 8), dp(act, 4), dp(act, 8), dp(act, 4));
                 row.addView(pill);
             }
@@ -219,18 +221,20 @@ public final class UiKit {
             list.addView(row, rLp);
         }
         sv.addView(list);
+        int screenH = act.getResources().getDisplayMetrics().heightPixels;
+        int svH = accs.size() > 5 ? Math.round(screenH * 0.48f) : LinearLayout.LayoutParams.WRAP_CONTENT;
         LinearLayout.LayoutParams svLp = new LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            LinearLayout.LayoutParams.MATCH_PARENT, svH);
         svLp.bottomMargin = dp(act, 8);
         sheet.addView(sv, svLp);
 
         Button addBtn = new Button(act);
         addBtn.setText("+ Добавить домофон");
-        addBtn.setTextColor(Color.parseColor("#93c5fd"));
+        addBtn.setTextColor(Color.parseColor(t.accentText));
         addBtn.setTextSize(sp(act, 13));
         addBtn.setTypeface(null, Typeface.BOLD);
         addBtn.setAllCaps(false);
-        addBtn.setBackground(boxHex(act, "#112240", "#3b82f6", 11));
+        addBtn.setBackground(boxHex(act, t.accentBg, t.accent, 11));
         addBtn.setOnClickListener(v -> {
             dlg.dismiss();
             if (listener != null) listener.onAddNewRequested();
@@ -248,20 +252,22 @@ public final class UiKit {
         dlg.show();
     }
 
-    /** Dark warning disclaimer modal shown before enabling experimental auto-unlock features. */
+    /** Warning disclaimer modal shown before enabling experimental auto-unlock features. */
     public static void showExperimentalDisclaimerDialog(Activity act, Runnable onAccept, Runnable onCancel) {
+        if (act == null || act.isFinishing() || act.isDestroyed()) return;
+        Theme t = theme(act);
         Dialog dlg = new Dialog(act);
         dlg.requestWindowFeature(Window.FEATURE_NO_TITLE);
         dlg.setCancelable(true);
 
         LinearLayout sheet = new LinearLayout(act);
         sheet.setOrientation(LinearLayout.VERTICAL);
-        sheet.setBackground(boxHex(act, "#0f131d", "#f59e0b", 18));
+        sheet.setBackground(boxHex(act, t.surface, "#f59e0b", 18));
         sheet.setPadding(dp(act, 18), dp(act, 16), dp(act, 18), dp(act, 16));
 
         TextView title = new TextView(act);
         title.setText("⚠ Экспериментальная функция");
-        title.setTextColor(Color.parseColor("#fcd34d"));
+        title.setTextColor(Color.parseColor(t.isLight ? "#b45309" : "#fcd34d"));
         title.setTextSize(sp(act, 16));
         title.setTypeface(null, Typeface.BOLD);
         LinearLayout.LayoutParams tLp = new LinearLayout.LayoutParams(
@@ -275,7 +281,7 @@ public final class UiKit {
             + "Из-за погрешностей сенсоров, барометра или GPS возможно самопроизвольное (ложное) открытие двери подъезда.\n\n"
             + "Сначала проверьте работу на радаре и не включайте функцию, если критично исключить случайные срабатывания."
         );
-        msg.setTextColor(Color.parseColor("#e2e8f0"));
+        msg.setTextColor(Color.parseColor(t.text));
         msg.setTextSize(sp(act, 12.5f));
         LinearLayout.LayoutParams mLp = new LinearLayout.LayoutParams(
             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
@@ -289,11 +295,11 @@ public final class UiKit {
 
         Button cancelBtn = new Button(act);
         cancelBtn.setText("Отмена");
-        cancelBtn.setTextColor(Color.parseColor("#cbd5e1"));
+        cancelBtn.setTextColor(Color.parseColor(t.text));
         cancelBtn.setTextSize(sp(act, 12.5f));
         cancelBtn.setTypeface(null, Typeface.BOLD);
         cancelBtn.setAllCaps(false);
-        cancelBtn.setBackground(boxHex(act, "#161c2a", "#253047", 10));
+        cancelBtn.setBackground(boxHex(act, t.inputBg, t.border, 10));
         cancelBtn.setOnClickListener(v -> {
             decided[0] = true;
             dlg.dismiss();

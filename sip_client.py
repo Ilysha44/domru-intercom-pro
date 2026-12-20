@@ -8,6 +8,11 @@ import threading
 import time
 from typing import Callable, Dict, Optional, Tuple
 
+try:
+    from updater import APP_VERSION as _APP_VERSION
+except Exception:
+    _APP_VERSION = "2.4.0"
+
 
 def _rand_str(n: int = 12) -> str:
     return "".join(random.choices(string.ascii_lowercase + string.digits, k=n))
@@ -40,13 +45,6 @@ class DomruSipListener:
     """
     Hardened persistent TCP SIP client for sub-second (~100ms) incoming call
     detection and instant CANCEL/BYE hangup detection on Dom.ru intercoms.
-
-    Features:
-      - Windows TCP SO_KEEPALIVE + TCP_NODELAY (instant packet flush)
-      - 8-second REGISTER 200 OK ACK watchdog (kills half-open/zombie NAT sockets immediately!)
-      - PC sleep/hibernate wall-clock jump detector (instant reconnect after wake!)
-      - RFC 5626 NAT Contact learning from server Via (received= / rport=)
-      - Automatic server Expires parsing (re-registers at 55% of granted lease)
     """
 
     def __init__(
@@ -73,6 +71,7 @@ class DomruSipListener:
         self._registered = False
         self._sock: Optional[socket.socket] = None
         self._send_lock = threading.Lock()
+        self._invite_lock = threading.Lock()
         self._thread: Optional[threading.Thread] = None
 
         self._reg_call_id = _rand_str(18)
@@ -83,15 +82,16 @@ class DomruSipListener:
         self._contact_ip = "0.0.0.0"
         self._contact_port = 5060
 
-        # Watchdog & lease state (monotonic seconds)
         self._reg_pending_since = 0.0
         self._last_reg_ok = 0.0
         self._reg_interval = 55.0
         self._auth_challenge_count = 0
         self._force_reconnect = False
+        self._auth_aborted = False
+        self._backoff = 1.5
 
-        # Active incoming INVITE metadata so we can send 486 Busy when user opens door
         self._active_invite: Optional[Dict[str, object]] = None
+        self._declined_call_ids: Dict[str, float] = {}
 
     @property
     def is_registered(self) -> bool:
@@ -101,6 +101,7 @@ class DomruSipListener:
         if self._running:
             return
         self._running = True
+        self._auth_aborted = False
         self._thread = threading.Thread(target=self._run_loop, daemon=True)
         self._thread.start()
 
@@ -115,23 +116,30 @@ class DomruSipListener:
         self._close_socket()
 
     def decline_active_call(self) -> None:
-        """Immediately terminate ringing SIP INVITE (e.g. when user opens door or dismisses)."""
-        inv = self._active_invite
-        self._active_invite = None
+        """Immediately terminate ringing SIP INVITE on a background thread (never blocks Tk UI)."""
+        with self._invite_lock:
+            inv = self._active_invite
+            self._active_invite = None
+            if inv and inv.get("call_id"):
+                self._declined_call_ids[str(inv["call_id"])] = time.monotonic()
         if not inv:
             return
-        try:
-            resp = self._build_response(
-                "486 Busy Here",
-                inv["vias"],
-                inv["from"],
-                inv["to_tagged"],
-                inv["call_id"],
-                inv["cseq"],
-            )
-            self._send(resp)
-        except Exception:
-            pass
+
+        def _send_busy() -> None:
+            try:
+                resp = self._build_response(
+                    "486 Busy Here",
+                    inv["vias"],
+                    inv["from"],
+                    inv["to_tagged"],
+                    inv["call_id"],
+                    inv["cseq"],
+                )
+                self._send(resp)
+            except Exception:
+                pass
+
+        threading.Thread(target=_send_busy, daemon=True).start()
 
     def _set_registered(self, ok: bool) -> None:
         if self._registered != ok:
@@ -143,9 +151,14 @@ class DomruSipListener:
                     pass
 
     def _close_socket(self) -> None:
-        s = self._sock
-        self._sock = None
+        with self._send_lock:
+            s = self._sock
+            self._sock = None
         if s:
+            try:
+                s.shutdown(socket.SHUT_RDWR)
+            except Exception:
+                pass
             try:
                 s.close()
             except Exception:
@@ -153,8 +166,9 @@ class DomruSipListener:
 
     def _send(self, data: bytes) -> None:
         with self._send_lock:
-            if self._sock:
-                self._sock.sendall(data)
+            s = self._sock
+            if s:
+                s.sendall(data)
 
     def _contact_uri(self) -> str:
         ip = self._contact_ip if self._contact_ip and self._contact_ip != "0.0.0.0" else self._local_ip
@@ -173,14 +187,14 @@ class DomruSipListener:
             f"CSeq: {cseq} REGISTER",
             f"Contact: {self._contact_uri()}",
             f"Expires: {expires}",
-            "User-Agent: DomruIntercomPro/2.3",
+            f"User-Agent: DomruIntercomPro/{_APP_VERSION}",
         ]
         if auth_hdr:
             lines.append(auth_hdr)
         lines.append("Content-Length: 0")
         return ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8")
 
-    def _build_digest_auth(self, challenge_hdr: str, method: str, uri: str) -> str:
+    def _build_digest_auth(self, challenge_hdr: str, method: str, uri: str, header_name: str = "Authorization") -> str:
         m_realm = re.search(r'realm="([^"]+)"', challenge_hdr)
         m_nonce = re.search(r'nonce="([^"]+)"', challenge_hdr)
         m_qop = re.search(r'qop="([^"]+)"', challenge_hdr)
@@ -188,18 +202,19 @@ class DomruSipListener:
         nonce = m_nonce.group(1) if m_nonce else ""
         ha1 = _md5(f"{self.login}:{r_realm}:{self.password}")
         ha2 = _md5(f"{method}:{uri}")
-        if m_qop and "auth" in m_qop.group(1):
+        qop_tokens = [q.strip().lower() for q in m_qop.group(1).split(",")] if m_qop else []
+        if "auth" in qop_tokens:
             nc = "00000001"
             cnonce = _rand_str(10)
             resp = _md5(f"{ha1}:{nonce}:{nc}:{cnonce}:auth:{ha2}")
             return (
-                f'Authorization: Digest username="{self.login}", realm="{r_realm}", '
+                f'{header_name}: Digest username="{self.login}", realm="{r_realm}", '
                 f'nonce="{nonce}", uri="{uri}", response="{resp}", '
                 f'algorithm=MD5, qop=auth, nc={nc}, cnonce="{cnonce}"'
             )
         resp = _md5(f"{ha1}:{nonce}:{ha2}")
         return (
-            f'Authorization: Digest username="{self.login}", realm="{r_realm}", '
+            f'{header_name}: Digest username="{self.login}", realm="{r_realm}", '
             f'nonce="{nonce}", uri="{uri}", response="{resp}", algorithm=MD5'
         )
 
@@ -222,7 +237,7 @@ class DomruSipListener:
         lines.append(f"CSeq: {cseq}")
         if contact:
             lines.append(f"Contact: {self._contact_uri()}")
-        lines.append("User-Agent: DomruIntercomPro/2.3")
+        lines.append(f"User-Agent: DomruIntercomPro/{_APP_VERSION}")
         lines.append("Content-Length: 0")
         return ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8")
 
@@ -238,6 +253,10 @@ class DomruSipListener:
             head_str = head_bytes.decode("utf-8", "ignore")
             m_cl = re.search(r"(?i)^(?:content-length|l)\s*:\s*(\d+)", head_str, re.M)
             cl = int(m_cl.group(1)) if m_cl else 0
+            if cl > 65536:
+                # Guard against malformed huge Content-Length
+                buf = b""
+                break
             total = sep + 4 + cl
             if len(buf) < total:
                 break
@@ -270,15 +289,24 @@ class DomruSipListener:
         elif headers.get("expires", "").isdigit():
             exp_val = int(headers["expires"])
         if exp_val >= 20:
-            # Refresh well before expiry (55% of lease, clamped 20..55s)
             self._reg_interval = max(20.0, min(exp_val * 0.55, 55.0))
+
+    def _trigger_auth_failed(self) -> None:
+        self._set_registered(False)
+        self._force_reconnect = True
+        self._auth_aborted = True
+        self._running = False
+        if self.on_auth_failed:
+            try:
+                self.on_auth_failed(self.acc_id)
+            except Exception:
+                pass
 
     def _handle_message(self, raw_msg: str) -> None:
         first, headers, vias = _parse_headers(raw_msg)
         if not first:
             return
 
-        # Responses to our REGISTER
         if first.startswith("SIP/2.0 "):
             self._learn_nat_from_via(vias)
             parts = first.split()
@@ -287,37 +315,26 @@ class DomruSipListener:
             if "REGISTER" in cseq:
                 if code in (401, 407):
                     self._auth_challenge_count += 1
-                    if self._auth_challenge_count > 3:
-                        # Stale credentials: trigger reconnect/reprovision
-                        self._force_reconnect = True
-                        if self.on_auth_failed:
-                            try:
-                                self.on_auth_failed(self.acc_id)
-                            except Exception:
-                                pass
+                    if self._auth_challenge_count > 2:
+                        self._trigger_auth_failed()
                         return
                     chal = headers.get("www-authenticate") or headers.get("proxy-authenticate") or ""
+                    hdr_name = "Proxy-Authorization" if code == 407 else "Authorization"
                     self._reg_cseq += 1
-                    auth = self._build_digest_auth(chal, "REGISTER", f"sip:{self.realm}")
+                    auth = self._build_digest_auth(chal, "REGISTER", f"sip:{self.realm}", header_name=hdr_name)
                     self._reg_pending_since = time.monotonic()
                     self._send(self._build_register(self._reg_cseq, auth_hdr=auth))
                 elif code == 200:
                     self._auth_challenge_count = 0
                     self._reg_pending_since = 0.0
                     self._last_reg_ok = time.monotonic()
+                    self._backoff = 1.5
                     self._parse_server_expires(headers)
                     self._set_registered(True)
                 elif code in (403, 404):
-                    self._set_registered(False)
-                    self._force_reconnect = True
-                    if self.on_auth_failed:
-                        try:
-                            self.on_auth_failed(self.acc_id)
-                        except Exception:
-                            pass
+                    self._trigger_auth_failed()
             return
 
-        # Incoming Requests from Dom.ru SIP server
         method = first.split()[0].upper()
         from_h = headers.get("from") or headers.get("f") or ""
         to_h = headers.get("to") or headers.get("t") or ""
@@ -326,18 +343,30 @@ class DomruSipListener:
 
         if method == "INVITE":
             to_tagged = to_h if ";tag=" in to_h.lower() else f"{to_h};tag={_rand_str(8)}"
+            now_m = time.monotonic()
+            with self._invite_lock:
+                # Prune old declined IDs (> 20s)
+                self._declined_call_ids = {
+                    k: v for k, v in self._declined_call_ids.items() if now_m - v < 20.0
+                }
+                if call_id in self._declined_call_ids:
+                    # Already declined/opened: re-send 486 Busy and never re-ring!
+                    self._send(self._build_response("486 Busy Here", vias, from_h, to_tagged, call_id, cseq))
+                    return
+                prev = self._active_invite
+                self._active_invite = {
+                    "call_id": call_id,
+                    "vias": vias,
+                    "from": from_h,
+                    "to_tagged": to_tagged,
+                    "cseq": cseq,
+                }
+                is_new = (not prev or prev.get("call_id") != call_id)
+
             self._send(self._build_response("100 Trying", vias, from_h, to_h, call_id, cseq))
             self._send(self._build_response("180 Ringing", vias, from_h, to_tagged, call_id, cseq, contact=True))
 
-            prev = self._active_invite
-            self._active_invite = {
-                "call_id": call_id,
-                "vias": vias,
-                "from": from_h,
-                "to_tagged": to_tagged,
-                "cseq": cseq,
-            }
-            if not prev or prev.get("call_id") != call_id:
+            if is_new:
                 try:
                     self.on_ring_start(self.acc_id, call_id)
                 except Exception:
@@ -346,8 +375,13 @@ class DomruSipListener:
         elif method == "CANCEL":
             to_tagged = to_h if ";tag=" in to_h.lower() else f"{to_h};tag={_rand_str(8)}"
             self._send(self._build_response("200 OK", vias, from_h, to_tagged, call_id, cseq))
-            inv = self._active_invite
-            if inv and inv.get("call_id") == call_id:
+            with self._invite_lock:
+                inv = self._active_invite
+                if inv and inv.get("call_id") == call_id:
+                    self._active_invite = None
+                else:
+                    inv = None
+            if inv:
                 self._send(
                     self._build_response(
                         "487 Request Terminated",
@@ -358,7 +392,6 @@ class DomruSipListener:
                         inv["cseq"],
                     )
                 )
-                self._active_invite = None
             try:
                 self.on_ring_end(self.acc_id, call_id)
             except Exception:
@@ -366,8 +399,9 @@ class DomruSipListener:
 
         elif method == "BYE":
             self._send(self._build_response("200 OK", vias, from_h, to_h, call_id, cseq))
-            if self._active_invite and self._active_invite.get("call_id") == call_id:
-                self._active_invite = None
+            with self._invite_lock:
+                if self._active_invite and self._active_invite.get("call_id") == call_id:
+                    self._active_invite = None
             try:
                 self.on_ring_end(self.acc_id, call_id)
             except Exception:
@@ -384,26 +418,29 @@ class DomruSipListener:
         try:
             s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
             if sys.platform == "win32" and hasattr(socket, "SIO_KEEPALIVE_VALS"):
-                # Probe dead TCP NAT sessions every 20s (retry every 5s)
                 s.ioctl(socket.SIO_KEEPALIVE_VALS, (1, 20000, 5000))
         except Exception:
             pass
 
     def _run_loop(self) -> None:
-        backoff = 1.5
+        self._backoff = 1.5
         while self._running:
             self._force_reconnect = False
             try:
                 ip = socket.gethostbyname(self.realm)
+                if not self._running:
+                    break
                 s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
                 s.settimeout(5.0)
+                with self._send_lock:
+                    self._sock = s
                 s.connect((ip, 5060))
+                if not self._running:
+                    break
                 self._enable_tcp_keepalive(s)
                 self._local_ip, self._local_port = s.getsockname()
                 self._contact_ip, self._contact_port = self._local_ip, self._local_port
                 s.settimeout(1.5)
-                self._sock = s
-                backoff = 1.5
 
                 self._reg_call_id = _rand_str(18)
                 self._reg_cseq = 1
@@ -423,20 +460,18 @@ class DomruSipListener:
                     now_m = time.monotonic()
                     now_w = time.time()
 
-                    # 1) Detect PC sleep / hibernate resume (wall clock jumped > 12s ahead of monotonic tick!)
+                    # Detect PC sleep / hibernate resume (wall clock jumped > 12s ahead)
                     wall_delta = now_w - prev_wall
                     mono_delta = now_m - prev_mono
                     prev_wall = now_w
                     prev_mono = now_m
                     if wall_delta > 12.0 or abs(wall_delta - mono_delta) > 10.0:
-                        # TCP socket from before Windows sleep is dead — reconnect immediately!
                         break
 
-                    # 2) REGISTER 200 OK ACK watchdog: if server didn't reply in 8s, TCP is a zombie!
+                    # REGISTER 200 OK ACK watchdog: kill zombie TCP sockets in 8s
                     if self._reg_pending_since > 0.0 and (now_m - self._reg_pending_since) > 8.0:
                         break
 
-                    # 3) Periodic re-REGISTER (at 55% of server lease, max 55s)
                     if (now_m - last_reg) >= self._reg_interval:
                         self._reg_cseq += 1
                         self._auth_challenge_count = 0
@@ -452,6 +487,8 @@ class DomruSipListener:
                         if not chunk:
                             break
                         buf += chunk
+                        if len(buf) > 131072:
+                            break
                         msgs, buf = self._extract_messages(buf)
                         for m in msgs:
                             self._handle_message(m)
@@ -464,5 +501,5 @@ class DomruSipListener:
                 self._close_socket()
 
             if self._running:
-                time.sleep(min(backoff, 15.0))
-                backoff = min(backoff * 1.5, 15.0)
+                time.sleep(min(self._backoff, 20.0))
+                self._backoff = min(self._backoff * 1.6, 20.0)

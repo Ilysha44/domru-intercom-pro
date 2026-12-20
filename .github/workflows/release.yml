@@ -32,7 +32,7 @@ jobs:
       - name: Build standalone DomruIntercomPro-Windows.exe
         shell: pwsh
         run: |
-          pyinstaller --noconfirm --onefile --windowed --name "DomruIntercomPro-Windows" --icon "app_icon.ico" --collect-all customtkinter --hidden-import win32api --hidden-import win32con --hidden-import win32gui --hidden-import win32event --hidden-import winerror --hidden-import pywintypes --hidden-import vlc domru.py
+          pyinstaller --noconfirm --onefile --windowed --name "DomruIntercomPro-Windows" --icon "app_icon.ico" --collect-all customtkinter --collect-data certifi --hidden-import win32api --hidden-import win32con --hidden-import win32gui --hidden-import win32event --hidden-import winerror --hidden-import pywintypes --hidden-import win32com.propsys --hidden-import win32com.propsys.propsys --hidden-import win32com.propsys.pscon --hidden-import pythoncom --hidden-import vlc domru.py
 
       - name: Verify EXE output
         run: |
@@ -75,10 +75,4 @@ jobs:
             "android/DomruIntercomPro.apk" \
             "domru-intercom-pro-${GITHUB_REF_NAME}-source.zip" \
             --title "Дом.ру Интерком Pro ${GITHUB_REF_NAME}" \
-            --notes "## Что нового в ${GITHUB_REF_NAME}
-          - **💻 Windows Desktop (`DomruIntercomPro-Windows.exe`) — фикс дикой задержки входящих звонков!**:
-            - **Watchdog зомби-сокетов SIP (8 сек)**: раньше после сна Windows или сброса NAT роутера TCP-сокет «зависал» как якобы онлайн, звонок пропускался и всплывал через 20–35с из REST-архива, когда дверь уже открыта. Теперь включён `SO_KEEPALIVE` (20с), `TCP_NODELAY`, детектор пробуждения ПК после сна и мгновенный реконнект за 1.5с, если сервер не прислал `200 OK` на `REGISTER` за 8 сек!
-            - **RFC 5626 NAT Contact (`received` / `rport`)** + перерегистрация каждые 55с + автоповтор при старте Windows без сети + фильтр устаревших REST-звонков (>22с), чтобы не звонило уже после открытия двери.
-          - **📱 Android APK (`DomruIntercomPro.apk`)**:
-            - Тот же 8с SIP-watchdog и NAT Contact fix в `DomruSipClient` + все 6 фиксов фоновой работы Samsung One UI / Android 14 (`ProxWakeReceiver`, `WakeLock` + `WifiLock` вне домашнего Wi-Fi, `registerScanResultsCallback`, сохранение взвода и живой «Лог фона»).
-          - **📦 Исходный код**: чистый архив Desktop + Android прикреплён ниже."
+            --generate-notes

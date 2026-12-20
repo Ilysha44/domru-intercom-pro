@@ -37,6 +37,9 @@ C_TEXT_MUTED = _ACTIVE_THEME["text_muted"]
 
 C_ARCHIVE = _ACTIVE_THEME["accent"]
 C_ARCHIVE_BG = _ACTIVE_THEME["accent_bg"]
+C_ACCENT_TEXT = _ACTIVE_THEME.get("accent_text", "#93c5fd")
+C_TOOLTIP_BG = _ACTIVE_THEME.get("tooltip_bg", "#1e293b")
+C_TOOLTIP_FG = _ACTIVE_THEME.get("tooltip_fg", "#f1f5f9")
 C_SUCCESS = _ACTIVE_THEME["success"]
 C_SUCCESS_BG = _ACTIVE_THEME["success_bg"]
 C_DOOR = _ACTIVE_THEME["door"]
@@ -111,8 +114,8 @@ class HoverTooltip:
         lbl = tk.Label(
             tip,
             text=f"  {self.text}  ",
-            bg="#1e293b",
-            fg=C_TEXT,
+            bg=C_TOOLTIP_BG,
+            fg=C_TOOLTIP_FG,
             font=(FONT_FAMILY, 9),
             pady=4,
         )
@@ -408,7 +411,7 @@ class SettingsModal(ctk.CTkToplevel):
             top,
             text="",
             fg_color=C_ARCHIVE_BG,
-            text_color="#93c5fd",
+            text_color=C_ACCENT_TEXT,
             corner_radius=999,
             font=(FONT_FAMILY, 11, "bold"),
             padx=10,
@@ -470,7 +473,7 @@ class SettingsModal(ctk.CTkToplevel):
             self.restart_bar,
             text="Для применения нового масштаба нужен перезапуск",
             font=(FONT_FAMILY, 12, "bold"),
-            text_color="#93c5fd",
+            text_color=C_ACCENT_TEXT,
             anchor="w",
         )
         self.restart_bar_lbl.pack(side="left", padx=16, pady=12)
@@ -634,7 +637,7 @@ class SettingsModal(ctk.CTkToplevel):
         ctk.CTkButton(
             q_row, text="Войти по SMS →", width=142, height=30, corner_radius=8,
             fg_color=C_ARCHIVE_BG, hover_color="#1b3566", border_width=1, border_color=C_ARCHIVE,
-            text_color="#93c5fd", font=(FONT_FAMILY, 11, "bold"),
+            text_color=C_ACCENT_TEXT, font=(FONT_FAMILY, 11, "bold"),
             command=lambda: self._select_section("sms"),
         ).pack(side="left", padx=(0, 8))
         ctk.CTkButton(
@@ -659,7 +662,7 @@ class SettingsModal(ctk.CTkToplevel):
             hdr,
             text=f"{int(round(self._pending_scale * 100))}%",
             fg_color=C_ARCHIVE_BG,
-            text_color="#93c5fd",
+            text_color=C_ACCENT_TEXT,
             corner_radius=8,
             font=("Consolas", 12, "bold"),
             padx=10,
@@ -675,7 +678,7 @@ class SettingsModal(ctk.CTkToplevel):
             height=16,
             fg_color="#252d40",
             progress_color=C_ARCHIVE,
-            button_color="#93c5fd",
+            button_color=C_ARCHIVE,
             button_hover_color="#ffffff",
             command=self._on_scale_slider,
         )
@@ -846,7 +849,7 @@ class SettingsModal(ctk.CTkToplevel):
         ctk.CTkButton(
             r1, text="Найти аккаунт", width=124, height=32, corner_radius=8,
             fg_color=C_ARCHIVE_BG, hover_color="#1b3566", border_width=1, border_color=C_ARCHIVE,
-            text_color="#93c5fd", font=(FONT_FAMILY, 11, "bold"), command=self._sms_lookup,
+            text_color=C_ACCENT_TEXT, font=(FONT_FAMILY, 11, "bold"), command=self._sms_lookup,
         ).pack(side="right")
 
         r2 = ctk.CTkFrame(sms_card, fg_color="transparent")
@@ -929,7 +932,7 @@ class SettingsModal(ctk.CTkToplevel):
         self.discover_btn = ctk.CTkButton(
             test_row, text="Автоопределить ID", width=152, height=32, corner_radius=8,
             fg_color=C_ARCHIVE_BG, hover_color="#1b3566", border_width=1, border_color=C_ARCHIVE,
-            text_color="#93c5fd", font=(FONT_FAMILY, 11, "bold"), command=self._run_auto_discover,
+            text_color=C_ACCENT_TEXT, font=(FONT_FAMILY, 11, "bold"), command=self._run_auto_discover,
         )
         self.discover_btn.pack(side="left", padx=(0, 8))
 
@@ -1065,7 +1068,7 @@ class SettingsModal(ctk.CTkToplevel):
             hdr, text="Дом.ру Интерком Pro", font=(FONT_FAMILY, 13, "bold"), text_color=C_TEXT
         ).pack(side="left")
         ctk.CTkLabel(
-            hdr, text=ver_str, fg_color=C_ARCHIVE_BG, text_color="#93c5fd",
+            hdr, text=ver_str, fg_color=C_ARCHIVE_BG, text_color=C_ACCENT_TEXT,
             corner_radius=6, font=("Consolas", 11, "bold"), padx=8, pady=2,
         ).pack(side="right")
 
@@ -1094,7 +1097,7 @@ class SettingsModal(ctk.CTkToplevel):
         self.restart_upd_btn = ctk.CTkButton(
             btn_row, text="Перезапустить", width=130, height=32, corner_radius=8,
             fg_color=C_ARCHIVE_BG, hover_color="#1b3566", border_width=1, border_color=C_ARCHIVE,
-            text_color="#93c5fd", font=(FONT_FAMILY, 11, "bold"), command=self._restart_after_update,
+            text_color=C_ACCENT_TEXT, font=(FONT_FAMILY, 11, "bold"), command=self._restart_after_update,
         )
 
         ctk.CTkButton(
@@ -1135,6 +1138,8 @@ class SettingsModal(ctk.CTkToplevel):
             info = check_for_updates(self._app_dir, self._orig_cfg)
 
             def _apply():
+                if not self.winfo_exists():
+                    return
                 self.check_upd_btn.configure(state="normal", text="Проверить обновления")
                 if not info.ok:
                     self.upd_status.configure(text=f"✕ {info.error}", text_color=C_DOOR)
@@ -1143,7 +1148,7 @@ class SettingsModal(ctk.CTkToplevel):
                 if info.has_update:
                     self.upd_status.configure(
                         text=f"★ Доступно обновление: {info.remote_ref} ({info.date_str})\nИзменения: {info.summary}",
-                        text_color="#93c5fd",
+                        text_color=C_ACCENT_TEXT,
                     )
                     self.apply_upd_btn.configure(text="⬇ Обновить сейчас")
                     self.apply_upd_btn.pack(side="left", padx=(0, 8))
@@ -1155,7 +1160,10 @@ class SettingsModal(ctk.CTkToplevel):
                     self.apply_upd_btn.configure(text="⬇ Синхронизировать")
                     self.apply_upd_btn.pack(side="left", padx=(0, 8))
 
-            self.after(0, _apply)
+            try:
+                self.master.after(0, _apply)
+            except Exception:
+                pass
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -1171,11 +1179,22 @@ class SettingsModal(ctk.CTkToplevel):
             ok, msg, _ = download_and_apply_update(self._app_dir, ref)
 
             def _done():
+                if not self.winfo_exists():
+                    if ok and self._on_restart:
+                        if getattr(sys, "frozen", False):
+                            self._on_restart(relaunch_self=False)
+                        else:
+                            self._on_restart()
+                    return
                 self.apply_upd_btn.configure(state="normal")
                 if ok:
                     self._orig_cfg["installed_commit"] = info.remote_sha
                     try:
-                        save_config(self._build_candidate_cfg())
+                        updated_cfg = self._build_candidate_cfg()
+                        save_config(updated_cfg)
+                        # Sync live app.cfg so quit_app() does NOT overwrite installed_commit with old SHA!
+                        if self._on_save:
+                            self._on_save(updated_cfg)
                     except Exception:
                         pass
                     self.apply_upd_btn.pack_forget()
@@ -1183,12 +1202,16 @@ class SettingsModal(ctk.CTkToplevel):
                         self.restart_upd_btn.pack(side="left", padx=(0, 8))
                     self.upd_status.configure(text="✓ " + msg + " Автоперезапуск...", text_color=C_SUCCESS)
                     if self._on_restart:
-                        self.after(950, self._restart_after_update)
+                        # Schedule on master root so closing Settings within 950ms doesn't cancel frozen EXE swap!
+                        self.master.after(950, self._restart_after_update)
                 else:
                     self.apply_upd_btn.configure(text="⬇ Повторить")
                     self.upd_status.configure(text="✕ " + msg, text_color=C_DOOR)
 
-            self.after(0, _done)
+            try:
+                self.master.after(0, _done)
+            except Exception:
+                pass
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -1230,7 +1253,7 @@ class SettingsModal(ctk.CTkToplevel):
             active = (not q) and (k == self._active_section)
             btn.configure(
                 fg_color=C_ARCHIVE_BG if active else "transparent",
-                text_color="#93c5fd" if active else C_TEXT_SUB,
+                text_color=C_ACCENT_TEXT if active else C_TEXT_SUB,
             )
 
         # Hide all first
@@ -1401,12 +1424,15 @@ class SettingsModal(ctk.CTkToplevel):
 
     def _sms_lookup(self) -> None:
         phone = self.e_phone.get().strip()
+        cand = self._build_current_account_candidate()
         self.sms_status.configure(text="Ищу аккаунт Дом.ру...", text_color=C_AMBER)
 
         def _worker():
-            ok, msg, items = DomruAPI(self._build_current_account_candidate()).auth_lookup_phone(phone)
+            ok, msg, items = DomruAPI(cand).auth_lookup_phone(phone)
 
             def _apply():
+                if not self.winfo_exists():
+                    return
                 if ok and items:
                     self._found_contracts = items
                     labels = [f"{i + 1}. {c.get('address') or c.get('accountId')}" for i, c in enumerate(items)]
@@ -1417,7 +1443,10 @@ class SettingsModal(ctk.CTkToplevel):
                 else:
                     self.sms_status.configure(text="✕ " + msg, text_color=C_DOOR)
 
-            self.after(0, _apply)
+            try:
+                self.master.after(0, _apply)
+            except Exception:
+                pass
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -1427,12 +1456,15 @@ class SettingsModal(ctk.CTkToplevel):
             self.sms_status.configure(text="✕ Сначала найдите аккаунт", text_color=C_DOOR)
             return
         phone = self.e_phone.get().strip()
+        cand = self._build_current_account_candidate()
         self.sms_status.configure(text="Отправляю SMS...", text_color=C_AMBER)
 
         def _worker():
-            ok, msg = DomruAPI(self._build_current_account_candidate()).auth_send_sms(phone, contract)
+            ok, msg = DomruAPI(cand).auth_send_sms(phone, contract)
 
             def _apply():
+                if not self.winfo_exists():
+                    return
                 if ok:
                     self.sms_confirm_btn.configure(state="normal")
                     self.e_sms.focus_set()
@@ -1440,7 +1472,10 @@ class SettingsModal(ctk.CTkToplevel):
                 else:
                     self.sms_status.configure(text="✕ " + msg, text_color=C_DOOR)
 
-            self.after(0, _apply)
+            try:
+                self.master.after(0, _apply)
+            except Exception:
+                pass
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -1450,57 +1485,83 @@ class SettingsModal(ctk.CTkToplevel):
             return
         phone = self.e_phone.get().strip()
         code = self.e_sms.get().strip()
+        cand = self._build_current_account_candidate()
+        target_acc_id = str(cand.get("id") or "")
         self.sms_status.configure(text="Подтверждаю код и получаю токен...", text_color=C_AMBER)
 
         def _worker():
-            ok, msg, auth = DomruAPI(self._build_current_account_candidate()).auth_confirm_sms(phone, contract, code)
+            ok, msg, auth = DomruAPI(cand).auth_confirm_sms(phone, contract, code)
 
             def _apply():
+                if not self.winfo_exists():
+                    return
                 if ok and auth:
-                    self.e_token.delete(0, "end")
-                    self.e_token.insert(0, auth["token"])
-                    self._accounts[self._cur_idx]["refresh_token"] = auth.get("refresh_token", "")
-                    if auth.get("operator"):
-                        self.e_operator.delete(0, "end")
-                        self.e_operator.insert(0, auth["operator"])
+                    target_idx = next((i for i, a in enumerate(self._accounts) if str(a.get("id")) == target_acc_id), None)
+                    if target_idx is None:
+                        return
                     pref_place = str(contract.get("placeId") or "").strip()
+                    acc = self._accounts[target_idx]
+                    acc["token"] = auth["token"]
+                    acc["refresh_token"] = auth.get("refresh_token", "")
+                    if auth.get("operator"):
+                        acc["operator"] = auth["operator"]
                     if pref_place:
-                        self.e_place.delete(0, "end")
-                        self.e_place.insert(0, pref_place)
+                        acc["place_id"] = pref_place
+                    if target_idx == self._cur_idx:
+                        self.e_token.delete(0, "end")
+                        self.e_token.insert(0, auth["token"])
+                        if auth.get("operator"):
+                            self.e_operator.delete(0, "end")
+                            self.e_operator.insert(0, auth["operator"])
+                        if pref_place:
+                            self.e_place.delete(0, "end")
+                            self.e_place.insert(0, pref_place)
                     self.sms_status.configure(text="✓ Токен получен! Определяю ID домофона...", text_color=C_SUCCESS)
-                    self._run_auto_discover(preferred_place_id=pref_place or None)
+                    self._run_auto_discover(preferred_place_id=pref_place or None, target_acc_id=target_acc_id)
                 else:
                     self.sms_status.configure(text="✕ " + msg, text_color=C_DOOR)
 
-            self.after(0, _apply)
+            try:
+                self.master.after(0, _apply)
+            except Exception:
+                pass
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _run_auto_discover(self, preferred_place_id: Optional[str] = None) -> None:
-        cand = self._build_current_account_candidate()
+    def _run_auto_discover(self, preferred_place_id: Optional[str] = None, target_acc_id: Optional[str] = None) -> None:
+        if target_acc_id:
+            t_idx = next((i for i, a in enumerate(self._accounts) if str(a.get("id")) == target_acc_id), None)
+            if t_idx is None:
+                return
+            if t_idx == self._cur_idx:
+                cand = self._build_current_account_candidate()
+            else:
+                cand = copy.deepcopy(self._accounts[t_idx])
+        else:
+            cand = self._build_current_account_candidate()
+            target_acc_id = str(cand.get("id") or "")
         self.test_status.configure(text="Ищу адреса, двери и камеры по токену...", text_color=C_AMBER)
 
         def _worker():
             ok, msg, found = DomruAPI(cand).auto_discover(preferred_place_id=preferred_place_id)
 
             def _apply():
+                if not self.winfo_exists():
+                    return
                 if ok and found:
-                    for entry, key in [
-                        (self.e_place, "place_id"),
-                        (self.e_door, "door_id"),
-                        (self.e_camera, "camera_id"),
-                        (self.e_operator, "operator"),
-                    ]:
-                        entry.delete(0, "end")
-                        entry.insert(0, str(found.get(key) or ""))
-                    if found.get("label") and (
-                        not self.e_label.get().strip() or self.e_label.get().strip().startswith(("Основной", "Домофон "))
-                    ):
-                        self.e_label.delete(0, "end")
-                        self.e_label.insert(0, str(found["label"]))
+                    target_idx = next((i for i, a in enumerate(self._accounts) if str(a.get("id")) == target_acc_id), None)
+                    if target_idx is None:
+                        return
+                    acc = self._accounts[target_idx]
+                    for key in ("place_id", "door_id", "camera_id", "operator"):
+                        acc[key] = str(found.get(key) or "")
+                    cur_lbl = str(acc.get("label") or "").strip()
+                    if found.get("label") and (not cur_lbl or cur_lbl.startswith(("Основной", "Домофон ", "Новый домофон"))):
+                        acc["label"] = str(found["label"])
                     if "timezone_offset" in found:
-                        self._accounts[self._cur_idx]["timezone_offset"] = found["timezone_offset"]
-                    self._save_form_into_current_account()
+                        acc["timezone_offset"] = found["timezone_offset"]
+                    if target_idx == self._cur_idx:
+                        self._load_account_into_form(target_idx)
                     labels = self._account_menu_labels()
                     self.acc_menu.configure(values=labels)
                     self.acc_menu.set(labels[self._cur_idx])
@@ -1512,7 +1573,10 @@ class SettingsModal(ctk.CTkToplevel):
                     self.test_status.configure(text="✕ " + msg, text_color=C_DOOR)
                     self.sms_status.configure(text="✕ " + msg, text_color=C_DOOR)
 
-            self.after(0, _apply)
+            try:
+                self.master.after(0, _apply)
+            except Exception:
+                pass
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -1524,7 +1588,15 @@ class SettingsModal(ctk.CTkToplevel):
             ok, msg, _ = DomruAPI(cand).test_connection()
             color = C_SUCCESS if ok else C_DOOR
             prefix = "✓ " if ok else "✕ "
-            self.after(0, lambda: self.test_status.configure(text=prefix + msg, text_color=color))
+
+            def _apply():
+                if self.winfo_exists():
+                    self.test_status.configure(text=prefix + msg, text_color=color)
+
+            try:
+                self.master.after(0, _apply)
+            except Exception:
+                pass
 
         threading.Thread(target=_worker, daemon=True).start()
 
@@ -1614,7 +1686,7 @@ class ShortcutsModal(ctk.CTkToplevel):
             ("O", "Открыть дверь подъезда"),
             ("Space", "Пауза / Продолжить видео"),
             ("M", "Включить / Выключить звук"),
-            ("Z", "Цифровой зум видео (1x / 1.5x / 2x)"),
+            ("Z", "Цифровой зум видео (1x / 1.5x / 2.5x / 4x)"),
             ("S", "Сделать скриншот (сохраняется в Галерею)"),
             ("R", "Начать / Остановить запись MP4 (ffmpeg)"),
             ("L", "Вернуться в прямой эфир (LIVE)"),

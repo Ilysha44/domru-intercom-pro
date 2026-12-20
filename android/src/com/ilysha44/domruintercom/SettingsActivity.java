@@ -51,7 +51,7 @@ import java.util.List;
 import java.util.Locale;
 
 public final class SettingsActivity extends Activity {
-    public static final String APP_VERSION = "2.3.3";
+    public static final String APP_VERSION = "2.4.0";
     public static final String GITHUB_REPO = "Ilysha44/domru-intercom-pro";
     public static final String EXTRA_ADD_ACCOUNT = "add_account";
 
@@ -91,6 +91,10 @@ public final class SettingsActivity extends Activity {
 
     private List<Prefs.Account> accounts;
     private int currentAccIdx = 0;
+    private boolean isAddingDraftAccount = false;
+    private String savedCredsSig = "";
+    private boolean askedBgLocOnce = false;
+    private LocationListener activeLocListener = null;
 
     // UI Scale & Theme live preview state
     private float initialUiScale = 1.0f;
@@ -147,6 +151,7 @@ public final class SettingsActivity extends Activity {
     private ProgressBar updProgressBar;
     private Button checkUpdBtn, dlApkBtn;
     private String latestApkUrl = "";
+    private String latestReleaseHtmlUrl = "";
 
     private final List<JSONObject> contracts = new ArrayList<>();
     private final Handler ui = new Handler(Looper.getMainLooper());
@@ -248,8 +253,14 @@ public final class SettingsActivity extends Activity {
     }
 
     private void bindAutoSaveSpinner(Spinner sp) {
+        final int[] lastPos = {sp.getSelectedItemPosition()};
         sp.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-            @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) { scheduleAutoSave(); }
+            @Override
+            public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
+                if (pos == lastPos[0]) return;
+                lastPos[0] = pos;
+                scheduleAutoSave();
+            }
             @Override public void onNothingSelected(AdapterView<?> p) {}
         });
     }
@@ -317,7 +328,9 @@ public final class SettingsActivity extends Activity {
         super.onCreate(savedInstanceState);
 
         accounts = Prefs.getAccounts(this);
-        String activeId = Prefs.getActiveAccount(this).id;
+        Prefs.Account initActive = Prefs.getActiveAccount(this);
+        savedCredsSig = credsSignature(initActive);
+        String activeId = initActive.id;
         for (int i = 0; i < accounts.size(); i++) {
             if (accounts.get(i).id.equals(activeId)) {
                 currentAccIdx = i;
@@ -332,11 +345,13 @@ public final class SettingsActivity extends Activity {
         pendingLightStream = Prefs.isLightStream(this);
         pendingCourierMin = Prefs.getCourierMinutes(this);
 
-        if (getIntent() != null && getIntent().getBooleanExtra(EXTRA_ADD_ACCOUNT, false)) {
+        if (savedInstanceState == null && getIntent() != null && getIntent().getBooleanExtra(EXTRA_ADD_ACCOUNT, false)) {
+            getIntent().removeExtra(EXTRA_ADD_ACCOUNT);
             Prefs.Account na = new Prefs.Account();
             na.label = "Подъезд " + (accounts.size() + 1);
             accounts.add(na);
             currentAccIdx = accounts.size() - 1;
+            isAddingDraftAccount = true;
             activeTab = 0;
         }
 
@@ -370,11 +385,11 @@ public final class SettingsActivity extends Activity {
 
         Button backBtn = new Button(this);
         backBtn.setText("Закрыть");
-        backBtn.setTextColor(Color.parseColor("#cbd5e1"));
+        backBtn.setTextColor(Color.parseColor(theme.text));
         backBtn.setTextSize(sp(12));
         backBtn.setTypeface(null, Typeface.BOLD);
         backBtn.setAllCaps(false);
-        backBtn.setBackground(UiKit.boxHex(this, "#161c2a", "#253047", 9));
+        backBtn.setBackground(UiKit.boxHex(this, theme.inputBg, theme.border, 9));
         backBtn.setPadding(dp(12), 0, dp(12), 0);
         backBtn.setOnClickListener(v -> closeSafely());
         hdr.addView(backBtn, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, dp(34)));
@@ -625,13 +640,13 @@ public final class SettingsActivity extends Activity {
             item.setOrientation(LinearLayout.HORIZONTAL);
             item.setGravity(Gravity.CENTER_VERTICAL);
             item.setBackground(UiKit.boxHex(this,
-                selected ? "#10203a" : "#151b28",
-                selected ? "#3b82f6" : "#222b3e", 12));
+                selected ? theme.accentBg : theme.inputBg,
+                selected ? theme.accent : theme.border, 12));
             item.setPadding(dp(12), dp(10), dp(10), dp(10));
 
             TextView dot = new TextView(this);
             dot.setText(a.isReady() ? "●" : "○");
-            dot.setTextColor(Color.parseColor(selected ? "#34d399" : (a.isReady() ? "#60a5fa" : "#64748b")));
+            dot.setTextColor(Color.parseColor(selected ? "#10b981" : (a.isReady() ? theme.accent : theme.textSub)));
             dot.setTextSize(sp(14));
             dot.setPadding(0, 0, dp(10), 0);
             item.addView(dot);
@@ -641,7 +656,7 @@ public final class SettingsActivity extends Activity {
 
             TextView nm = new TextView(this);
             nm.setText(a.label.isEmpty() ? ("Подъезд " + (i + 1)) : a.label);
-            nm.setTextColor(Color.parseColor("#f1f5f9"));
+            nm.setTextColor(Color.parseColor(theme.text));
             nm.setTextSize(sp(13.5f));
             nm.setTypeface(null, Typeface.BOLD);
             nm.setSingleLine(true);
@@ -652,7 +667,7 @@ public final class SettingsActivity extends Activity {
             sub.setText(a.isReady()
                 ? ("Готов • Архив " + hrs + "ч")
                 : "Не настроен — войдите по SMS ниже");
-            sub.setTextColor(Color.parseColor(a.isReady() ? "#94a3b8" : "#f59e0b"));
+            sub.setTextColor(Color.parseColor(a.isReady() ? theme.textSub : "#d97706"));
             sub.setTextSize(sp(11));
             col.addView(sub);
 
@@ -661,10 +676,10 @@ public final class SettingsActivity extends Activity {
             if (selected) {
                 TextView pill = new TextView(this);
                 pill.setText("Выбран");
-                pill.setTextColor(Color.parseColor("#34d399"));
+                pill.setTextColor(Color.parseColor(theme.isLight ? "#047857" : "#34d399"));
                 pill.setTextSize(sp(10.5f));
                 pill.setTypeface(null, Typeface.BOLD);
-                pill.setBackground(UiKit.boxHex(this, "#0d2b22", "#10b981", 8));
+                pill.setBackground(UiKit.boxHex(this, theme.isLight ? "#d1fae5" : "#0d2b22", "#10b981", 8));
                 pill.setPadding(dp(8), dp(4), dp(8), dp(4));
                 item.addView(pill);
             }
@@ -685,7 +700,9 @@ public final class SettingsActivity extends Activity {
                 del.setOnClickListener(v -> {
                     syncUiToCurrentAccount();
                     accounts.remove(idx);
+                    if (idx < currentAccIdx) currentAccIdx--;
                     if (currentAccIdx >= accounts.size()) currentAccIdx = accounts.size() - 1;
+                    if (currentAccIdx < 0) currentAccIdx = 0;
                     loadAccountToUi(accounts.get(currentAccIdx));
                     rebuildAccountCards();
                     scheduleAutoSave();
@@ -1155,8 +1172,8 @@ public final class SettingsActivity extends Activity {
         proxWifiSpeedSpinner = new Spinner(this);
         proxWifiSpeedSpinner.setBackground(UiKit.boxHex(this, "#161c2a", "#253047", 10));
         String[] wifiSpdOpts = {
-            "Турбо: каждые 2–4с ★ (мгновенно)",
-            "Быстро: каждые 5–8с",
+            "Турбо: каждые 2–4с (макс. скорость)",
+            "Быстро: каждые 5–8с ★ (оптимально)",
             "Эконом: каждые 12–16с"
         };
         proxWifiSpeedSpinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, wifiSpdOpts));
@@ -1427,6 +1444,24 @@ public final class SettingsActivity extends Activity {
         ui.postDelayed(autoSaveRunnable, 3000L);
     }
 
+    private static String credsSignature(Prefs.Account a) {
+        if (a == null) return "";
+        return (a.id != null ? a.id : "") + "|"
+            + (a.token != null ? a.token : "") + "|"
+            + (a.placeId != null ? a.placeId : "") + "|"
+            + (a.doorId != null ? a.doorId : "") + "|"
+            + (a.cameraId != null ? a.cameraId : "") + "|"
+            + (a.operator != null ? a.operator : "");
+    }
+
+    private Prefs.Account findAccountById(String id) {
+        if (id == null) return null;
+        for (Prefs.Account a : accounts) {
+            if (id.equals(a.id)) return a;
+        }
+        return null;
+    }
+
     private void commitAutoSave() {
         saveSettingsInternal(true);
     }
@@ -1434,6 +1469,18 @@ public final class SettingsActivity extends Activity {
     private void saveSettingsInternal(boolean restartService) {
         ui.removeCallbacks(autoSaveRunnable);
         syncUiToCurrentAccount();
+
+        // If user entered via "+ Добавить" and never configured the blank draft, don't save an empty draft as active
+        if (isAddingDraftAccount && accounts.size() > 1) {
+            Prefs.Account cur = accounts.get(currentAccIdx);
+            if (!cur.isReady() && cur.token.isEmpty() && cur.placeId.isEmpty() && cur.doorId.isEmpty()) {
+                accounts.remove(currentAccIdx);
+                currentAccIdx = 0;
+                isAddingDraftAccount = false;
+            } else {
+                isAddingDraftAccount = false;
+            }
+        }
 
         // CRITICAL: preserve any RF fingerprint / anchor written asynchronously by SipForegroundService!
         List<Prefs.Account> persisted = Prefs.getAccounts(this);
@@ -1451,6 +1498,10 @@ public final class SettingsActivity extends Activity {
         }
 
         Prefs.Account activeAcc = accounts.get(currentAccIdx);
+        String newCredsSig = credsSignature(activeAcc);
+        boolean credsChanged = !newCredsSig.equals(savedCredsSig);
+        savedCredsSig = newCredsSig;
+
         Prefs.saveAccounts(this, accounts, activeAcc.id);
         Prefs.setUiScale(this, pendingUiScale);
         Prefs.setThemeId(this, pendingThemeId);
@@ -1481,10 +1532,11 @@ public final class SettingsActivity extends Activity {
         }
         hasUnsaved = false;
         if (restartService) {
-            if (proxOn && (proxMode == Prefs.PROX_MODE_RF_FUSION || proxMode == Prefs.PROX_MODE_WIFI_SIMPLE)) {
-                requestAllRfPermissions(false);
+            if (credsChanged) {
+                SipForegroundService.startOrRefresh(this);
+            } else {
+                SipForegroundService.refreshProxOnly(this);
             }
-            SipForegroundService.startOrRefresh(this);
         }
         statusLbl.setText("✓ Сохранено автоматически");
         statusLbl.setTextColor(Color.parseColor("#34d399"));
@@ -1563,6 +1615,16 @@ public final class SettingsActivity extends Activity {
             Toast.makeText(this, "Геолокация в фоне («Всегда») уже выдана ✓", Toast.LENGTH_SHORT).show();
             return;
         }
+        if (askedBgLocOnce && !shouldShowRequestPermissionRationale(Manifest.permission.ACCESS_BACKGROUND_LOCATION)) {
+            try {
+                Intent i = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS);
+                i.setData(Uri.parse("package:" + getPackageName()));
+                startActivity(i);
+                Toast.makeText(this, "Разрешения → Местоположение → Разрешить в любом режиме", Toast.LENGTH_LONG).show();
+                return;
+            } catch (Exception ignored) {}
+        }
+        askedBgLocOnce = true;
         requestPermissions(new String[]{Manifest.permission.ACCESS_BACKGROUND_LOCATION}, REQ_BG_LOC_PERM);
     }
 
@@ -1683,6 +1745,21 @@ public final class SettingsActivity extends Activity {
     protected void onResume() {
         super.onResume();
         refreshProxHealthBadges();
+        // Recover in-app updater UI state if broadcast arrived while paused in system installer dialog
+        if (updProgressBar != null && dlApkBtn != null && updStatusLbl != null) {
+            if (InAppUpdater.isBusy()) {
+                dlApkBtn.setEnabled(false);
+                updProgressBar.setVisibility(View.VISIBLE);
+            } else {
+                updProgressBar.setVisibility(View.GONE);
+                dlApkBtn.setEnabled(true);
+                String recent = InAppUpdater.getRecentStatusText();
+                if (!recent.isEmpty()) {
+                    updStatusLbl.setText(recent);
+                    updStatusLbl.setTextColor(Color.parseColor(InAppUpdater.isRecentStatusOk() ? "#34d399" : "#f59e0b"));
+                }
+            }
+        }
         IntentFilter f = new IntentFilter();
         f.addAction(SipForegroundService.ACTION_PROX_STATUS);
         f.addAction(InAppUpdater.ACTION_UPDATE_PROGRESS);
@@ -1707,6 +1784,19 @@ public final class SettingsActivity extends Activity {
         super.onPause();
     }
 
+    @Override
+    protected void onDestroy() {
+        ui.removeCallbacksAndMessages(null);
+        if (activeLocListener != null) {
+            try {
+                LocationManager lm = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
+                if (lm != null) lm.removeUpdates(activeLocListener);
+            } catch (Exception ignored) {}
+            activeLocListener = null;
+        }
+        super.onDestroy();
+    }
+
     private void grabCurrentLocation() {
         if (!ProximityGyroController.hasLocationPermission(this)) {
             pendingGrabAfterPerm = true;
@@ -1718,6 +1808,10 @@ public final class SettingsActivity extends Activity {
         }
         LocationManager lm = (LocationManager) getSystemService(Context.LOCATION_SERVICE);
         if (lm == null) return;
+        if (activeLocListener != null) {
+            try { lm.removeUpdates(activeLocListener); } catch (Exception ignored) {}
+            activeLocListener = null;
+        }
         proxLiveStatusLbl.setText("Статус: Определяю GPS...");
         proxLiveStatusLbl.setTextColor(Color.parseColor("#fcd34d"));
         grabLocBtn.setEnabled(false);
@@ -1732,6 +1826,7 @@ public final class SettingsActivity extends Activity {
                 if (loc != null) {
                     applyGrabbedLocation(loc);
                     try { lm.removeUpdates(this); } catch (Exception ignored) {}
+                    if (activeLocListener == this) activeLocListener = null;
                     grabLocBtn.setEnabled(true);
                 }
             }
@@ -1739,6 +1834,7 @@ public final class SettingsActivity extends Activity {
             @Override public void onProviderEnabled(String p) {}
             @Override public void onProviderDisabled(String p) {}
         };
+        activeLocListener = oneShot;
         try {
             if (lm.isProviderEnabled(LocationManager.GPS_PROVIDER)) {
                 lm.requestLocationUpdates(LocationManager.GPS_PROVIDER, 500L, 0f, oneShot, Looper.getMainLooper());
@@ -1749,6 +1845,8 @@ public final class SettingsActivity extends Activity {
         } catch (SecurityException ignored) {}
         ui.postDelayed(() -> {
             try { lm.removeUpdates(oneShot); } catch (Exception ignored) {}
+            if (activeLocListener == oneShot) activeLocListener = null;
+            if (isFinishing() || isDestroyed()) return;
             grabLocBtn.setEnabled(true);
             if (eHomeLat.getText().toString().trim().isEmpty()) {
                 Location fb = ProximityGyroController.getBestLastKnown(lm);
@@ -1769,20 +1867,39 @@ public final class SettingsActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int requestCode, String[] permissions, int[] grantResults) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults);
-        if (requestCode == REQ_LOC_PERM && ProximityGyroController.hasLocationPermission(this)) {
-            if (pendingGrabAfterPerm) {
-                pendingGrabAfterPerm = false;
-                grabCurrentLocation();
+        boolean allGranted = grantResults != null && grantResults.length > 0;
+        if (allGranted) {
+            for (int r : grantResults) {
+                if (r != PackageManager.PERMISSION_GRANTED) { allGranted = false; break; }
+            }
+        }
+        if (requestCode == REQ_LOC_PERM) {
+            refreshProxHealthBadges();
+            if (ProximityGyroController.hasLocationPermission(this)) {
+                if (pendingGrabAfterPerm) {
+                    pendingGrabAfterPerm = false;
+                    grabCurrentLocation();
+                } else {
+                    Toast.makeText(this, "GPS разрешён ✓ (сохранится автоматически)", Toast.LENGTH_SHORT).show();
+                }
             } else {
-                Toast.makeText(this, "GPS разрешён! Нажмите «СОХРАНИТЬ».", Toast.LENGTH_SHORT).show();
+                pendingGrabAfterPerm = false;
+                Toast.makeText(this, "Доступ к геолокации отклонён", Toast.LENGTH_SHORT).show();
             }
         } else if (requestCode == REQ_BG_LOC_PERM) {
             refreshProxHealthBadges();
-            Toast.makeText(this, "Настройки фоновой работы обновлены ✓", Toast.LENGTH_SHORT).show();
+            if (ProximityGyroController.hasBackgroundLocationPermission(this)) {
+                SipForegroundService.refreshProxOnly(this);
+                Toast.makeText(this, "Фоновая геолокация («Всегда») включена ✓", Toast.LENGTH_SHORT).show();
+            } else {
+                Toast.makeText(this, "Фоновая геолокация не выдана — нажмите ещё раз для перехода в настройки", Toast.LENGTH_LONG).show();
+            }
         } else if (requestCode == REQ_ACT_PERM || requestCode == REQ_RF_PERMS) {
             refreshProxHealthBadges();
-            SipForegroundService.startOrRefresh(this);
-            Toast.makeText(this, "Права Wi-Fi / Геолокации / Bluetooth обновлены ✓", Toast.LENGTH_SHORT).show();
+            SipForegroundService.refreshProxOnly(this);
+            Toast.makeText(this, allGranted
+                ? "Права Wi-Fi / Геолокации / Bluetooth выданы ✓"
+                : "Выдана часть прав — проверьте статус на бейдже", Toast.LENGTH_SHORT).show();
         }
     }
 
@@ -1865,6 +1982,7 @@ public final class SettingsActivity extends Activity {
         String phone = ePhone.getText().toString().trim();
         String code = eSms.getText().toString().trim();
         if (code.isEmpty()) { setSmsStatus("Введите код из SMS", Color.parseColor("#fb7185")); return; }
+        final String targetAccId = accounts.get(currentAccIdx).id;
         setSmsStatus("Проверяю код и получаю токен...", Color.parseColor("#f59e0b"));
         new Thread(() -> {
             try {
@@ -1879,12 +1997,19 @@ public final class SettingsActivity extends Activity {
 
                 final String finalPid = pid;
                 ui.post(() -> {
-                    eToken.setText(token);
-                    eOp.setText(op);
-                    if (!finalPid.isEmpty()) ePlace.setText(finalPid);
-                    syncUiToCurrentAccount();
+                    if (isFinishing() || isDestroyed()) return;
+                    Prefs.Account target = findAccountById(targetAccId);
+                    if (target != null) {
+                        target.token = token;
+                        target.operator = op;
+                        if (!finalPid.isEmpty()) target.placeId = finalPid;
+                    }
+                    if (currentAccIdx >= 0 && currentAccIdx < accounts.size()
+                            && targetAccId.equals(accounts.get(currentAccIdx).id)) {
+                        loadAccountToUi(accounts.get(currentAccIdx));
+                    }
                 });
-                doAutoDiscoverWithValues(token, op, finalPid);
+                doAutoDiscoverWithValues(token, op, finalPid, targetAccId);
             } catch (Exception e) {
                 setSmsStatus("Ошибка входа: " + e.getMessage(), Color.parseColor("#fb7185"));
             }
@@ -1892,6 +2017,12 @@ public final class SettingsActivity extends Activity {
     }
 
     private void doAutoDiscoverWithValues(String token, String op, String prefPlace) {
+        String targetAccId = (currentAccIdx >= 0 && currentAccIdx < accounts.size())
+            ? accounts.get(currentAccIdx).id : "";
+        doAutoDiscoverWithValues(token, op, prefPlace, targetAccId);
+    }
+
+    private void doAutoDiscoverWithValues(String token, String op, String prefPlace, final String targetAccId) {
         if (token == null || token.trim().isEmpty()) {
             setConnStatus("Сначала введите Bearer Token или войдите по SMS", Color.parseColor("#fb7185"));
             return;
@@ -1907,17 +2038,25 @@ public final class SettingsActivity extends Activity {
                     return;
                 }
                 ui.post(() -> {
-                    eToken.setText(token.trim());
-                    ePlace.setText(res.placeId);
-                    eDoor.setText(res.doorId);
-                    eCam.setText(res.cameraId);
-                    eOp.setText(res.operator);
-                    eLabel.setText(res.label);
+                    if (isFinishing() || isDestroyed()) return;
+                    Prefs.Account target = findAccountById(targetAccId);
+                    if (target == null && currentAccIdx >= 0 && currentAccIdx < accounts.size()) {
+                        target = accounts.get(currentAccIdx);
+                    }
+                    if (target == null) return;
+                    target.token = token.trim();
+                    target.placeId = res.placeId;
+                    target.doorId = res.doorId;
+                    target.cameraId = res.cameraId;
+                    target.operator = res.operator;
+                    target.label = res.label;
+                    target.quotaSeconds = res.quotaSeconds;
+                    isAddingDraftAccount = false;
 
-                    Prefs.Account cur = accounts.get(currentAccIdx);
-                    cur.quotaSeconds = res.quotaSeconds;
-                    syncUiToCurrentAccount();
-                    loadAccountToUi(cur);
+                    if (currentAccIdx >= 0 && currentAccIdx < accounts.size()
+                            && target.id.equals(accounts.get(currentAccIdx).id)) {
+                        loadAccountToUi(target);
+                    }
                     rebuildAccountCards();
 
                     long hrs = Math.max(1L, Math.round(res.quotaSeconds / 3600.0));
@@ -1942,6 +2081,7 @@ public final class SettingsActivity extends Activity {
             setConnStatus("Заполните Token и Place ID", Color.parseColor("#fb7185"));
             return;
         }
+        final String targetAccId = accounts.get(currentAccIdx).id;
         setConnStatus("Проверяю связь с сервером Дом.ру...", Color.parseColor("#f59e0b"));
         new Thread(() -> {
             try {
@@ -1953,7 +2093,9 @@ public final class SettingsActivity extends Activity {
                     if (arr != null && cnt > 0) quota = arr.getJSONObject(0).optLong("quota", 259200L);
                     final long fq = Math.max(300L, quota);
                     ui.post(() -> {
-                        accounts.get(currentAccIdx).quotaSeconds = fq;
+                        if (isFinishing() || isDestroyed()) return;
+                        Prefs.Account target = findAccountById(targetAccId);
+                        if (target != null) target.quotaSeconds = fq;
                         rebuildAccountCards();
                         long hrs = Math.max(1L, Math.round(fq / 3600.0));
                         setConnStatus("✓ Связь OK! Домофонов: " + cnt + " • Архив: " + hrs + "ч", Color.parseColor("#34d399"));
@@ -1975,26 +2117,29 @@ public final class SettingsActivity extends Activity {
         updStatusLbl.setTextColor(Color.parseColor("#f59e0b"));
 
         new Thread(() -> {
+            HttpURLConnection c = null;
             try {
+                String localVer = InAppUpdater.getInstalledVersionName(this);
                 URL u = new URL("https://api.github.com/repos/" + GITHUB_REPO + "/releases/latest");
-                HttpURLConnection c = (HttpURLConnection) u.openConnection();
+                c = (HttpURLConnection) u.openConnection();
                 c.setConnectTimeout(8000);
                 c.setReadTimeout(8000);
                 c.setRequestProperty("Accept", "application/vnd.github+json");
-                c.setRequestProperty("User-Agent", "DomruIntercomProAndroid/" + APP_VERSION);
+                c.setRequestProperty("User-Agent", "DomruIntercomProAndroid/" + localVer);
                 int code = c.getResponseCode();
                 InputStream is = (code >= 200 && code < 300) ? c.getInputStream() : c.getErrorStream();
                 ByteArrayOutputStream bos = new ByteArrayOutputStream();
                 if (is != null) {
-                    byte[] b = new byte[4096];
-                    int n;
-                    while ((n = is.read(b)) > 0) bos.write(b, 0, n);
-                    is.close();
+                    try (InputStream in = is) {
+                        byte[] b = new byte[4096];
+                        int n;
+                        while ((n = in.read(b)) > 0) bos.write(b, 0, n);
+                    }
                 }
-                c.disconnect();
 
                 if (code != 200) {
                     ui.post(() -> {
+                        if (isFinishing() || isDestroyed()) return;
                         checkUpdBtn.setEnabled(true);
                         checkUpdBtn.setText("Проверить обновления");
                         updStatusLbl.setText("Релизы не найдены (HTTP " + code + ")");
@@ -2006,50 +2151,68 @@ public final class SettingsActivity extends Activity {
                 JSONObject rel = new JSONObject(new String(bos.toByteArray(), StandardCharsets.UTF_8));
                 String tag = rel.optString("tag_name", "").trim();
                 String htmlUrl = rel.optString("html_url", "https://github.com/" + GITHUB_REPO + "/releases");
-                String apkUrl = htmlUrl;
+                String apkUrl = "";
                 JSONArray assets = rel.optJSONArray("assets");
                 if (assets != null) {
                     for (int i = 0; i < assets.length(); i++) {
                         JSONObject a = assets.getJSONObject(i);
                         if (a.optString("name", "").toLowerCase(Locale.ROOT).endsWith(".apk")) {
-                            apkUrl = a.optString("browser_download_url", htmlUrl);
+                            apkUrl = a.optString("browser_download_url", "").trim();
                             break;
                         }
                     }
                 }
-                String cleanRemote = tag.startsWith("v") ? tag.substring(1) : tag;
-                boolean newer = !cleanRemote.isEmpty() && !cleanRemote.equals(APP_VERSION);
+                int cmp = InAppUpdater.compareVersions(tag, localVer);
+                final boolean newer = !tag.isEmpty() && cmp > 0;
                 final String finalApkUrl = apkUrl;
+                final String finalHtmlUrl = htmlUrl;
 
                 ui.post(() -> {
+                    if (isFinishing() || isDestroyed()) return;
                     checkUpdBtn.setEnabled(true);
                     checkUpdBtn.setText("Проверить обновления");
                     latestApkUrl = finalApkUrl;
+                    latestReleaseHtmlUrl = finalHtmlUrl;
+                    boolean hasApk = !finalApkUrl.isEmpty();
                     if (newer) {
-                        updStatusLbl.setText("★ Доступно обновление: " + tag + " (у вас v" + APP_VERSION + ")");
+                        updStatusLbl.setText("★ Доступно обновление: " + tag + " (у вас v" + localVer + ")");
                         updStatusLbl.setTextColor(Color.parseColor("#93c5fd"));
-                        dlApkBtn.setText("⬇ Установить " + tag + " прямо здесь");
+                        dlApkBtn.setText(hasApk
+                            ? ("⬇ Установить " + tag + " прямо здесь")
+                            : ("🌐 Открыть релиз " + tag + " в браузере"));
                         dlApkBtn.setVisibility(View.VISIBLE);
                     } else {
-                        updStatusLbl.setText("✓ Установлена актуальная версия (" + tag + ")");
+                        updStatusLbl.setText("✓ Установлена актуальная версия (v" + localVer + ", на GitHub: " + tag + ")");
                         updStatusLbl.setTextColor(Color.parseColor("#34d399"));
-                        dlApkBtn.setText("⬇ Переустановить " + tag + " (in-app)");
-                        dlApkBtn.setVisibility(View.VISIBLE);
+                        if (hasApk) {
+                            dlApkBtn.setText("⬇ Переустановить " + tag + " (in-app)");
+                            dlApkBtn.setVisibility(View.VISIBLE);
+                        } else {
+                            dlApkBtn.setVisibility(View.GONE);
+                        }
                     }
                 });
             } catch (Exception e) {
                 ui.post(() -> {
+                    if (isFinishing() || isDestroyed()) return;
                     checkUpdBtn.setEnabled(true);
                     checkUpdBtn.setText("Проверить обновления");
                     updStatusLbl.setText("Ошибка связи с GitHub: " + e.getMessage());
                     updStatusLbl.setTextColor(Color.parseColor("#fb7185"));
                 });
+            } finally {
+                if (c != null) try { c.disconnect(); } catch (Exception ignored) {}
             }
         }, "AndroidUpdCheck").start();
     }
 
     private void startInAppUpdate() {
-        if (latestApkUrl == null || latestApkUrl.isEmpty()) return;
+        if (latestApkUrl == null || latestApkUrl.isEmpty()) {
+            if (latestReleaseHtmlUrl != null && !latestReleaseHtmlUrl.isEmpty()) {
+                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(latestReleaseHtmlUrl)));
+            }
+            return;
+        }
         dlApkBtn.setEnabled(false);
         updProgressBar.setVisibility(View.VISIBLE);
         updProgressBar.setIndeterminate(true);
@@ -2060,6 +2223,7 @@ public final class SettingsActivity extends Activity {
             @Override
             public void onProgress(String text, int percent) {
                 ui.post(() -> {
+                    if (isFinishing() || isDestroyed()) return;
                     updStatusLbl.setText(text);
                     updStatusLbl.setTextColor(Color.parseColor("#93c5fd"));
                     if (percent >= 0) {
@@ -2073,6 +2237,7 @@ public final class SettingsActivity extends Activity {
             @Override
             public void onWaitingUserConfirm(String text) {
                 ui.post(() -> {
+                    if (isFinishing() || isDestroyed()) return;
                     updProgressBar.setIndeterminate(false);
                     updProgressBar.setProgress(100);
                     updStatusLbl.setText(text);
@@ -2082,6 +2247,7 @@ public final class SettingsActivity extends Activity {
             @Override
             public void onError(String errText) {
                 ui.post(() -> {
+                    if (isFinishing() || isDestroyed()) return;
                     updProgressBar.setVisibility(View.GONE);
                     dlApkBtn.setEnabled(true);
                     updStatusLbl.setText(errText);

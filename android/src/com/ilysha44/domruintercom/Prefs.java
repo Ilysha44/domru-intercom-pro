@@ -10,6 +10,7 @@ import java.util.UUID;
 
 public final class Prefs {
     private static final String NAME = "domru_intercom_prefs";
+    private static final Object ACCOUNTS_LOCK = new Object();
 
     public static class Account {
         public String id;
@@ -91,7 +92,7 @@ public final class Prefs {
             a.operator = o.optString("operator", "2");
             a.installationId = o.optString("installation_id", a.installationId);
             a.quotaSeconds = o.optLong("quota_seconds", 259200L);
-            if (a.quotaSeconds < 3600L) a.quotaSeconds = 259200L;
+            if (a.quotaSeconds < 300L) a.quotaSeconds = 259200L;
             if (o.has("home_lat") && o.has("home_lon")) {
                 a.homeLat = o.optDouble("home_lat", Double.NaN);
                 a.homeLon = o.optDouble("home_lon", Double.NaN);
@@ -108,103 +109,124 @@ public final class Prefs {
     }
 
     public static List<Account> getAccounts(Context ctx) {
-        List<Account> list = new ArrayList<>();
-        String raw = sp(ctx).getString("accounts_json", "");
-        if (!raw.isEmpty()) {
-            try {
-                JSONArray arr = new JSONArray(raw);
-                for (int i = 0; i < arr.length(); i++) {
-                    list.add(Account.fromJson(arr.getJSONObject(i)));
+        synchronized (ACCOUNTS_LOCK) {
+            List<Account> list = new ArrayList<>();
+            String raw = sp(ctx).getString("accounts_json", "");
+            boolean hadRaw = !raw.isEmpty();
+            if (hadRaw) {
+                try {
+                    JSONArray arr = new JSONArray(raw);
+                    for (int i = 0; i < arr.length(); i++) {
+                        try {
+                            list.add(Account.fromJson(arr.getJSONObject(i)));
+                        } catch (Exception ignored) {}
+                    }
+                } catch (Exception ignored) {}
+            }
+            if (list.isEmpty()) {
+                Account a = new Account();
+                a.id = "acc_1";
+                a.token = sp(ctx).getString("token", "");
+                a.placeId = sp(ctx).getString("place_id", "");
+                a.doorId = sp(ctx).getString("door_id", "");
+                a.cameraId = sp(ctx).getString("camera_id", "");
+                a.operator = sp(ctx).getString("operator", "2");
+                a.label = sp(ctx).getString("label", "Домофон Дом.ру");
+                String oldInst = sp(ctx).getString("installation_id", "");
+                if (!oldInst.isEmpty()) a.installationId = oldInst;
+                list.add(a);
+                // Never overwrite a non-empty accounts_json that failed to parse!
+                if (!hadRaw) {
+                    saveAccounts(ctx, list, a.id);
                 }
-            } catch (Exception ignored) {}
+            }
+            return list;
         }
-        if (list.isEmpty()) {
-            // Migrate legacy single-account preferences smoothly
-            Account a = new Account();
-            a.id = "acc_1";
-            a.token = sp(ctx).getString("token", "");
-            a.placeId = sp(ctx).getString("place_id", "");
-            a.doorId = sp(ctx).getString("door_id", "");
-            a.cameraId = sp(ctx).getString("camera_id", "");
-            a.operator = sp(ctx).getString("operator", "2");
-            a.label = sp(ctx).getString("label", "Домофон Дом.ру");
-            String oldInst = sp(ctx).getString("installation_id", "");
-            if (!oldInst.isEmpty()) a.installationId = oldInst;
-            list.add(a);
-            saveAccounts(ctx, list, a.id);
-        }
-        return list;
     }
 
     public static void saveAccounts(Context ctx, List<Account> accounts, String activeId) {
-        JSONArray arr = new JSONArray();
-        for (Account a : accounts) arr.put(a.toJson());
-        String act = activeId;
-        boolean found = false;
-        for (Account a : accounts) if (a.id.equals(act)) { found = true; break; }
-        if (!found && !accounts.isEmpty()) act = accounts.get(0).id;
-        sp(ctx).edit()
-            .putString("accounts_json", arr.toString())
-            .putString("active_account_id", act != null ? act : "acc_1")
-            .apply();
+        synchronized (ACCOUNTS_LOCK) {
+            JSONArray arr = new JSONArray();
+            for (Account a : accounts) arr.put(a.toJson());
+            String act = activeId;
+            boolean found = false;
+            for (Account a : accounts) if (a.id.equals(act)) { found = true; break; }
+            if (!found && !accounts.isEmpty()) act = accounts.get(0).id;
+            sp(ctx).edit()
+                .putString("accounts_json", arr.toString())
+                .putString("active_account_id", act != null ? act : "acc_1")
+                .apply();
+        }
     }
 
     public static Account getActiveAccount(Context ctx) {
-        List<Account> list = getAccounts(ctx);
-        String activeId = sp(ctx).getString("active_account_id", "");
-        for (Account a : list) {
-            if (a.id.equals(activeId)) return a;
+        synchronized (ACCOUNTS_LOCK) {
+            List<Account> list = getAccounts(ctx);
+            String activeId = sp(ctx).getString("active_account_id", "");
+            for (Account a : list) {
+                if (a.id.equals(activeId)) return a;
+            }
+            return list.get(0);
         }
-        return list.get(0);
     }
 
     public static void setActiveAccountId(Context ctx, String id) {
-        sp(ctx).edit().putString("active_account_id", id).apply();
+        synchronized (ACCOUNTS_LOCK) {
+            sp(ctx).edit().putString("active_account_id", id).apply();
+        }
     }
 
     public static void updateActiveQuota(Context ctx, long quotaSeconds) {
         if (quotaSeconds < 300L) return;
-        List<Account> list = getAccounts(ctx);
-        String aid = getActiveAccount(ctx).id;
-        for (Account a : list) {
-            if (a.id.equals(aid)) a.quotaSeconds = quotaSeconds;
+        synchronized (ACCOUNTS_LOCK) {
+            List<Account> list = getAccounts(ctx);
+            String aid = getActiveAccount(ctx).id;
+            for (Account a : list) {
+                if (a.id.equals(aid)) a.quotaSeconds = quotaSeconds;
+            }
+            saveAccounts(ctx, list, aid);
         }
-        saveAccounts(ctx, list, aid);
     }
 
     public static void updateActiveHomeLocation(Context ctx, double lat, double lon) {
-        List<Account> list = getAccounts(ctx);
-        String aid = getActiveAccount(ctx).id;
-        for (Account a : list) {
-            if (a.id.equals(aid)) {
-                a.homeLat = lat;
-                a.homeLon = lon;
+        synchronized (ACCOUNTS_LOCK) {
+            List<Account> list = getAccounts(ctx);
+            String aid = getActiveAccount(ctx).id;
+            for (Account a : list) {
+                if (a.id.equals(aid)) {
+                    a.homeLat = lat;
+                    a.homeLon = lon;
+                }
             }
+            saveAccounts(ctx, list, aid);
         }
-        saveAccounts(ctx, list, aid);
     }
 
     public static void updateActiveSensorAnchor(Context ctx, float pressureHpa, float magNormUt) {
-        List<Account> list = getAccounts(ctx);
-        String aid = getActiveAccount(ctx).id;
-        for (Account a : list) {
-            if (a.id.equals(aid)) {
-                if (pressureHpa > 100f) a.anchorPressure = pressureHpa;
-                if (magNormUt > 1f) a.anchorMagNorm = magNormUt;
+        synchronized (ACCOUNTS_LOCK) {
+            List<Account> list = getAccounts(ctx);
+            String aid = getActiveAccount(ctx).id;
+            for (Account a : list) {
+                if (a.id.equals(aid)) {
+                    if (pressureHpa > 100f) a.anchorPressure = pressureHpa;
+                    if (magNormUt > 1f) a.anchorMagNorm = magNormUt;
+                }
             }
+            saveAccounts(ctx, list, aid);
         }
-        saveAccounts(ctx, list, aid);
     }
 
     public static void updateActiveRfFingerprint(Context ctx, String fpJson) {
-        List<Account> list = getAccounts(ctx);
-        String aid = getActiveAccount(ctx).id;
-        for (Account a : list) {
-            if (a.id.equals(aid)) {
-                a.rfFingerprintJson = fpJson != null ? fpJson : "";
+        synchronized (ACCOUNTS_LOCK) {
+            List<Account> list = getAccounts(ctx);
+            String aid = getActiveAccount(ctx).id;
+            for (Account a : list) {
+                if (a.id.equals(aid)) {
+                    a.rfFingerprintJson = fpJson != null ? fpJson : "";
+                }
             }
+            saveAccounts(ctx, list, aid);
         }
-        saveAccounts(ctx, list, aid);
     }
 
     public static double getHomeLat(Context ctx) { return getActiveAccount(ctx).homeLat; }
@@ -308,14 +330,18 @@ public final class Prefs {
     public static float getProxStepMeters(Context ctx) { return sp(ctx).getFloat("prox_step_m", 0.72f); }
     public static int getProxMode(Context ctx) { return sp(ctx).getInt("prox_mode", PROX_MODE_RF_FUSION); }
     public static int getProxGyroSensitivity(Context ctx) { return sp(ctx).getInt("prox_gyro_sens", 1); }
-    /** 0 = Turbo (2-4s), 1 = Fast (5-8s), 2 = Eco (12-20s) */
-    public static int getProxWifiSpeed(Context ctx) { return sp(ctx).getInt("prox_wifi_speed", 0); }
+    /** 0 = Turbo (fast), 1 = Fast (balanced default), 2 = Eco */
+    public static int getProxWifiSpeed(Context ctx) { return sp(ctx).getInt("prox_wifi_speed", 1); }
     public static void setProxWifiSpeed(Context ctx, int speed) {
         sp(ctx).edit().putInt("prox_wifi_speed", Math.max(0, Math.min(2, speed))).apply();
     }
-    public static boolean isProxArmed(Context ctx) { return sp(ctx).getBoolean("prox_armed_state", false); }
+    public static boolean isProxArmed(Context ctx) {
+        String aid = getActiveAccount(ctx).id;
+        return sp(ctx).getBoolean("prox_armed_" + aid, false);
+    }
     public static void setProxArmed(Context ctx, boolean armed) {
-        sp(ctx).edit().putBoolean("prox_armed_state", armed).apply();
+        String aid = getActiveAccount(ctx).id;
+        sp(ctx).edit().putBoolean("prox_armed_" + aid, armed).apply();
     }
 
     public static void saveProxSettings(

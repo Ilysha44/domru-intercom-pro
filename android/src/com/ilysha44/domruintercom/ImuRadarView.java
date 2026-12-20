@@ -49,11 +49,27 @@ public final class ImuRadarView extends View {
     private final Paint arcFillPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint bigPctPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final Paint subLblPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Paint tickPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
+    private final Path arrowPath = new Path();
     private final RectF arcRect = new RectF();
+    private final float density;
+
+    private static final int COL_AMBER = Color.parseColor("#f59e0b");
+    private static final int COL_AMBER_LIGHT = Color.parseColor("#fcd34d");
+    private static final int COL_GREEN = Color.parseColor("#10b981");
+    private static final int COL_GREEN_LIGHT = Color.parseColor("#34d399");
+    private static final int COL_BLUE = Color.parseColor("#3b82f6");
+    private static final int COL_MUTED = Color.parseColor("#64748b");
+    private static final int COL_TEXT_SUB = Color.parseColor("#cbd5e1");
 
     public ImuRadarView(Context ctx) {
         super(ctx);
         float d = ctx.getResources().getDisplayMetrics().density;
+        this.density = d;
+
+        tickPaint.setColor(COL_AMBER);
+        tickPaint.setStyle(Paint.Style.STROKE);
+        tickPaint.setStrokeWidth(2.5f * d);
 
         bgPaint.setColor(Color.parseColor("#080c14"));
         bgPaint.setStyle(Paint.Style.FILL);
@@ -144,7 +160,7 @@ public final class ImuRadarView extends View {
         float h = getHeight();
         float cx = w / 2f;
         float cy = h / 2f;
-        float rMax = Math.min(cx, cy) - 14f;
+        float rMax = Math.min(cx, cy) - 12f * density;
         if (rMax <= 10f) return;
 
         if (rfMode || calibrating) {
@@ -155,7 +171,7 @@ public final class ImuRadarView extends View {
     }
 
     private void drawRfGauge(Canvas canvas, float cx, float cy, float rMax) {
-        float d = getResources().getDisplayMetrics().density;
+        float d = density;
         canvas.drawCircle(cx, cy, rMax, bgPaint);
         canvas.drawCircle(cx, cy, rMax * 0.65f, gridPaint);
         canvas.drawCircle(cx, cy, rMax * 0.35f, gridPaint);
@@ -163,31 +179,25 @@ public final class ImuRadarView extends View {
         float arcR = rMax - 9f * d;
         arcRect.set(cx - arcR, cy - arcR, cx + arcR, cy + arcR);
 
-        // Background 270-degree track (135° to 405°)
         canvas.drawArc(arcRect, 135f, 270f, false, arcTrackPaint);
 
-        // Threshold tick mark on outer arc
         float threshAngleDeg = 135f + (rfThresholdPct / 100f) * 270f;
         double rad = Math.toRadians(threshAngleDeg);
         float tx1 = cx + (float) Math.cos(rad) * (arcR - 8f * d);
         float ty1 = cy + (float) Math.sin(rad) * (arcR - 8f * d);
         float tx2 = cx + (float) Math.cos(rad) * (arcR + 8f * d);
         float ty2 = cy + (float) Math.sin(rad) * (arcR + 8f * d);
-        Paint tickP = new Paint(Paint.ANTI_ALIAS_FLAG);
-        tickP.setColor(Color.parseColor("#f59e0b"));
-        tickP.setStrokeWidth(2.5f * d);
-        canvas.drawLine(tx1, ty1, tx2, ty2, tickP);
+        canvas.drawLine(tx1, ty1, tx2, ty2, tickPaint);
 
-        // Filled similarity arc
         int activeCol;
         if (calibrating) {
-            activeCol = Color.parseColor("#f59e0b");
+            activeCol = COL_AMBER;
         } else if (rfMatchPct >= rfThresholdPct) {
-            activeCol = Color.parseColor("#10b981");
+            activeCol = COL_GREEN;
         } else if (armed) {
-            activeCol = Color.parseColor("#3b82f6");
+            activeCol = COL_BLUE;
         } else {
-            activeCol = Color.parseColor("#64748b");
+            activeCol = COL_MUTED;
         }
         arcFillPaint.setColor(activeCol);
         float sweep = calibrating ? 180f : (rfMatchPct / 100f) * 270f;
@@ -195,15 +205,14 @@ public final class ImuRadarView extends View {
             canvas.drawArc(arcRect, 135f, sweep, false, arcFillPaint);
         }
 
-        // Center big percentage / calibrating text
         if (calibrating) {
-            bigPctPaint.setColor(Color.parseColor("#fcd34d"));
+            bigPctPaint.setColor(COL_AMBER_LIGHT);
             bigPctPaint.setTextSize(19f * d);
             canvas.drawText("СКАН 4с...", cx, cy + 4f * d, bigPctPaint);
             subLblPaint.setTextSize(10.5f * d);
             canvas.drawText("Не уходите с места", cx, cy + 24f * d, subLblPaint);
         } else if (!anchored) {
-            bigPctPaint.setColor(Color.parseColor("#64748b"));
+            bigPctPaint.setColor(COL_MUTED);
             bigPctPaint.setTextSize(18f * d);
             canvas.drawText("НЕ ЗАДАН", cx, cy + 4f * d, bigPctPaint);
             subLblPaint.setTextSize(10f * d);
@@ -213,13 +222,13 @@ public final class ImuRadarView extends View {
             bigPctPaint.setTextSize(32f * d);
             canvas.drawText(rfMatchPct + "%", cx, cy + 8f * d, bigPctPaint);
 
-            subLblPaint.setColor(Color.parseColor("#cbd5e1"));
+            subLblPaint.setColor(COL_TEXT_SUB);
             subLblPaint.setTextSize(10.5f * d);
             String radText = (bleTotal > 0)
-                ? String.format(Locale.US, "Wi-Fi %d/%d • BLE %d/%d", wifiMatched, wifiTotal, bleMatched, bleTotal)
-                : String.format(Locale.US, "Wi-Fi %d/%d", wifiMatched, wifiTotal);
+                ? ("Wi-Fi " + wifiMatched + "/" + wifiTotal + " • BLE " + bleMatched + "/" + bleTotal)
+                : ("Wi-Fi " + wifiMatched + "/" + wifiTotal);
             canvas.drawText(radText, cx, cy + 28f * d, subLblPaint);
-            textPaint.setColor(Color.parseColor(armed ? "#f59e0b" : "#34d399"));
+            textPaint.setColor(armed ? COL_AMBER : COL_GREEN_LIGHT);
             canvas.drawText(
                 armed ? ("ВЗВЕДЁН • Порог " + rfThresholdPct + "%") : "У ДВЕРИ • Отойдите",
                 cx, cy + rMax - 8f * d, textPaint
@@ -228,7 +237,7 @@ public final class ImuRadarView extends View {
     }
 
     private void drawImuRadar(Canvas canvas, float cx, float cy, float rMax) {
-        float d = getResources().getDisplayMetrics().density;
+        float d = density;
         canvas.drawCircle(cx, cy, rMax, bgPaint);
         canvas.drawCircle(cx, cy, rMax, gridPaint);
         canvas.drawCircle(cx, cy, rMax * 0.5f, gridPaint);
@@ -248,34 +257,35 @@ public final class ImuRadarView extends View {
 
         canvas.drawCircle(cx, cy, 5f * d, doorPaint);
 
-        textPaint.setColor(Color.parseColor("#64748b"));
+        textPaint.setColor(COL_MUTED);
         canvas.drawText("N (Север)", cx, cy - rMax + 14f * d, textPaint);
-        canvas.drawText(String.format(Locale.US, "Шкала: %.0f м", maxMeters),
+        canvas.drawText("Шкала: " + Math.round(maxMeters) + " м",
             cx, cy + rMax - 6f * d, textPaint);
 
         if (!anchored) return;
 
+        float sz = 8f * d;
         float px = cx + posX * pxPerMeter;
         float py = cy - posY * pxPerMeter;
         float dx = px - cx, dy = py - cy;
         float len = (float) Math.hypot(dx, dy);
-        if (len > rMax - 6f) {
-            px = cx + dx * ((rMax - 6f) / len);
-            py = cy + dy * ((rMax - 6f) / len);
+        float maxArrowR = Math.max(4f, rMax - sz * 1.4f);
+        if (len > maxArrowR) {
+            px = cx + dx * (maxArrowR / len);
+            py = cy + dy * (maxArrowR / len);
         }
 
-        phonePaint.setColor(Color.parseColor(armed ? "#f59e0b" : (inZone ? "#34d399" : "#3b82f6")));
-        float sz = 8f * d;
+        phonePaint.setColor(armed ? COL_AMBER : (inZone ? COL_GREEN_LIGHT : COL_BLUE));
         canvas.save();
         canvas.translate(px, py);
         canvas.rotate(headingDeg);
-        Path arrow = new Path();
-        arrow.moveTo(0f, -sz * 1.3f);
-        arrow.lineTo(sz * 0.85f, sz);
-        arrow.lineTo(0f, sz * 0.45f);
-        arrow.lineTo(-sz * 0.85f, sz);
-        arrow.close();
-        canvas.drawPath(arrow, phonePaint);
+        arrowPath.reset();
+        arrowPath.moveTo(0f, -sz * 1.3f);
+        arrowPath.lineTo(sz * 0.85f, sz);
+        arrowPath.lineTo(0f, sz * 0.45f);
+        arrowPath.lineTo(-sz * 0.85f, sz);
+        arrowPath.close();
+        canvas.drawPath(arrowPath, phonePaint);
         canvas.restore();
     }
 }

@@ -24,6 +24,7 @@ import android.widget.TextView;
 import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public final class FullscreenPlayerActivity extends Activity {
     public static final String EXTRA_ARCHIVE_TS = "archive_ts";
@@ -42,10 +43,12 @@ public final class FullscreenPlayerActivity extends Activity {
     private SeekBar seekBar;
 
     private FlvHardwarePlayer player;
-    private boolean surfaceReady = false;
+    private final AtomicInteger streamReqGen = new AtomicInteger(0);
+    private volatile boolean surfaceReady = false;
+    private volatile boolean resumed = false;
     private boolean hudVisible = true;
     private boolean isDragging = false;
-    private boolean isPlaying = false;
+    private volatile boolean isPlaying = false;
 
     private boolean lightStream = false;
     private boolean muted = false;
@@ -346,7 +349,7 @@ public final class FullscreenPlayerActivity extends Activity {
                 surfaceReady = true;
                 videoSurface = new Surface(surface);
                 player.setSurface(videoSurface);
-                startStream();
+                if (resumed) startStream();
             }
 
             @Override
@@ -355,7 +358,8 @@ public final class FullscreenPlayerActivity extends Activity {
             @Override
             public boolean onSurfaceTextureDestroyed(SurfaceTexture surface) {
                 surfaceReady = false;
-                player.stop();
+                streamReqGen.incrementAndGet();
+                player.stopAndWait(350L);
                 player.setSurface(null);
                 if (videoSurface != null) {
                     videoSurface.release();
@@ -433,6 +437,7 @@ public final class FullscreenPlayerActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        resumed = true;
         applyImmersiveUi();
         ui.removeCallbacks(tickRunnable);
         ui.postDelayed(tickRunnable, 1000L);
@@ -441,9 +446,19 @@ public final class FullscreenPlayerActivity extends Activity {
 
     @Override
     protected void onPause() {
+        resumed = false;
+        streamReqGen.incrementAndGet();
         ui.removeCallbacks(tickRunnable);
         player.stop();
         super.onPause();
+    }
+
+    @Override
+    protected void onDestroy() {
+        streamReqGen.incrementAndGet();
+        ui.removeCallbacksAndMessages(null);
+        player.stop();
+        super.onDestroy();
     }
 
     @Override
@@ -557,7 +572,7 @@ public final class FullscreenPlayerActivity extends Activity {
         long nowSec = System.currentTimeMillis() / 1000L;
         long minAllowed = hardMinTs(nowSec);
         long clamped = Math.max(minAllowed, Math.min(nowSec - 10L, targetTs));
-        if (nowSec - clamped <= 20L) {
+        if (nowSec - clamped <= 8L) {
             seekToLive();
             return;
         }
@@ -576,7 +591,7 @@ public final class FullscreenPlayerActivity extends Activity {
         long nowSec = System.currentTimeMillis() / 1000L;
         long base = (activeArchiveTs > 0 && currentPlayTs > 0) ? currentPlayTs : nowSec;
         long target = base + deltaSec;
-        if (target >= nowSec - 15L) {
+        if (target >= nowSec - 5L) {
             seekToLive();
         } else {
             seekToArchive(target);
@@ -636,8 +651,11 @@ public final class FullscreenPlayerActivity extends Activity {
         new Thread(() -> {
             boolean ok = DomruApi.openDoor(this);
             ui.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
                 openBtn.setText(ok ? "✓ Открыто" : "Ошибка");
+                openBtn.setBackground(box(Color.parseColor(ok ? "#10b981" : "#e11d48"), 0, 8));
                 ui.postDelayed(() -> {
+                    if (isFinishing() || isDestroyed()) return;
                     openBtn.setEnabled(true);
                     openBtn.setText("🔓 Открыть");
                     openBtn.setBackground(box(Color.parseColor("#e11d48"), 0, 8));
@@ -647,6 +665,7 @@ public final class FullscreenPlayerActivity extends Activity {
     }
 
     private void startStream() {
+        final int gen = streamReqGen.incrementAndGet();
         player.stop();
         isPlaying = false;
         long reqTs = activeArchiveTs;
@@ -654,10 +673,14 @@ public final class FullscreenPlayerActivity extends Activity {
         updateStatusBadge(reqTs > 0 ? "Загрузка архива..." : "Подключение LIVE...", false);
         new Thread(() -> {
             String url = DomruApi.getStreamUrl(this, reqTs, lightStream, reqSpeed);
-            if (url != null && surfaceReady) {
+            if (gen != streamReqGen.get() || !surfaceReady || !resumed || isFinishing() || isDestroyed()) {
+                return;
+            }
+            if (url != null) {
                 player.playUrl(url);
             } else {
                 ui.post(() -> {
+                    if (gen != streamReqGen.get() || isFinishing() || isDestroyed()) return;
                     statusPill.setText("✕ Поток недоступен");
                     statusPill.setTextColor(Color.parseColor("#fb7185"));
                 });
@@ -717,9 +740,11 @@ public final class FullscreenPlayerActivity extends Activity {
 
         // Style zoom pills (disable windows larger than quota except "Весь")
         long maxRet = maxAllowedRetentionSec();
+        boolean has6h = quotaSeconds >= 6 * 3600L;
+        boolean has24h = quotaSeconds >= 24 * 3600L;
         styleWinBtn(win1hBtn, Math.abs(win - Math.min(3600L, maxRet)) < 60L && selectedWindowSec <= 3600L, true);
-        styleWinBtn(win6hBtn, selectedWindowSec == 6 * 3600L && maxRet >= 6 * 3600L, maxRet >= 6 * 3600L);
-        styleWinBtn(win24hBtn, selectedWindowSec == 24 * 3600L && maxRet >= 24 * 3600L, maxRet >= 24 * 3600L);
+        styleWinBtn(win6hBtn, selectedWindowSec == 6 * 3600L && has6h, has6h);
+        styleWinBtn(win24hBtn, selectedWindowSec == 24 * 3600L && has24h, has24h);
         styleWinBtn(winAllBtn, selectedWindowSec >= maxRet - 60L, true);
 
         // Speed & LIVE button highlight

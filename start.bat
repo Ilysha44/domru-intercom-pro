@@ -2,7 +2,7 @@
 cd /d "%~dp0"
 where pythonw >nul 2>nul
 if %errorlevel%==0 (
-    start "" pythonw domru.py
+    start "" pythonw domru.py %*
 ) else (
-    python domru.py
+    python domru.py %*
 )

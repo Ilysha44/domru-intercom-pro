@@ -7,16 +7,28 @@ from PIL import Image, ImageDraw
 
 try:
     import winreg
+
+    HAS_WINREG = True
+except ImportError:
+    HAS_WINREG = False
+
+try:
     import win32api
     import win32con
     import win32event
     import win32gui
     import winerror
-    from win32com.propsys import propsys, pscon
 
     HAS_WIN32 = True
 except ImportError:
     HAS_WIN32 = False
+
+try:
+    from win32com.propsys import propsys, pscon
+
+    HAS_PROPSYS = True
+except ImportError:
+    HAS_PROPSYS = False
 
 
 AUTOSTART_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
@@ -47,7 +59,7 @@ def ensure_ico_file(ico_path: str) -> str:
 
 def apply_window_taskbar_identity(hwnd: int, exe_or_cmd: str, icon_resource: str, display_name: str = "Дом.ру Интерком Pro") -> None:
     """Bind the running Tkinter window's HWND to the exact same AppUserModelID and RelaunchCommand as the pinned .exe."""
-    if not HAS_WIN32 or sys.platform != "win32" or not hwnd:
+    if not HAS_PROPSYS or sys.platform != "win32" or not hwnd:
         return
     try:
         store = propsys.SHGetPropertyStoreForWindow(hwnd, propsys.IID_IPropertyStore)
@@ -62,10 +74,9 @@ def apply_window_taskbar_identity(hwnd: int, exe_or_cmd: str, icon_resource: str
 
 def stamp_shortcut_appid(lnk_path: str) -> bool:
     """Write AppUserModelID into a .lnk shortcut so Windows merges pinned shortcut and running window into ONE icon."""
-    if not HAS_WIN32 or sys.platform != "win32" or not os.path.exists(lnk_path):
+    if not HAS_PROPSYS or sys.platform != "win32" or not os.path.exists(lnk_path):
         return False
     try:
-        # GPS_READWRITE = 2
         store = propsys.SHGetPropertyStoreFromParsingName(os.path.abspath(lnk_path), None, 2, propsys.IID_IPropertyStore)
         store.SetValue(pscon.PKEY_AppUserModel_ID, propsys.PROPVARIANTType(APP_USER_MODEL_ID))
         store.Commit()
@@ -82,6 +93,7 @@ class SingleInstanceGuard:
         self.on_wake = on_wake
         self._mutex = None
         self._wake_event = None
+        self._listen_thread: Optional[threading.Thread] = None
         self._running = False
 
     def acquire_or_wake_existing(self) -> bool:
@@ -91,7 +103,6 @@ class SingleInstanceGuard:
         try:
             self._mutex = win32event.CreateMutex(None, False, SINGLE_INSTANCE_MUTEX)
             if win32api.GetLastError() == winerror.ERROR_ALREADY_EXISTS:
-                # Signal the already-running instance to pop up!
                 try:
                     ev = win32event.OpenEvent(win32con.EVENT_MODIFY_STATE, False, WAKE_EVENT_NAME)
                     win32event.SetEvent(ev)
@@ -102,7 +113,8 @@ class SingleInstanceGuard:
 
             self._wake_event = win32event.CreateEvent(None, False, False, WAKE_EVENT_NAME)
             self._running = True
-            threading.Thread(target=self._listen_loop, daemon=True).start()
+            self._listen_thread = threading.Thread(target=self._listen_loop, daemon=True)
+            self._listen_thread.start()
             return True
         except Exception:
             return True
@@ -118,6 +130,16 @@ class SingleInstanceGuard:
 
     def release(self) -> None:
         self._running = False
+        if HAS_WIN32 and self._wake_event:
+            try:
+                win32event.SetEvent(self._wake_event)
+            except Exception:
+                pass
+        if self._listen_thread and self._listen_thread.is_alive():
+            try:
+                self._listen_thread.join(timeout=0.8)
+            except Exception:
+                pass
         for h in (self._wake_event, self._mutex):
             if h:
                 try:
@@ -129,7 +151,7 @@ class SingleInstanceGuard:
 
 
 def is_windows_autostart_enabled() -> bool:
-    if not HAS_WIN32 or sys.platform != "win32":
+    if not HAS_WINREG or sys.platform != "win32":
         return False
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY, 0, winreg.KEY_READ) as key:
@@ -140,7 +162,7 @@ def is_windows_autostart_enabled() -> bool:
 
 
 def set_windows_autostart(enabled: bool, script_path: str, start_in_tray: bool = False) -> bool:
-    if not HAS_WIN32 or sys.platform != "win32":
+    if not HAS_WINREG or sys.platform != "win32":
         return False
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER, AUTOSTART_KEY, 0, winreg.KEY_SET_VALUE) as key:
@@ -190,8 +212,10 @@ class SystemTrayController:
         self.on_quit = on_quit
 
         self._hwnd: Optional[int] = None
+        self._hicon: Optional[int] = None
         self._thread: Optional[threading.Thread] = None
         self._running = False
+        self._msg_taskbar_created = 0
 
     def start(self) -> bool:
         if not HAS_WIN32 or sys.platform != "win32" or self._running:
@@ -203,27 +227,52 @@ class SystemTrayController:
 
     def stop(self) -> None:
         self._running = False
-        if HAS_WIN32 and self._hwnd:
+        hwnd = self._hwnd
+        if HAS_WIN32 and hwnd:
+            # Remove icon immediately so os._exit() never leaves a ghost tray icon
             try:
-                win32gui.PostMessage(self._hwnd, win32con.WM_CLOSE, 0, 0)
+                win32gui.Shell_NotifyIcon(win32gui.NIM_DELETE, (hwnd, 0))
             except Exception:
                 pass
+            try:
+                win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+            except Exception:
+                pass
+        if self._thread and self._thread.is_alive() and threading.current_thread() is not self._thread:
+            try:
+                self._thread.join(timeout=0.5)
+            except Exception:
+                pass
+
+    def _add_tray_icon(self) -> None:
+        if not self._hwnd or not self._hicon:
+            return
+        flags = win32gui.NIF_ICON | win32gui.NIF_MESSAGE | win32gui.NIF_TIP
+        nid = (self._hwnd, 0, flags, self.WM_TRAYICON, self._hicon, self.tooltip)
+        try:
+            win32gui.Shell_NotifyIcon(win32gui.NIM_ADD, nid)
+        except Exception:
+            pass
 
     def _run_loop(self) -> None:
         try:
             ico = ensure_ico_file(self.ico_path)
             hinst = win32api.GetModuleHandle(None)
             cls_name = f"DomruIntercomTray_{os.getpid()}_{id(self)}"
+            self._msg_taskbar_created = win32gui.RegisterWindowMessage("TaskbarCreated")
 
             wc = win32gui.WNDCLASS()
             wc.hInstance = hinst
             wc.lpszClassName = cls_name
-            wc.lpfnWndProc = {
+            msg_map = {
                 win32con.WM_DESTROY: self._on_destroy,
                 win32con.WM_CLOSE: self._on_close,
                 win32con.WM_COMMAND: self._on_command,
                 self.WM_TRAYICON: self._on_tray_event,
             }
+            if self._msg_taskbar_created:
+                msg_map[self._msg_taskbar_created] = self._on_taskbar_created
+            wc.lpfnWndProc = msg_map
             win32gui.RegisterClass(wc)
 
             style = win32con.WS_OVERLAPPED | win32con.WS_SYSMENU
@@ -231,7 +280,7 @@ class SystemTrayController:
                 cls_name, "DomruTray", style, 0, 0, 0, 0, 0, 0, hinst, None
             )
 
-            hicon = win32gui.LoadImage(
+            self._hicon = win32gui.LoadImage(
                 hinst,
                 ico,
                 win32con.IMAGE_ICON,
@@ -239,16 +288,19 @@ class SystemTrayController:
                 0,
                 win32con.LR_LOADFROMFILE | win32con.LR_DEFAULTSIZE,
             )
-            flags = win32gui.NIF_ICON | win32gui.NIF_MESSAGE | win32gui.NIF_TIP
-            nid = (self._hwnd, 0, flags, self.WM_TRAYICON, hicon, self.tooltip)
-            win32gui.Shell_NotifyIcon(win32gui.NIM_ADD, nid)
+            self._add_tray_icon()
 
             win32gui.PumpMessages()
         except Exception as e:
             print("[Tray error]:", e)
 
+    def _on_taskbar_created(self, hwnd, msg, wparam, lparam):
+        if self._running:
+            self._add_tray_icon()
+        return 0
+
     def _on_tray_event(self, hwnd, msg, wparam, lparam):
-        if lparam in (win32con.WM_LBUTTONDBLCLK, win32con.WM_LBUTTONUP):
+        if lparam == win32con.WM_LBUTTONUP:
             self.on_show()
         elif lparam == win32con.WM_RBUTTONUP:
             self._show_menu()

@@ -41,6 +41,7 @@ import java.text.SimpleDateFormat;
 import java.util.Date;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public final class MainActivity extends Activity {
     private static final int REQ_FULLSCREEN = 44;
@@ -54,7 +55,9 @@ public final class MainActivity extends Activity {
     private LinearLayout eventsBox, titleCol;
 
     private FlvHardwarePlayer player;
-    private boolean surfaceReady = false;
+    private final AtomicInteger streamReqGen = new AtomicInteger(0);
+    private volatile boolean surfaceReady = false;
+    private volatile boolean resumed = false;
     private boolean lightStream = false;
     private long activeArchiveTs = -1L;
     private long openConfirmDeadline = 0L;
@@ -98,9 +101,11 @@ public final class MainActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
 
-        // Clean up any temporary APK left over after an in-app self-update!
-        InAppUpdater.cleanupCachedApks(this);
-        InAppUpdater.cleanupStaleSessions(this);
+        // Clean up any temporary APK left over after an in-app self-update (only when idle!)
+        if (!InAppUpdater.isBusy()) {
+            InAppUpdater.cleanupCachedApks(this);
+            InAppUpdater.cleanupStaleSessions(this);
+        }
 
         appliedUiScale = Prefs.getUiScale(this);
         appliedThemeId = Prefs.getThemeId(this);
@@ -292,8 +297,8 @@ public final class MainActivity extends Activity {
         row.addView(muteBtn, rowLp(true));
 
         hdBtn = smallBtn(lightStream ? "SD" : "HD");
-        hdBtn.setTextColor(Color.parseColor(lightStream ? "#94a3b8" : "#93c5fd"));
-        hdBtn.setBackground(box(Color.parseColor("#112240"), Color.parseColor("#3b82f6"), 9));
+        hdBtn.setTextColor(Color.parseColor(lightStream ? theme.textSub : theme.accentText));
+        hdBtn.setBackground(UiKit.boxHex(this, theme.accentBg, theme.accent, 9));
         hdBtn.setOnClickListener(v -> toggleQuality());
         row.addView(hdBtn, rowLp(true));
 
@@ -370,7 +375,7 @@ public final class MainActivity extends Activity {
                 surfaceReady = true;
                 videoSurface = new Surface(surface);
                 player.setSurface(videoSurface);
-                if (Prefs.isConfigured(MainActivity.this)) startStream(activeArchiveTs);
+                if (resumed && Prefs.isConfigured(MainActivity.this)) startStream(activeArchiveTs);
             }
 
             @Override
@@ -379,7 +384,8 @@ public final class MainActivity extends Activity {
             @Override
             public boolean onSurfaceTextureDestroyed(SurfaceTexture surface) {
                 surfaceReady = false;
-                player.stop();
+                streamReqGen.incrementAndGet();
+                player.stopAndWait(350L);
                 player.setSurface(null);
                 if (videoSurface != null) {
                     videoSurface.release();
@@ -414,19 +420,24 @@ public final class MainActivity extends Activity {
     }
 
     private void requestPermissionsIfNeeded() {
+        boolean askedNotif = false;
         if (Build.VERSION.SDK_INT >= 33) {
             if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
                 requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, 10);
+                askedNotif = true;
             }
         }
-        try {
-            PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
-            if (pm != null && !pm.isIgnoringBatteryOptimizations(getPackageName())) {
-                Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
-                i.setData(Uri.parse("package:" + getPackageName()));
-                startActivity(i);
-            }
-        } catch (Exception ignored) {}
+        // Avoid colliding with POST_NOTIFICATIONS or first-run SettingsActivity launch
+        if (!askedNotif && Prefs.isConfigured(this)) {
+            try {
+                PowerManager pm = (PowerManager) getSystemService(Context.POWER_SERVICE);
+                if (pm != null && !pm.isIgnoringBatteryOptimizations(getPackageName())) {
+                    Intent i = new Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS);
+                    i.setData(Uri.parse("package:" + getPackageName()));
+                    startActivity(i);
+                }
+            } catch (Exception ignored) {}
+        }
     }
 
     @Override
@@ -438,9 +449,9 @@ public final class MainActivity extends Activity {
             boolean m = data.getBooleanExtra(FullscreenPlayerActivity.EXTRA_MUTED, player.isMuted());
             player.setMuted(m);
             muteBtn.setText(m ? "🔇 Тихо" : "🔊 Звук");
-            muteBtn.setTextColor(Color.parseColor(m ? "#fb7185" : "#f1f5f9"));
+            muteBtn.setTextColor(Color.parseColor(m ? "#e11d48" : theme.text));
             hdBtn.setText(lightStream ? "SD" : "HD");
-            hdBtn.setTextColor(Color.parseColor(lightStream ? "#94a3b8" : "#93c5fd"));
+            hdBtn.setTextColor(Color.parseColor(lightStream ? theme.textSub : theme.accentText));
         }
     }
 
@@ -467,8 +478,15 @@ public final class MainActivity extends Activity {
                 lastAccountId = sel.id;
                 activeArchiveTs = -1L;
                 refreshHeaderTitle();
+                streamReqGen.incrementAndGet();
+                player.stop();
                 SipForegroundService.startOrRefresh(MainActivity.this);
-                if (surfaceReady && sel.isReady()) startStream(-1L);
+                if (surfaceReady && sel.isReady()) {
+                    startStream(-1L);
+                } else {
+                    streamBadge.setText("○ Не настроен");
+                    streamBadge.setTextColor(Color.parseColor("#f59e0b"));
+                }
                 loadCallEvents();
                 syncQuotaAsync();
             }
@@ -485,6 +503,7 @@ public final class MainActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        resumed = true;
         if (Math.abs(Prefs.getUiScale(this) - appliedUiScale) > 0.01f
                 || !Prefs.getThemeId(this).equals(appliedThemeId)) {
             recreate();
@@ -497,12 +516,20 @@ public final class MainActivity extends Activity {
         }
         lightStream = Prefs.isLightStream(this);
         hdBtn.setText(lightStream ? "SD" : "HD");
-        hdBtn.setTextColor(Color.parseColor(lightStream ? "#94a3b8" : "#93c5fd"));
+        hdBtn.setTextColor(Color.parseColor(lightStream ? theme.textSub : theme.accentText));
 
         refreshHeaderTitle();
         updateCourierBtn();
         updateSipBadge(SipForegroundService.isSipRegistered());
         updateProxBanner(SipForegroundService.getLastProxStatus(), SipForegroundService.isLastProxInZone());
+
+        if (!InAppUpdater.isBusy()) {
+            String recentUpd = InAppUpdater.getRecentStatusText();
+            if (!recentUpd.isEmpty() && updateBanner != null && updateBanner.getVisibility() == View.VISIBLE) {
+                updateBanner.setText(recentUpd);
+                updateBanner.setTextColor(Color.parseColor(InAppUpdater.isRecentStatusOk() ? "#34d399" : "#fcd34d"));
+            }
+        }
 
         IntentFilter f = new IntentFilter();
         f.addAction(SipForegroundService.ACTION_SIP_STATUS);
@@ -524,9 +551,19 @@ public final class MainActivity extends Activity {
 
     @Override
     protected void onPause() {
+        resumed = false;
+        streamReqGen.incrementAndGet();
         player.stop();
         try { unregisterReceiver(sipReceiver); } catch (Exception ignored) {}
         super.onPause();
+    }
+
+    @Override
+    protected void onDestroy() {
+        streamReqGen.incrementAndGet();
+        ui.removeCallbacksAndMessages(null);
+        player.stop();
+        super.onDestroy();
     }
 
     private void syncQuotaAsync() {
@@ -544,59 +581,69 @@ public final class MainActivity extends Activity {
         if (checkedUpdatesThisLaunch || !Prefs.isCheckUpdatesOnStart(this)) return;
         checkedUpdatesThisLaunch = true;
         new Thread(() -> {
+            HttpURLConnection c = null;
             try {
+                String localVer = InAppUpdater.getInstalledVersionName(this);
                 URL u = new URL("https://api.github.com/repos/" + SettingsActivity.GITHUB_REPO + "/releases/latest");
-                HttpURLConnection c = (HttpURLConnection) u.openConnection();
+                c = (HttpURLConnection) u.openConnection();
                 c.setConnectTimeout(6000);
                 c.setReadTimeout(6000);
                 c.setRequestProperty("Accept", "application/vnd.github+json");
-                c.setRequestProperty("User-Agent", "DomruIntercomProAndroid/" + SettingsActivity.APP_VERSION);
-                if (c.getResponseCode() != 200) { c.disconnect(); return; }
-                InputStream is = c.getInputStream();
+                c.setRequestProperty("User-Agent", "DomruIntercomProAndroid/" + localVer);
+                if (c.getResponseCode() != 200) return;
                 ByteArrayOutputStream bos = new ByteArrayOutputStream();
-                byte[] b = new byte[4096];
-                int n;
-                while ((n = is.read(b)) > 0) bos.write(b, 0, n);
-                is.close();
-                c.disconnect();
+                try (InputStream is = c.getInputStream()) {
+                    byte[] b = new byte[4096];
+                    int n;
+                    while ((n = is.read(b)) > 0) bos.write(b, 0, n);
+                }
 
                 JSONObject rel = new JSONObject(new String(bos.toByteArray(), StandardCharsets.UTF_8));
                 String tag = rel.optString("tag_name", "").trim();
-                String cleanRemote = tag.startsWith("v") ? tag.substring(1) : tag;
-                if (cleanRemote.isEmpty() || cleanRemote.equals(SettingsActivity.APP_VERSION)) return;
+                if (tag.isEmpty() || InAppUpdater.compareVersions(tag, localVer) <= 0) return;
 
-                String url = rel.optString("html_url", "https://github.com/" + SettingsActivity.GITHUB_REPO + "/releases");
+                String apkUrl = "";
                 JSONArray assets = rel.optJSONArray("assets");
                 if (assets != null) {
                     for (int i = 0; i < assets.length(); i++) {
                         JSONObject a = assets.getJSONObject(i);
                         if (a.optString("name", "").toLowerCase(Locale.ROOT).endsWith(".apk")) {
-                            url = a.optString("browser_download_url", url);
+                            apkUrl = a.optString("browser_download_url", "").trim();
                             break;
                         }
                     }
                 }
-                final String dlUrl = url;
+                if (apkUrl.isEmpty()) return;
+                final String dlUrl = apkUrl;
                 ui.post(() -> {
+                    if (isFinishing() || isDestroyed()) return;
                     pendingUpdateUrl = dlUrl;
                     updateBanner.setText("★ Доступно обновление " + tag + " — нажмите, чтобы установить");
                     updateBanner.setVisibility(View.VISIBLE);
                 });
-            } catch (Exception ignored) {}
+            } catch (Exception ignored) {
+            } finally {
+                if (c != null) try { c.disconnect(); } catch (Exception ignored) {}
+            }
         }, "StartupUpdCheck").start();
     }
 
     private void startStream(long archiveTs) {
+        final int gen = streamReqGen.incrementAndGet();
         activeArchiveTs = archiveTs;
         player.stop();
         streamBadge.setText(archiveTs > 0 ? "◌ Загрузка архива..." : "◌ Подключение LIVE...");
         streamBadge.setTextColor(Color.parseColor("#fcd34d"));
         new Thread(() -> {
             String url = DomruApi.getStreamUrl(this, archiveTs, lightStream);
-            if (url != null && surfaceReady) {
+            if (gen != streamReqGen.get() || !surfaceReady || !resumed || isFinishing() || isDestroyed()) {
+                return;
+            }
+            if (url != null) {
                 player.playUrl(url);
             } else {
                 ui.post(() -> {
+                    if (gen != streamReqGen.get() || isFinishing() || isDestroyed()) return;
                     streamBadge.setText("✕ Поток недоступен");
                     streamBadge.setTextColor(Color.parseColor("#fb7185"));
                 });
@@ -608,14 +655,14 @@ public final class MainActivity extends Activity {
         boolean m = !player.isMuted();
         player.setMuted(m);
         muteBtn.setText(m ? "🔇 Тихо" : "🔊 Звук");
-        muteBtn.setTextColor(Color.parseColor(m ? "#fb7185" : "#f1f5f9"));
+        muteBtn.setTextColor(Color.parseColor(m ? "#e11d48" : theme.text));
     }
 
     private void toggleQuality() {
         lightStream = !lightStream;
         Prefs.setLightStream(this, lightStream);
         hdBtn.setText(lightStream ? "SD" : "HD");
-        hdBtn.setTextColor(Color.parseColor(lightStream ? "#94a3b8" : "#93c5fd"));
+        hdBtn.setTextColor(Color.parseColor(lightStream ? theme.textSub : theme.accentText));
         startStream(activeArchiveTs);
     }
 
@@ -668,8 +715,11 @@ public final class MainActivity extends Activity {
         new Thread(() -> {
             boolean ok = DomruApi.openDoor(this);
             ui.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
                 openBtn.setText(ok ? "✓ ДВЕРЬ ОТКРЫТА" : "Ошибка открытия");
+                openBtn.setBackground(box(Color.parseColor(ok ? "#10b981" : "#e11d48"), 0, 14));
                 ui.postDelayed(() -> {
+                    if (isFinishing() || isDestroyed()) return;
                     openBtn.setEnabled(true);
                     openBtn.setText("ОТКРЫТЬ ДВЕРЬ");
                     openBtn.setBackground(box(Color.parseColor("#e11d48"), 0, 14));
@@ -695,12 +745,12 @@ public final class MainActivity extends Activity {
         boolean on = Prefs.getCourierUntil(this) > System.currentTimeMillis();
         if (on) {
             courierBtn.setText("Курьер ВКЛ");
-            courierBtn.setTextColor(Color.parseColor("#f59e0b"));
-            courierBtn.setBackground(box(Color.parseColor("#2c200b"), Color.parseColor("#f59e0b"), 9));
+            courierBtn.setTextColor(Color.parseColor(theme.isLight ? "#b45309" : "#f59e0b"));
+            courierBtn.setBackground(box(Color.parseColor(theme.isLight ? "#fef3c7" : "#2c200b"), Color.parseColor("#f59e0b"), 9));
         } else {
             courierBtn.setText("Курьер");
-            courierBtn.setTextColor(Color.parseColor("#f1f5f9"));
-            courierBtn.setBackground(box(Color.parseColor("#161b26"), Color.parseColor("#232a3b"), 9));
+            courierBtn.setTextColor(Color.parseColor(theme.text));
+            courierBtn.setBackground(UiKit.boxHex(this, theme.inputBg, theme.border, 9));
         }
     }
 
