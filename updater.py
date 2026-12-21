@@ -1,4 +1,5 @@
 import os
+import platform
 import re
 import subprocess
 import sys
@@ -7,7 +8,16 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
-APP_VERSION = "2.4.0"
+APP_VERSION = "2.5.0"
+FEEDBACK_SURVEY_VERSION = "2.5.0"
+FEEDBACK_FORM_ID = "1FAIpQLScpk2gDqFawWUOqAZxBvJwiOWyQ8rOsJQoMboxRF_7Urbn9FA"
+FEEDBACK_FORM_ACTION_URL = f"https://docs.google.com/forms/d/e/{FEEDBACK_FORM_ID}/formResponse"
+FEEDBACK_FORM_VIEW_URL = f"https://docs.google.com/forms/d/e/{FEEDBACK_FORM_ID}/viewform"
+FEEDBACK_ENTRY_PLATFORM = "entry.1959546880"
+FEEDBACK_ENTRY_RATING = "entry.1916511581"
+FEEDBACK_ENTRY_FEATURES = "entry.252958273"
+FEEDBACK_ENTRY_LOCATION = "entry.1070024940"
+FEEDBACK_ENTRY_COMMENT = "entry.712167264"
 GITHUB_REPO = "Ilysha44/domru-intercom-pro"
 GITHUB_BRANCH = "main"
 GITHUB_REPO_URL = f"https://github.com/{GITHUB_REPO}"
@@ -343,3 +353,46 @@ def download_and_apply_update(app_dir: str, remote_sha: str) -> Tuple[bool, str,
                 except Exception:
                     pass
         return False, f"Ошибка загрузки обновления: {e}", []
+
+
+def get_platform_summary() -> str:
+    """Minimal anonymous platform + version string (no hostnames, IPs, or personal IDs)."""
+    os_name = platform.system() or "Desktop"
+    os_rel = platform.release() or ""
+    if os_name == "Windows":
+        try:
+            build = int(platform.version().split(".")[-1])
+            if os_rel == "10" and build >= 22000:
+                os_rel = "11"
+        except Exception:
+            pass
+    pkg = "EXE" if getattr(sys, "frozen", False) else "Python"
+    return f"{os_name} {os_rel} ({pkg}) • v{APP_VERSION}".strip()
+
+
+def submit_feedback(
+    rating: int,
+    features: List[str],
+    location: str,
+    comment: str,
+) -> Tuple[bool, str]:
+    """Voluntarily submits anonymous user feedback to Google Forms over HTTPS."""
+    payload = {
+        FEEDBACK_ENTRY_PLATFORM: get_platform_summary(),
+        FEEDBACK_ENTRY_RATING: f"{rating}/5" if 1 <= rating <= 5 else "",
+        FEEDBACK_ENTRY_FEATURES: ", ".join(f.strip() for f in features if f.strip()),
+        FEEDBACK_ENTRY_LOCATION: (location or "").strip()[:120],
+        FEEDBACK_ENTRY_COMMENT: (comment or "").strip()[:2000],
+    }
+    try:
+        resp = requests.post(
+            FEEDBACK_FORM_ACTION_URL,
+            data=payload,
+            headers={"User-Agent": f"DomruIntercomPro/{APP_VERSION}"},
+            timeout=12,
+        )
+        if 200 <= resp.status_code < 400:
+            return True, "Спасибо! Ваш отзыв успешно отправлен."
+        return False, f"Google Forms вернул HTTP {resp.status_code}"
+    except Exception as exc:
+        return False, f"Не удалось отправить: {exc}"

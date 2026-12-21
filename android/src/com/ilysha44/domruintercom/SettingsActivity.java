@@ -51,7 +51,7 @@ import java.util.List;
 import java.util.Locale;
 
 public final class SettingsActivity extends Activity {
-    public static final String APP_VERSION = "2.4.0";
+    public static final String APP_VERSION = "2.5.0";
     public static final String GITHUB_REPO = "Ilysha44/domru-intercom-pro";
     public static final String EXTRA_ADD_ACCOUNT = "add_account";
 
@@ -1369,6 +1369,25 @@ public final class SettingsActivity extends Activity {
         ghBtn.setOnClickListener(v ->
             startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/" + GITHUB_REPO + "/releases")))
         );
+
+        LinearLayout fbCard = makeCard(body, 4, "💬 Обратная связь и опрос",
+            "отзыв фидбек опрос идея баг предложение оценить feedback survey форма");
+        TextView fbDesc = new TextView(this);
+        fbDesc.setText("Поделитесь мнением, идеями или найденными багами. Анонимно — отправляются только поля, которые вы заполните (без токенов и адресов).");
+        fbDesc.setTextColor(Color.parseColor(theme.textSub));
+        fbDesc.setTextSize(sp(11.5f));
+        fbDesc.setPadding(0, 0, 0, dp(10));
+        fbCard.addView(fbDesc);
+
+        Button fbBtn = btn(fbCard, "💬 Пройти опрос / оставить отзыв", theme.accentBg, theme.accent, theme.accentText);
+        fbBtn.setOnClickListener(v -> FeedbackDialog.show(this, false));
+
+        Button fbWebBtn = btn(fbCard, "Открыть Google Форму в браузере", theme.inputBg, theme.border, theme.text);
+        fbWebBtn.setOnClickListener(v -> {
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(FeedbackDialog.FORM_VIEW_URL)));
+            } catch (Exception ignored) {}
+        });
     }
 
     // =========================================================================

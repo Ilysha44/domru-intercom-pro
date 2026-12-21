@@ -16,11 +16,14 @@ from themes import THEMES, get_theme
 from tray import is_windows_autostart_enabled, set_windows_autostart
 from updater import (
     APP_VERSION,
+    FEEDBACK_FORM_VIEW_URL,
     GITHUB_REPO_URL,
     UpdateInfo,
     check_for_updates,
     download_and_apply_update,
     get_local_commit,
+    get_platform_summary,
+    submit_feedback,
 )
 
 _ACTIVE_THEME = get_theme(load_config().get("theme", "obsidian"))
@@ -1128,6 +1131,41 @@ class SettingsModal(ctk.CTkToplevel):
         )
         self._register_item("updates", "автопроверка обновлений при запуске старт github update", c2)
 
+        c3 = self._card()
+        fb_hdr = ctk.CTkFrame(c3, fg_color="transparent")
+        fb_hdr.pack(fill="x", padx=14, pady=(12, 4))
+        ctk.CTkLabel(
+            fb_hdr, text="💬 Обратная связь и опрос", font=(FONT_FAMILY, 13, "bold"), text_color=C_TEXT
+        ).pack(side="left")
+        ctk.CTkLabel(
+            fb_hdr, text="Анонимно", fg_color=C_SUCCESS_BG, text_color=C_SUCCESS,
+            corner_radius=6, font=(FONT_FAMILY, 10, "bold"), padx=8, pady=2,
+        ).pack(side="right")
+        ctk.CTkLabel(
+            c3,
+            text="Поделитесь впечатлениями, идеями или багами — отправляется только то, что вы укажете в форме (без токенов и адресов).",
+            font=(FONT_FAMILY, 11), text_color=C_TEXT_MUTED, anchor="w", wraplength=500, justify="left",
+        ).pack(fill="x", padx=14, pady=(0, 10))
+        fb_btns = ctk.CTkFrame(c3, fg_color="transparent")
+        fb_btns.pack(fill="x", padx=14, pady=(0, 12))
+        ctk.CTkButton(
+            fb_btns, text="💬 Пройти опрос / оставить отзыв", width=228, height=32, corner_radius=8,
+            fg_color=C_ARCHIVE_BG, hover_color="#1b3566", border_width=1, border_color=C_ARCHIVE,
+            text_color=C_ACCENT_TEXT, font=(FONT_FAMILY, 11, "bold"),
+            command=lambda: FeedbackModal(self, is_auto_prompt=False),
+        ).pack(side="left", padx=(0, 8))
+        ctk.CTkButton(
+            fb_btns, text="Открыть форму в браузере", width=178, height=32, corner_radius=8,
+            fg_color=C_CARD_HOVER, hover_color="#2a344c", border_width=1, border_color=C_BORDER,
+            text_color=C_TEXT, font=(FONT_FAMILY, 11, "bold"),
+            command=lambda: webbrowser.open(FEEDBACK_FORM_VIEW_URL),
+        ).pack(side="left")
+        self._register_item(
+            "updates",
+            "отзыв фидбек опрос обратная связь идея баг предложение оценить feedback survey",
+            c3,
+        )
+
     def _check_updates_now(self) -> None:
         self.check_upd_btn.configure(state="disabled", text="Проверяю...")
         self.apply_upd_btn.pack_forget()
@@ -1731,3 +1769,325 @@ class ShortcutsModal(ctk.CTkToplevel):
             command=self.destroy,
         ).pack(pady=(0, 14))
         self.bind("<Escape>", lambda e: self.destroy())
+
+
+class FeedbackModal(ctk.CTkToplevel):
+    """Voluntary, transparent in-app feedback survey (posts directly to Google Forms)."""
+
+    _RATING_LABELS = {
+        0: "Выберите оценку (1–5)",
+        1: "1 / 5 — Есть серьёзные проблемы",
+        2: "2 / 5 — Многое нужно доработать",
+        3: "3 / 5 — Неплохо, но есть нюансы",
+        4: "4 / 5 — Хорошо, удобно пользоваться",
+        5: "5 / 5 — Отлично!",
+    }
+
+    _FEATURES = [
+        "Живое видео",
+        "Архив и таймлайн",
+        "SIP-звонки",
+        "Режим курьера",
+        "Мультикамера",
+        "Мини-плеер (PiP)",
+        "Скриншоты / MP4",
+        "Умный трей",
+    ]
+
+    def __init__(
+        self,
+        master,
+        is_auto_prompt: bool = False,
+        on_done: Optional[Callable[[bool], None]] = None,
+    ):
+        super().__init__(master)
+        self._on_done = on_done
+        self._submitted = False
+        self._sending = False
+        self._rating = 0
+        self._selected_features: List[str] = []
+
+        self.title("Обратная связь — Дом.ру Интерком Pro")
+        self.configure(fg_color=C_VOID)
+        self.geometry("560x640")
+        self.resizable(False, False)
+        self.after(20, lambda: apply_windows_dark_chrome(self))
+        self.protocol("WM_DELETE_WINDOW", self._close)
+        self.grab_set()
+
+        # Header
+        hdr = ctk.CTkFrame(self, fg_color=C_SURFACE, corner_radius=0)
+        hdr.pack(fill="x")
+        hdr_in = ctk.CTkFrame(hdr, fg_color="transparent")
+        hdr_in.pack(fill="x", padx=20, pady=(14, 12))
+        title_row = ctk.CTkFrame(hdr_in, fg_color="transparent")
+        title_row.pack(fill="x")
+        ctk.CTkLabel(
+            title_row,
+            text="💬 Как вам Дом.ру Интерком Pro?",
+            font=(FONT_FAMILY, 16, "bold"),
+            text_color=C_TEXT,
+        ).pack(side="left")
+        ctk.CTkLabel(
+            title_row,
+            text="🔒 Анонимно",
+            fg_color=C_SUCCESS_BG,
+            text_color=C_SUCCESS,
+            corner_radius=6,
+            font=(FONT_FAMILY, 10, "bold"),
+            padx=8,
+            pady=2,
+        ).pack(side="right")
+        sub_txt = (
+            "Быстрый опрос на 30 секунд после обновления. Отправляются только поля ниже — никаких токенов, адресов или фоновой слежки."
+            if is_auto_prompt
+            else "Расскажите, чем пользуетесь, что работает хорошо и какие баги/идеи добавить. Никаких токенов и личных данных."
+        )
+        ctk.CTkLabel(
+            hdr_in,
+            text=sub_txt,
+            font=(FONT_FAMILY, 11),
+            text_color=C_TEXT_MUTED,
+            anchor="w",
+            wraplength=516,
+            justify="left",
+        ).pack(fill="x", pady=(4, 0))
+
+        body = ctk.CTkScrollableFrame(self, fg_color="transparent")
+        body.pack(fill="both", expand=True, padx=16, pady=10)
+
+        # 1. Rating stars card
+        rate_card = ctk.CTkFrame(body, fg_color=C_SURFACE, corner_radius=12, border_width=1, border_color=C_BORDER)
+        rate_card.pack(fill="x", pady=(0, 10))
+        ctk.CTkLabel(
+            rate_card, text="1. Общая оценка приложения", font=(FONT_FAMILY, 12, "bold"), text_color=C_TEXT
+        ).pack(anchor="w", padx=14, pady=(10, 6))
+        stars_row = ctk.CTkFrame(rate_card, fg_color="transparent")
+        stars_row.pack(fill="x", padx=14, pady=(0, 6))
+        self._star_btns: List[ctk.CTkButton] = []
+        for idx in range(1, 6):
+            b = ctk.CTkButton(
+                stars_row,
+                text=f"★ {idx}",
+                width=74,
+                height=34,
+                corner_radius=8,
+                fg_color=C_CARD,
+                hover_color=C_CARD_HOVER,
+                border_width=1,
+                border_color=C_BORDER,
+                text_color=C_TEXT_SUB,
+                font=(FONT_FAMILY, 12, "bold"),
+                command=lambda n=idx: self._set_rating(n),
+            )
+            b.pack(side="left", padx=(0, 8))
+            self._star_btns.append(b)
+        self._rating_lbl = ctk.CTkLabel(
+            rate_card, text=self._RATING_LABELS[0], font=(FONT_FAMILY, 11), text_color=C_TEXT_MUTED, anchor="w"
+        )
+        self._rating_lbl.pack(fill="x", padx=14, pady=(0, 10))
+
+        # 2. Features multi-select chips
+        feat_card = ctk.CTkFrame(body, fg_color=C_SURFACE, corner_radius=12, border_width=1, border_color=C_BORDER)
+        feat_card.pack(fill="x", pady=(0, 10))
+        ctk.CTkLabel(
+            feat_card, text="2. Чем пользуетесь чаще всего?", font=(FONT_FAMILY, 12, "bold"), text_color=C_TEXT
+        ).pack(anchor="w", padx=14, pady=(10, 6))
+        self._feat_btns: Dict[str, ctk.CTkButton] = {}
+        grid_f = ctk.CTkFrame(feat_card, fg_color="transparent")
+        grid_f.pack(fill="x", padx=14, pady=(0, 10))
+        for i, feat in enumerate(self._FEATURES):
+            r_i, c_i = divmod(i, 4)
+            btn = ctk.CTkButton(
+                grid_f,
+                text=feat,
+                height=30,
+                corner_radius=8,
+                fg_color=C_CARD,
+                hover_color=C_CARD_HOVER,
+                border_width=1,
+                border_color=C_BORDER,
+                text_color=C_TEXT_SUB,
+                font=(FONT_FAMILY, 11, "bold"),
+                command=lambda f=feat: self._toggle_feature(f),
+            )
+            btn.grid(row=r_i, column=c_i, padx=(0, 6), pady=(0, 6), sticky="ew")
+            grid_f.grid_columnconfigure(c_i, weight=1)
+            self._feat_btns[feat] = btn
+
+        # 3. Location (optional)
+        loc_card = ctk.CTkFrame(body, fg_color=C_SURFACE, corner_radius=12, border_width=1, border_color=C_BORDER)
+        loc_card.pack(fill="x", pady=(0, 10))
+        ctk.CTkLabel(
+            loc_card,
+            text="3. Откуда вы? (город / страна, по желанию)",
+            font=(FONT_FAMILY, 12, "bold"),
+            text_color=C_TEXT,
+        ).pack(anchor="w", padx=14, pady=(10, 4))
+        self._loc_entry = ctk.CTkEntry(
+            loc_card,
+            height=34,
+            fg_color=C_CARD,
+            border_color=C_BORDER,
+            text_color=C_TEXT,
+            placeholder_text="Например: Санкт-Петербург, Россия",
+            font=(FONT_FAMILY, 12),
+        )
+        self._loc_entry.pack(fill="x", padx=14, pady=(0, 10))
+
+        # 4. Comment / Bugs / Ideas
+        msg_card = ctk.CTkFrame(body, fg_color=C_SURFACE, corner_radius=12, border_width=1, border_color=C_BORDER)
+        msg_card.pack(fill="x", pady=(0, 6))
+        ctk.CTkLabel(
+            msg_card,
+            text="4. Отзыв, найденные баги или идеи для обновлений",
+            font=(FONT_FAMILY, 12, "bold"),
+            text_color=C_TEXT,
+        ).pack(anchor="w", padx=14, pady=(10, 4))
+        self._comment_box = ctk.CTkTextbox(
+            msg_card,
+            height=84,
+            fg_color=C_CARD,
+            border_width=1,
+            border_color=C_BORDER,
+            text_color=C_TEXT,
+            font=(FONT_FAMILY, 12),
+        )
+        self._comment_box.pack(fill="x", padx=14, pady=(0, 8))
+        ctk.CTkLabel(
+            msg_card,
+            text=f"Автоматически добавится только версия: {get_platform_summary()}",
+            font=(FONT_FAMILY, 10),
+            text_color=C_TEXT_MUTED,
+            anchor="w",
+        ).pack(fill="x", padx=14, pady=(0, 10))
+
+        # Status + Footer
+        self._status_lbl = ctk.CTkLabel(
+            self, text="", font=(FONT_FAMILY, 11, "bold"), text_color=C_TEXT_SUB, anchor="w"
+        )
+        self._status_lbl.pack(fill="x", padx=20, pady=(2, 4))
+
+        footer = ctk.CTkFrame(self, fg_color=C_SURFACE, corner_radius=0, height=58)
+        footer.pack(fill="x", side="bottom")
+        footer.pack_propagate(False)
+
+        ctk.CTkButton(
+            footer,
+            text="Не сейчас" if is_auto_prompt else "Закрыть",
+            width=112,
+            height=34,
+            corner_radius=8,
+            fg_color=C_CARD,
+            hover_color=C_CARD_HOVER,
+            border_width=1,
+            border_color=C_BORDER,
+            text_color=C_TEXT_SUB,
+            font=(FONT_FAMILY, 11, "bold"),
+            command=self._close,
+        ).pack(side="left", padx=(18, 8), pady=12)
+
+        ctk.CTkButton(
+            footer,
+            text="Открыть в браузере",
+            width=142,
+            height=34,
+            corner_radius=8,
+            fg_color=C_CARD,
+            hover_color=C_CARD_HOVER,
+            border_width=1,
+            border_color=C_BORDER,
+            text_color=C_TEXT_SUB,
+            font=(FONT_FAMILY, 11),
+            command=lambda: webbrowser.open(FEEDBACK_FORM_VIEW_URL),
+        ).pack(side="left", pady=12)
+
+        self._send_btn = ctk.CTkButton(
+            footer,
+            text="Отправить отзыв",
+            width=168,
+            height=34,
+            corner_radius=8,
+            fg_color=C_ARCHIVE,
+            hover_color="#2563eb",
+            text_color="#ffffff",
+            font=(FONT_FAMILY, 12, "bold"),
+            command=self._submit,
+        )
+        self._send_btn.pack(side="right", padx=18, pady=12)
+
+        self.bind("<Escape>", lambda _e: self._close())
+
+    def _set_rating(self, val: int) -> None:
+        self._rating = val
+        for i, btn in enumerate(self._star_btns, start=1):
+            active = i <= val
+            btn.configure(
+                fg_color="#2c200b" if active else C_CARD,
+                border_color=C_AMBER if active else C_BORDER,
+                text_color=C_AMBER if active else C_TEXT_SUB,
+            )
+        self._rating_lbl.configure(
+            text=self._RATING_LABELS.get(val, ""),
+            text_color=C_AMBER if val > 0 else C_TEXT_MUTED,
+        )
+
+    def _toggle_feature(self, feat: str) -> None:
+        if feat in self._selected_features:
+            self._selected_features.remove(feat)
+            active = False
+        else:
+            self._selected_features.append(feat)
+            active = True
+        btn = self._feat_btns[feat]
+        btn.configure(
+            fg_color=C_ARCHIVE_BG if active else C_CARD,
+            border_color=C_ARCHIVE if active else C_BORDER,
+            text_color=C_ACCENT_TEXT if active else C_TEXT_SUB,
+        )
+
+    def _submit(self) -> None:
+        if self._sending:
+            return
+        loc = self._loc_entry.get().strip()
+        comment = self._comment_box.get("1.0", "end").strip()
+        if self._rating == 0 and not self._selected_features and not comment and not loc:
+            self._status_lbl.configure(
+                text="Выберите оценку или напишите хотя бы пару слов перед отправкой",
+                text_color=C_AMBER,
+            )
+            return
+        self._sending = True
+        self._send_btn.configure(state="disabled", text="Отправляю...")
+        self._status_lbl.configure(text="Отправка отзыва...", text_color=C_TEXT_SUB)
+        rating_val = self._rating
+        feats_val = list(self._selected_features)
+
+        def _worker():
+            ok, msg = submit_feedback(rating_val, feats_val, loc, comment)
+
+            def _apply():
+                if not self.winfo_exists():
+                    return
+                self._sending = False
+                if ok:
+                    self._submitted = True
+                    self._status_lbl.configure(text=f"✓ {msg}", text_color=C_SUCCESS)
+                    self._send_btn.configure(text="✓ Отправлено", fg_color=C_SUCCESS)
+                    self.after(1100, self._close)
+                else:
+                    self._status_lbl.configure(text=f"✕ {msg}", text_color=C_DOOR)
+                    self._send_btn.configure(state="normal", text="Повторить отправку")
+
+            self.after(0, _apply)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _close(self) -> None:
+        cb = self._on_done
+        self._on_done = None
+        try:
+            self.destroy()
+        finally:
+            if cb:
+                cb(self._submitted)

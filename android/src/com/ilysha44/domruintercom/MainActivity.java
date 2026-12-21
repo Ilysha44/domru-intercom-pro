@@ -58,6 +58,7 @@ public final class MainActivity extends Activity {
     private final AtomicInteger streamReqGen = new AtomicInteger(0);
     private volatile boolean surfaceReady = false;
     private volatile boolean resumed = false;
+    private boolean feedbackPromptScheduled = false;
     private boolean lightStream = false;
     private long activeArchiveTs = -1L;
     private long openConfirmDeadline = 0L;
@@ -547,6 +548,21 @@ public final class MainActivity extends Activity {
         syncQuotaAsync();
         loadCallEvents();
         checkUpdatesQuietlyOnStart();
+        scheduleFeedbackPromptIfNeeded();
+    }
+
+    private void scheduleFeedbackPromptIfNeeded() {
+        if (feedbackPromptScheduled || !Prefs.isConfigured(this)) return;
+        if (FeedbackDialog.SURVEY_VERSION.equals(Prefs.getFeedbackSurveySeenVersion(this))) return;
+        feedbackPromptScheduled = true;
+        ui.postDelayed(() -> {
+            if (!resumed || isFinishing() || isDestroyed() || !Prefs.isConfigured(this)) {
+                feedbackPromptScheduled = false;
+                return;
+            }
+            if (FeedbackDialog.SURVEY_VERSION.equals(Prefs.getFeedbackSurveySeenVersion(this))) return;
+            FeedbackDialog.show(this, true);
+        }, 2800L);
     }
 
     @Override

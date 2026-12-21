@@ -356,4 +356,12 @@ public final class Prefs {
             .putInt("prox_gyro_sens", Math.max(0, Math.min(2, gyroSensitivity)))
             .apply();
     }
+
+    public static String getFeedbackSurveySeenVersion(Context ctx) {
+        return sp(ctx).getString("feedback_survey_seen_version", "");
+    }
+
+    public static void setFeedbackSurveySeenVersion(Context ctx, String ver) {
+        sp(ctx).edit().putString("feedback_survey_seen_version", ver != null ? ver : "").apply();
+    }
 }

@@ -49,6 +49,7 @@ from modals import (
     C_VOID,
     FONT_FAMILY,
     THEME_MODE,
+    FeedbackModal,
     HoverTooltip,
     SettingsModal,
     ShortcutsModal,
@@ -63,7 +64,7 @@ from tray import (
     apply_window_taskbar_identity,
     ensure_ico_file,
 )
-from updater import check_for_updates
+from updater import FEEDBACK_SURVEY_VERSION, check_for_updates
 
 try:
     import winsound
@@ -1119,6 +1120,7 @@ class IntercomProApp:
             self.root.after(180, self.open_settings)
         else:
             self.switch_to_live()
+            self._schedule_feedback_prompt_if_needed()
 
     @property
     def api(self) -> DomruAPI:
@@ -3561,6 +3563,45 @@ class IntercomProApp:
             on_restart=self.restart_app,
         )
 
+    def _schedule_feedback_prompt_if_needed(self) -> None:
+        if getattr(self, "_feedback_prompt_scheduled", False):
+            return
+        if not is_config_ready(self.cfg):
+            return
+        if str(self.cfg.get("feedback_survey_seen_version") or "") == FEEDBACK_SURVEY_VERSION:
+            return
+        self._feedback_prompt_scheduled = True
+        self.root.after(2800, self._maybe_show_feedback_survey)
+
+    def _maybe_show_feedback_survey(self) -> None:
+        if not self.running or self.is_sleeping or not is_config_ready(self.cfg):
+            self._feedback_prompt_scheduled = False
+            return
+        if str(self.cfg.get("feedback_survey_seen_version") or "") == FEEDBACK_SURVEY_VERSION:
+            return
+        self.open_feedback_survey(is_auto_prompt=True)
+
+    def open_feedback_survey(self, is_auto_prompt: bool = False) -> None:
+        existing = getattr(self, "_feedback_modal", None)
+        if existing is not None:
+            try:
+                if existing.winfo_exists():
+                    existing.lift()
+                    existing.focus_force()
+                    return
+            except Exception:
+                pass
+
+        def _on_done(submitted: bool) -> None:
+            self._feedback_modal = None
+            if str(self.cfg.get("feedback_survey_seen_version") or "") != FEEDBACK_SURVEY_VERSION:
+                self.cfg["feedback_survey_seen_version"] = FEEDBACK_SURVEY_VERSION
+                save_config(self.cfg)
+            if submitted:
+                self.show_toast("Спасибо за отзыв!", accent=C_SUCCESS)
+
+        self._feedback_modal = FeedbackModal(self.root, is_auto_prompt=is_auto_prompt, on_done=_on_done)
+
     def restart_app(self, relaunch_self: bool = True) -> None:
         """Cleanly release single-instance mutex, optionally relaunch, and force-exit cleanly."""
         exe_path = os.path.join(self.base_dir, "DomruIntercomPro-Windows.exe")
@@ -3679,6 +3720,7 @@ class IntercomProApp:
                 tile.start_live()
         if self.video_zoom > 1.01 and hasattr(self, "zoom_panel") and self.view_mode != "grid":
             self._sync_zoom_ui()
+        self._schedule_feedback_prompt_if_needed()
 
     def toggle_sidebar(self) -> None:
         if self.is_pip:
