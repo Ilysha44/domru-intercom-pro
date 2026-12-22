@@ -145,11 +145,17 @@ public final class ImuRadarView extends View {
         this.rfMode = rfMode;
         this.calibrating = calibrating;
         this.rfMatchPct = Math.max(0, Math.min(100, rfMatchPct));
-        this.rfThresholdPct = Math.max(40, Math.min(98, rfThresholdPct));
+        this.rfThresholdPct = Math.max(35, Math.min(98, rfThresholdPct));
         this.bleMatched = bleMatched;
         this.bleTotal = bleTotal;
         this.wifiMatched = wifiMatched;
         this.wifiTotal = wifiTotal;
+        invalidate();
+    }
+
+    /** Instant UI preview when dragging the RF threshold slider in Settings. */
+    public void setThresholdPreview(int pct) {
+        this.rfThresholdPct = Math.max(35, Math.min(98, pct));
         invalidate();
     }
 
@@ -230,7 +236,7 @@ public final class ImuRadarView extends View {
             canvas.drawText(radText, cx, cy + 28f * d, subLblPaint);
             textPaint.setColor(armed ? COL_AMBER : COL_GREEN_LIGHT);
             canvas.drawText(
-                armed ? ("ВЗВЕДЁН • Порог " + rfThresholdPct + "%") : "У ДВЕРИ • Отойдите",
+                armed ? ("ВЗВЕДЁН • Порог " + rfThresholdPct + "%") : ("У ДВЕРИ • Порог " + rfThresholdPct + "%"),
                 cx, cy + rMax - 8f * d, textPaint
             );
         }

@@ -51,9 +51,11 @@ import java.util.List;
 import java.util.Locale;
 
 public final class SettingsActivity extends Activity {
-    public static final String APP_VERSION = "2.5.0";
+    public static final String APP_VERSION = "2.5.1";
     public static final String GITHUB_REPO = "Ilysha44/domru-intercom-pro";
     public static final String EXTRA_ADD_ACCOUNT = "add_account";
+    private static final int RF_THRESH_MIN = 35;
+    private static final int RF_THRESH_MAX = 95;
 
     private static final int REQ_LOC_PERM = 77;
     private static final int REQ_BG_LOC_PERM = 78;
@@ -138,6 +140,10 @@ public final class SettingsActivity extends Activity {
 
     // Tab 3: Sensors / RF Entrance Tracker
     private TextView proxLiveStatusLbl, proxCoordsLbl, proxHealthLbl, proxDiagLogLbl;
+    private TextView rfThreshBadgeLbl, rfThreshHintLbl;
+    private SeekBar rfThreshSeek;
+    private Button rfPreFarBtn, rfPreOptBtn, rfPreCloseBtn;
+    private int pendingRfThreshPct = 70;
     private ImuRadarView imuRadarView;
     private Switch swProxEnabled;
     private Spinner proxModeSpinner, proxRadiusSpinner, proxAwaySpinner, proxStepSpinner, proxSensSpinner, proxWifiSpeedSpinner;
@@ -344,6 +350,7 @@ public final class SettingsActivity extends Activity {
         theme = UiKit.theme(this);
         pendingLightStream = Prefs.isLightStream(this);
         pendingCourierMin = Prefs.getCourierMinutes(this);
+        pendingRfThreshPct = Prefs.getProxRfThresholdPct(this);
 
         if (savedInstanceState == null && getIntent() != null && getIntent().getBooleanExtra(EXTRA_ADD_ACCOUNT, false)) {
             getIntent().removeExtra(EXTRA_ADD_ACCOUNT);
@@ -1065,7 +1072,7 @@ public final class SettingsActivity extends Activity {
     // =========================================================================
     private void buildSensorsTab(LinearLayout body) {
         LinearLayout card = makeCard(body, 3, "🧪 Умное автооткрытие: RF-отпечаток (BLE + Wi-Fi) и датчики",
-            "эксперимент датчики ble bluetooth wifi wi-fi отпечаток rf imu pdr позиция якорь координаты шаги компас барометр этаж gps приближение автооткрытие радар");
+            "эксперимент датчики ble bluetooth wifi wi-fi отпечаток rf imu pdr позиция якорь координаты шаги компас барометр этаж gps приближение автооткрытие радар порог процент ползунок чувствительность сработка");
 
         TextView discBanner = new TextView(this);
         discBanner.setText("⚠ Экспериментальная функция: возможно самопроизвольное открытие двери. RF-режим (BLE + Wi-Fi + GPS + шаги + барометр) работает даже в кармане без привязки к повороту телефона.");
@@ -1165,8 +1172,94 @@ public final class SettingsActivity extends Activity {
         proxModeSpinner.setSelection(modeIdx);
         bindAutoSaveSpinner(proxModeSpinner);
         LinearLayout.LayoutParams mLp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(42));
-        mLp.bottomMargin = dp(8);
+        mLp.bottomMargin = dp(10);
         card.addView(proxModeSpinner, mLp);
+
+        // --- FINE-GRAINED RF THRESHOLD SLIDER (35% .. 95%, step 1%) ---
+        LinearLayout rfBox = new LinearLayout(this);
+        rfBox.setOrientation(LinearLayout.VERTICAL);
+        rfBox.setBackground(UiKit.boxHex(this, theme.inputBg, theme.border, 12));
+        rfBox.setPadding(dp(12), dp(10), dp(12), dp(10));
+
+        LinearLayout rfHdr = new LinearLayout(this);
+        rfHdr.setOrientation(LinearLayout.HORIZONTAL);
+        rfHdr.setGravity(Gravity.CENTER_VERTICAL);
+        TextView rfTitle = new TextView(this);
+        rfTitle.setText("Порог сработки открытия (RF)");
+        rfTitle.setTextColor(Color.parseColor(theme.text));
+        rfTitle.setTextSize(sp(12.5f));
+        rfTitle.setTypeface(null, Typeface.BOLD);
+        rfHdr.addView(rfTitle, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        rfThreshBadgeLbl = new TextView(this);
+        rfThreshBadgeLbl.setTextColor(Color.parseColor(theme.isLight ? "#b45309" : "#fcd34d"));
+        rfThreshBadgeLbl.setTextSize(sp(12.5f));
+        rfThreshBadgeLbl.setTypeface(null, Typeface.BOLD);
+        rfThreshBadgeLbl.setBackground(UiKit.boxHex(this, theme.isLight ? "#fef3c7" : "#2c200b", "#f59e0b", 8));
+        rfThreshBadgeLbl.setPadding(dp(10), dp(3), dp(10), dp(3));
+        rfHdr.addView(rfThreshBadgeLbl);
+        rfBox.addView(rfHdr);
+
+        rfThreshSeek = new SeekBar(this);
+        rfThreshSeek.setMax(RF_THRESH_MAX - RF_THRESH_MIN);
+        rfThreshSeek.setProgress(Math.max(0, Math.min(RF_THRESH_MAX - RF_THRESH_MIN, pendingRfThreshPct - RF_THRESH_MIN)));
+        if (rfThreshSeek.getProgressDrawable() != null) {
+            rfThreshSeek.getProgressDrawable().setColorFilter(Color.parseColor("#f59e0b"), PorterDuff.Mode.SRC_IN);
+        }
+        if (rfThreshSeek.getThumb() != null) {
+            rfThreshSeek.getThumb().setColorFilter(Color.parseColor("#fcd34d"), PorterDuff.Mode.SRC_IN);
+        }
+        LinearLayout.LayoutParams rSkLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        rSkLp.topMargin = dp(8);
+        rSkLp.bottomMargin = dp(2);
+        rfBox.addView(rfThreshSeek, rSkLp);
+
+        LinearLayout rfBounds = new LinearLayout(this);
+        rfBounds.setOrientation(LinearLayout.HORIZONTAL);
+        TextView rBL = new TextView(this); rBL.setText("35% (дальше)"); rBL.setTextColor(Color.parseColor(theme.textSub)); rBL.setTextSize(sp(10f));
+        TextView rBM = new TextView(this); rBM.setText("70% (оптим.)"); rBM.setTextColor(Color.parseColor(theme.textSub)); rBM.setTextSize(sp(10f)); rBM.setGravity(Gravity.CENTER);
+        TextView rBR = new TextView(this); rBR.setText("95% (вплотную)"); rBR.setTextColor(Color.parseColor(theme.textSub)); rBR.setTextSize(sp(10f)); rBR.setGravity(Gravity.END);
+        rfBounds.addView(rBL, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        rfBounds.addView(rBM, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        rfBounds.addView(rBR, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        rfBox.addView(rfBounds);
+
+        rfThreshHintLbl = new TextView(this);
+        rfThreshHintLbl.setTextColor(Color.parseColor(theme.textSub));
+        rfThreshHintLbl.setTextSize(sp(10.5f));
+        rfThreshHintLbl.setPadding(0, dp(5), 0, dp(8));
+        rfBox.addView(rfThreshHintLbl);
+
+        LinearLayout rfPreRow = new LinearLayout(this);
+        rfPreRow.setOrientation(LinearLayout.HORIZONTAL);
+        rfPreFarBtn = chipBtn("Раньше 55%");
+        rfPreOptBtn = chipBtn("Оптим. 70%");
+        rfPreCloseBtn = chipBtn("Вплотную 82%");
+        rfPreFarBtn.setOnClickListener(v -> setRfThresholdSlider(55));
+        rfPreOptBtn.setOnClickListener(v -> setRfThresholdSlider(70));
+        rfPreCloseBtn.setOnClickListener(v -> setRfThresholdSlider(82));
+        rfPreRow.addView(rfPreFarBtn, chipLp(true));
+        rfPreRow.addView(rfPreOptBtn, chipLp(true));
+        rfPreRow.addView(rfPreCloseBtn, chipLp(false));
+        rfBox.addView(rfPreRow);
+
+        rfThreshSeek.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar sb, int progress, boolean fromUser) {
+                pendingRfThreshPct = RF_THRESH_MIN + progress;
+                refreshRfThreshUi();
+                if (fromUser) scheduleAutoSave();
+            }
+            @Override public void onStartTrackingTouch(SeekBar sb) {}
+            @Override public void onStopTrackingTouch(SeekBar sb) {}
+        });
+        refreshRfThreshUi();
+
+        LinearLayout.LayoutParams rfBoxLp = new LinearLayout.LayoutParams(
+            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        rfBoxLp.bottomMargin = dp(10);
+        card.addView(rfBox, rfBoxLp);
 
         hintLabel(card, "Частота обработки Wi-Fi:");
         proxWifiSpeedSpinner = new Spinner(this);
@@ -1249,10 +1342,10 @@ public final class SettingsActivity extends Activity {
 
         LinearLayout colSens = new LinearLayout(this);
         colSens.setOrientation(LinearLayout.VERTICAL);
-        hintLabel(colSens, "Порог RF / жест:");
+        hintLabel(colSens, "Чувств. жеста (поворот):");
         proxSensSpinner = new Spinner(this);
         proxSensSpinner.setBackground(UiKit.boxHex(this, "#161c2a", "#253047", 10));
-        String[] sensOpts = {"Строгий (78%)", "Оптим. (66%)", "Чувств. (54%)"};
+        String[] sensOpts = {"Строгий", "Оптим.", "Мягкий"};
         proxSensSpinner.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, sensOpts));
         proxSensSpinner.setSelection(Math.max(0, Math.min(2, Prefs.getProxGyroSensitivity(this))));
         bindAutoSaveSpinner(proxSensSpinner);
@@ -1546,6 +1639,7 @@ public final class SettingsActivity extends Activity {
             this, proxOn, RADIUS_OPTS[rIdx], AWAY_OPTS[aIdx], STEP_OPTS[sIdx],
             proxMode, proxSensSpinner.getSelectedItemPosition()
         );
+        Prefs.setProxRfThresholdPct(this, pendingRfThreshPct);
         if (proxWifiSpeedSpinner != null) {
             Prefs.setProxWifiSpeed(this, proxWifiSpeedSpinner.getSelectedItemPosition());
         }
@@ -1569,6 +1663,36 @@ public final class SettingsActivity extends Activity {
     @Override
     public void onBackPressed() {
         closeSafely();
+    }
+
+    private void setRfThresholdSlider(int pct) {
+        pendingRfThreshPct = Math.max(RF_THRESH_MIN, Math.min(RF_THRESH_MAX, pct));
+        if (rfThreshSeek != null) {
+            rfThreshSeek.setProgress(pendingRfThreshPct - RF_THRESH_MIN);
+        }
+        refreshRfThreshUi();
+        scheduleAutoSave();
+    }
+
+    private void refreshRfThreshUi() {
+        if (rfThreshBadgeLbl != null) {
+            rfThreshBadgeLbl.setText(pendingRfThreshPct + "%");
+        }
+        if (rfThreshHintLbl != null) {
+            if (pendingRfThreshPct <= 55) {
+                rfThreshHintLbl.setText("Ранняя сработка — открывает заранее, но во дворе возможны срабатывания издалека");
+            } else if (pendingRfThreshPct <= 74) {
+                rfThreshHintLbl.setText("Оптимально — баланс между быстрым открытием у двери и защитой от сработок с 30–50 м");
+            } else {
+                rfThreshHintLbl.setText("Вплотную к двери — сработает только рядом с подъездом (минимум ложных открытий)");
+            }
+        }
+        if (rfPreFarBtn != null) UiKit.styleChip(this, rfPreFarBtn, pendingRfThreshPct == 55);
+        if (rfPreOptBtn != null) UiKit.styleChip(this, rfPreOptBtn, pendingRfThreshPct == 70);
+        if (rfPreCloseBtn != null) UiKit.styleChip(this, rfPreCloseBtn, pendingRfThreshPct == 82);
+        if (imuRadarView != null) {
+            imuRadarView.setThresholdPreview(pendingRfThreshPct);
+        }
     }
 
     private void anchorPhonePositionHere() {
@@ -1750,9 +1874,10 @@ public final class SettingsActivity extends Activity {
         if (imuRadarView != null) {
             int rIdx = Math.max(0, Math.min(RADIUS_OPTS.length - 1, proxRadiusSpinner.getSelectedItemPosition()));
             int aIdx = Math.max(0, Math.min(AWAY_OPTS.length - 1, proxAwaySpinner.getSelectedItemPosition()));
+            int shownThresh = hasUnsaved ? pendingRfThreshPct : rfThresh;
             imuRadarView.updateStateFull(
                 x, y, heading, RADIUS_OPTS[rIdx], AWAY_OPTS[aIdx], inZone, armed, anchored,
-                rfMode, calibrating, rfPct, rfThresh, bleM, bleT, wifiM, wifiT
+                rfMode, calibrating, rfPct, shownThresh, bleM, bleT, wifiM, wifiT
             );
         }
         if (proxDiagLogLbl != null) {

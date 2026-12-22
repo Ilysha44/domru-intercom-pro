@@ -399,10 +399,7 @@ public final class ProximityGyroController implements LocationListener, SensorEv
     }
 
     private int getRfThresholdPct() {
-        int sens = Prefs.getProxGyroSensitivity(ctx);
-        if (sens == 0) return 78;
-        if (sens == 2) return 54;
-        return 66;
+        return Prefs.getProxRfThresholdPct(ctx);
     }
 
     // ------------------------------------------------------------------ BATTERY-SAFE WAKE ENGINE
@@ -780,20 +777,32 @@ public final class ProximityGyroController implements LocationListener, SensorEv
             }
 
             Map<String, Float> newWifi = new HashMap<>();
-            List<Map.Entry<String, Float>> rankedWifi = new ArrayList<>();
+            List<Map.Entry<String, Float>> strongWifi = new ArrayList<>();
+            List<Map.Entry<String, Float>> fallbackWifi = new ArrayList<>();
             for (Map.Entry<String, List<Integer>> e : calibWifi.entrySet()) {
                 List<Integer> vals = e.getValue();
                 if (vals.isEmpty()) continue;
                 float sum = 0f;
                 for (int v : vals) sum += v;
                 float avg = sum / vals.size();
-                if (avg >= -90f) {
-                    rankedWifi.add(new java.util.AbstractMap.SimpleEntry<>(e.getKey(), avg));
+                // Prefer nearby routers (>= -84 dBm) so distant courtyard networks don't trigger from 50m away
+                if (avg >= -84f) {
+                    strongWifi.add(new java.util.AbstractMap.SimpleEntry<>(e.getKey(), avg));
+                } else if (avg >= -90f) {
+                    fallbackWifi.add(new java.util.AbstractMap.SimpleEntry<>(e.getKey(), avg));
                 }
             }
-            Collections.sort(rankedWifi, (a, b) -> Float.compare(b.getValue(), a.getValue()));
-            for (int i = 0; i < Math.min(22, rankedWifi.size()); i++) {
-                newWifi.put(rankedWifi.get(i).getKey(), rankedWifi.get(i).getValue());
+            Collections.sort(strongWifi, (a, b) -> Float.compare(b.getValue(), a.getValue()));
+            Collections.sort(fallbackWifi, (a, b) -> Float.compare(b.getValue(), a.getValue()));
+            List<Map.Entry<String, Float>> chosenWifi = new ArrayList<>(strongWifi);
+            if (chosenWifi.size() < 6) {
+                for (Map.Entry<String, Float> e : fallbackWifi) {
+                    chosenWifi.add(e);
+                    if (chosenWifi.size() >= 8) break;
+                }
+            }
+            for (int i = 0; i < Math.min(14, chosenWifi.size()); i++) {
+                newWifi.put(chosenWifi.get(i).getKey(), chosenWifi.get(i).getValue());
             }
 
             anchorBle.clear();
@@ -1328,50 +1337,67 @@ public final class ProximityGyroController implements LocationListener, SensorEv
 
         long wifiExpiryMs = (!wifiThrottled && wifiAgeSec >= 0 && wifiAgeSec <= 12) ? 20_000L : 65_000L;
 
-        // 1. Weighted Asymmetric Gaussian Wi-Fi similarity
+        // 1. Power-Law Weighted Two-Sided Gaussian Wi-Fi similarity:
+        //    - Close entrance routers (-55..-72 dBm) dominate over distant courtyard networks (-84 dBm).
+        //    - Penalizes BOTH too-weak signals (far away) AND way-too-strong signals (+12 dB courtyard LOS to upper floors).
         double wifiNum = 0.0, wifiDen = 0.0;
         int wMatch = 0;
         int strongWifiClose = 0;
         for (Map.Entry<String, Float> ref : anchorWifi.entrySet()) {
             float refRssi = ref.getValue();
-            double w = clamp((refRssi + 96.0) / 42.0, 0.20, 1.0);
+            double baseW = clamp((refRssi + 92.0) / 36.0, 0.14, 1.0);
+            double w = baseW * baseW; // quadratic emphasis on closest entrance APs
             wifiDen += w;
             RssiSample cur = liveWifi.get(ref.getKey());
             if (cur != null && (nowEl - cur.lastSeenElapsedMs) <= wifiExpiryMs) {
                 wMatch++;
                 float diff = cur.emaRssi - refRssi;
                 double sim;
-                if (diff >= -5.0f) {
+                if (diff >= -6.0f && diff <= 6.0f) {
+                    // Pocket / hand attenuation tolerance plateau
                     sim = 1.0;
-                    if (refRssi >= -80f) strongWifiClose++;
+                    if (refRssi >= -78f) strongWifiClose++;
+                } else if (diff < -6.0f) {
+                    // Farther away: sharp decay (sigma = 7.5 dB) prevents 30-50m false opens
+                    double d = diff + 6.0;
+                    sim = Math.exp(-(d * d) / (2.0 * 7.5 * 7.5));
                 } else {
-                    double d = diff + 5.0;
-                    sim = Math.exp(-(d * d) / (2.0 * 11.5 * 11.5));
+                    // Much stronger than at porch (open courtyard LOS to upper floors): upper penalty
+                    double d = diff - 6.0;
+                    sim = Math.exp(-(d * d) / (2.0 * 9.0 * 9.0));
                 }
                 wifiNum += w * sim;
             }
         }
         double wifiScore = (wifiDen > 0.0) ? (wifiNum / wifiDen) : 0.0;
+        // Single stray router out of 3+ anchor APs cannot trigger an unlock from 50m away
+        if (anchorWifi.size() >= 3 && wMatch == 1) {
+            wifiScore = Math.min(wifiScore, 0.45);
+        }
 
-        // 2. Weighted Asymmetric Gaussian Static BLE similarity
+        // 2. Power-Law Weighted Two-Sided Gaussian Static BLE similarity
         double bleNum = 0.0, bleDen = 0.0;
         int bMatch = 0;
         int strongBleClose = 0;
         for (Map.Entry<String, Float> ref : anchorBle.entrySet()) {
             float refRssi = ref.getValue();
-            double w = clamp((refRssi + 96.0) / 42.0, 0.25, 1.0);
+            double baseW = clamp((refRssi + 92.0) / 36.0, 0.20, 1.0);
+            double w = baseW * baseW;
             bleDen += w;
             RssiSample cur = liveBle.get(ref.getKey());
             if (cur != null && (nowEl - cur.lastSeenElapsedMs) <= 10_000L) {
                 bMatch++;
                 float diff = cur.emaRssi - refRssi;
                 double sim;
-                if (diff >= -6.0f) {
+                if (diff >= -7.0f && diff <= 7.0f) {
                     sim = 1.0;
-                    if (refRssi >= -82f) strongBleClose++;
+                    if (refRssi >= -80f) strongBleClose++;
+                } else if (diff < -7.0f) {
+                    double d = diff + 7.0;
+                    sim = Math.exp(-(d * d) / (2.0 * 8.0 * 8.0));
                 } else {
-                    double d = diff + 6.0;
-                    sim = Math.exp(-(d * d) / (2.0 * 12.0 * 12.0));
+                    double d = diff - 7.0;
+                    sim = Math.exp(-(d * d) / (2.0 * 9.5 * 9.5));
                 }
                 bleNum += w * sim;
             }
@@ -1402,12 +1428,14 @@ public final class ProximityGyroController implements LocationListener, SensorEv
         }
         homeMatchPct = Math.max(0, Math.min(100, (int) Math.round(homeScore * 100.0)));
 
-        // 4. Adaptive Fusion
+        // 4. Adaptive Fusion (require Wi-Fi corroboration when Wi-Fi anchor exists so 1 stray BLE packet can't fire at 50m)
         double fused;
         if (!anchorWifi.isEmpty() && !anchorBle.isEmpty()) {
-            if (bMatch > 0) {
-                fused = Math.max(wifiScore, 0.55 * bleScore + 0.45 * wifiScore);
-                if (strongBleClose >= 1 && bleScore >= 0.85) fused = Math.max(fused, bleScore);
+            if (bMatch >= 1 && (wifiScore >= 0.35 || bMatch >= 2)) {
+                fused = Math.max(wifiScore, 0.45 * bleScore + 0.55 * wifiScore);
+                if (strongBleClose >= 1 && bleScore >= 0.85 && wifiScore >= 0.30) {
+                    fused = Math.max(fused, 0.70 * bleScore + 0.30 * wifiScore);
+                }
             } else {
                 fused = wifiScore;
             }
@@ -1484,13 +1512,13 @@ public final class ProximityGyroController implements LocationListener, SensorEv
             }
         }
 
-        // 6. Trigger condition
+        // 6. Trigger condition with 2-hit borderline stability (instant if clearly >= thresh+10%, confirmed if borderline)
         boolean matchedNow;
         if (mode == Prefs.PROX_MODE_WIFI_SIMPLE) {
             matchedNow = !blockedByHome && (
-                strongWifiClose >= 2
-                || strongBleClose >= 1
-                || rfMatchPct >= Math.max(45, thresh - 10)
+                rfMatchPct >= thresh
+                || (strongWifiClose >= 2 && rfMatchPct >= Math.max(40, thresh - 8))
+                || (strongBleClose >= 1 && (anchorWifi.isEmpty() || wifiScore >= 0.35))
             );
         } else {
             matchedNow = !blockedByHome && rfMatchPct >= thresh;
@@ -1504,7 +1532,7 @@ public final class ProximityGyroController implements LocationListener, SensorEv
             inZone = false;
         }
 
-        int neededStreak = (strongBleClose >= 1 || rfMatchPct >= thresh || forceTestArm) ? 1 : 2;
+        int neededStreak = (forceTestArm || rfMatchPct >= Math.min(98, thresh + 10)) ? 1 : 2;
         if (armedForReturn
             && highMatchStreak >= neededStreak
             && (nowWall - lastTriggerMs >= 40_000L)) {

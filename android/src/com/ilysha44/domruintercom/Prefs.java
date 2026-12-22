@@ -330,6 +330,18 @@ public final class Prefs {
     public static float getProxStepMeters(Context ctx) { return sp(ctx).getFloat("prox_step_m", 0.72f); }
     public static int getProxMode(Context ctx) { return sp(ctx).getInt("prox_mode", PROX_MODE_RF_FUSION); }
     public static int getProxGyroSensitivity(Context ctx) { return sp(ctx).getInt("prox_gyro_sens", 1); }
+    /** Fine-grained RF unlock match threshold (35% .. 95%). Migrates seamlessly from legacy 3-preset setting. */
+    public static int getProxRfThresholdPct(Context ctx) {
+        int saved = sp(ctx).getInt("prox_rf_thresh_pct", -1);
+        if (saved >= 35 && saved <= 95) return saved;
+        int legacy = getProxGyroSensitivity(ctx);
+        if (legacy == 0) return 78;
+        if (legacy == 2) return 56;
+        return 70;
+    }
+    public static void setProxRfThresholdPct(Context ctx, int pct) {
+        sp(ctx).edit().putInt("prox_rf_thresh_pct", Math.max(35, Math.min(95, pct))).apply();
+    }
     /** 0 = Turbo (fast), 1 = Fast (balanced default), 2 = Eco */
     public static int getProxWifiSpeed(Context ctx) { return sp(ctx).getInt("prox_wifi_speed", 1); }
     public static void setProxWifiSpeed(Context ctx, int speed) {

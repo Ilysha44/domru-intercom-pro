@@ -8,7 +8,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import requests
 
-APP_VERSION = "2.5.0"
+APP_VERSION = "2.5.1"
 FEEDBACK_SURVEY_VERSION = "2.5.0"
 FEEDBACK_FORM_ID = "1FAIpQLScpk2gDqFawWUOqAZxBvJwiOWyQ8rOsJQoMboxRF_7Urbn9FA"
 FEEDBACK_FORM_ACTION_URL = f"https://docs.google.com/forms/d/e/{FEEDBACK_FORM_ID}/formResponse"
