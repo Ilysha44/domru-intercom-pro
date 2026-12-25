@@ -61,7 +61,13 @@ public final class SipForegroundService extends Service {
     private long lastNotifProxUpdateMs = 0L;
     private String lastNotifSummary = "";
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
-    private final Runnable autoStopRingRunnable = () -> stopAllRingingNow(this);
+    private final Runnable autoStopRingRunnable = () -> {
+        isRinging = false;
+        stopLocalAlert(false);
+        Intent ended = new Intent(ACTION_RING_ENDED);
+        ended.setPackage(getPackageName());
+        sendBroadcast(ended);
+    };
     private final Runnable retrySipRunnable = () -> {
         if (!destroyed && sipClient == null && !sipProvisioning && Prefs.isConfigured(this)) {
             connectSipAsync();
@@ -183,12 +189,12 @@ public final class SipForegroundService extends Service {
         return ProximityGyroController.getDiagLogText();
     }
 
-    /** Instant 0ms kill-switch for vibration, ringtone, call notification, and SIP INVITE! */
+    /** Instant 0ms kill-switch for vibration, ringtone, call notification, and apartment wall handset (SIP 200 OK + BYE)! */
     public static void stopAllRingingNow(Context ctx) {
         isRinging = false;
         SipForegroundService svc = instance;
         if (svc != null) {
-            svc.stopLocalAlertAndDecline();
+            svc.stopLocalAlert(true);
         } else {
             try {
                 Vibrator v = (Vibrator) ctx.getSystemService(Context.VIBRATOR_SERVICE);
@@ -415,7 +421,11 @@ public final class SipForegroundService extends Service {
                     @Override
                     public void onRingEnd(String callId) {
                         if (destroyed || gen != sipGen.get()) return;
-                        stopAllRingingNow(SipForegroundService.this);
+                        isRinging = false;
+                        stopLocalAlert(false);
+                        Intent ended = new Intent(ACTION_RING_ENDED);
+                        ended.setPackage(getPackageName());
+                        sendBroadcast(ended);
                     }
 
                     @Override
@@ -439,8 +449,8 @@ public final class SipForegroundService extends Service {
         if (courierUntil > System.currentTimeMillis()) {
             Prefs.setCourierUntil(this, 0L);
             DomruSipClient c = sipClient;
-            if (c != null) c.declineActiveCall();
-            new Thread(() -> DomruApi.openDoor(this), "CourierOpen").start();
+            if (c != null) c.answerAndHangupActiveCall();
+            new Thread(() -> DomruApi.openDoorFast(this), "CourierOpen").start();
             return;
         }
 
@@ -512,10 +522,13 @@ public final class SipForegroundService extends Service {
         });
     }
 
-    private void stopLocalAlertAndDecline() {
+    private void stopLocalAlert(boolean answerAndHangup) {
         mainHandler.removeCallbacks(autoStopRingRunnable);
         DomruSipClient c = sipClient;
-        if (c != null) c.declineActiveCall();
+        if (c != null) {
+            if (answerAndHangup) c.answerAndHangupActiveCall();
+            else c.declineActiveCall();
+        }
         try {
             if (vibrator != null) vibrator.cancel();
         } catch (Exception ignored) {}
@@ -537,6 +550,12 @@ public final class SipForegroundService extends Service {
                 if (callWakeLock != null && callWakeLock.isHeld()) callWakeLock.release();
             } catch (Exception ignored) {}
         });
+        // Belt-and-suspenders second vibrator cancel in case an OS waveform frame was mid-queue
+        mainHandler.postDelayed(() -> {
+            if (!isRinging) {
+                try { if (vibrator != null) vibrator.cancel(); } catch (Exception ignored) {}
+            }
+        }, 150L);
     }
 
     private void showIncomingCallNotification() {
@@ -668,7 +687,7 @@ public final class SipForegroundService extends Service {
         destroyed = true;
         sipGen.incrementAndGet();
         mainHandler.removeCallbacksAndMessages(null);
-        stopLocalAlertAndDecline();
+        stopLocalAlert(false);
         if (proxController != null) proxController.stop();
         synchronized (sipLock) {
             if (sipClient != null) {

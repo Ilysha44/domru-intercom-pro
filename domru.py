@@ -2215,7 +2215,7 @@ class IntercomProApp:
 
     def _on_sip_ring_end(self, acc_id: str, _call_id: str) -> None:
         if self.ringing_account_id == acc_id:
-            self._hide_call_banner()
+            self._hide_call_banner(hangup=False)
         for tile in self.extra_tiles:
             if tile.acc_id == acc_id:
                 tile.set_ringing(False)
@@ -2335,18 +2335,19 @@ class IntercomProApp:
         target_id = self.ringing_account_id or str(self.active_account.get("id") or "")
         sip = self.sip_listeners.get(target_id)
         if sip:
-            sip.decline_active_call()
-        self._hide_call_banner()
+            sip.answer_and_hangup_active_call()
+        self._hide_call_banner(hangup=False)
         if target_id == str(self.active_account.get("id")):
             self._execute_open_door()
         else:
             self.open_door_for_account(target_id)
 
-    def _hide_call_banner(self) -> None:
-        if self.ringing_account_id:
+    def _hide_call_banner(self, hangup: bool = True) -> None:
+        if hangup and self.ringing_account_id:
             sip = self.sip_listeners.get(self.ringing_account_id)
             if sip:
-                sip.decline_active_call()
+                sip.answer_and_hangup_active_call()
+        self.ringing_account_id = None
         if self.call_banner.winfo_ismapped():
             self.call_banner.pack_forget()
 
@@ -2865,6 +2866,11 @@ class IntercomProApp:
 
     # ------------------------------------------------------------------ CONTROLS & DOOR
     def open_door_for_account(self, acc_id: str) -> None:
+        sip = self.sip_listeners.get(acc_id)
+        if sip:
+            sip.answer_and_hangup_active_call()
+        if self.ringing_account_id == acc_id:
+            self._hide_call_banner(hangup=False)
         api = self.account_apis.get(acc_id)
         if not api:
             return
@@ -2910,7 +2916,11 @@ class IntercomProApp:
 
     def _execute_open_door(self) -> None:
         self.door_busy = True
-        self._hide_call_banner()
+        active_id = str(self.active_account.get("id") or "")
+        sip = self.sip_listeners.get(active_id)
+        if sip:
+            sip.answer_and_hangup_active_call()
+        self._hide_call_banner(hangup=True)
         api = self.api
         label = str(self.active_account.get("label") or self.device_info.name)
         self.door_btn.configure(

@@ -22,11 +22,12 @@ def _md5(s: str) -> str:
     return hashlib.md5(s.encode("utf-8")).hexdigest()
 
 
-def _parse_headers(raw_msg: str) -> Tuple[str, Dict[str, str], list]:
+def _parse_headers(raw_msg: str) -> Tuple[str, Dict[str, str], list, list]:
     lines = raw_msg.split("\r\n")
     first = lines[0] if lines else ""
     headers: Dict[str, str] = {}
     vias = []
+    record_routes = []
     for line in lines[1:]:
         if not line:
             break
@@ -36,9 +37,21 @@ def _parse_headers(raw_msg: str) -> Tuple[str, Dict[str, str], list]:
             vv = v.strip()
             if kl in ("via", "v"):
                 vias.append(vv)
+            elif kl == "record-route":
+                record_routes.append(vv)
             elif kl not in headers:
                 headers[kl] = vv
-    return first, headers, vias
+    return first, headers, vias, record_routes
+
+
+def _extract_sip_uri(hdr: str) -> str:
+    if not hdr:
+        return ""
+    m = re.search(r"<(sips?:[^>]+)>", hdr, re.I)
+    if m:
+        return m.group(1).strip()
+    m = re.search(r"(sips?:[^\s;>]+)", hdr, re.I)
+    return m.group(1).strip() if m else ""
 
 
 class DomruSipListener:
@@ -91,7 +104,9 @@ class DomruSipListener:
         self._backoff = 1.5
 
         self._active_invite: Optional[Dict[str, object]] = None
+        self._pending_bye: Dict[str, Dict[str, object]] = {}
         self._declined_call_ids: Dict[str, float] = {}
+        self._suppress_until: float = 0.0
 
     @property
     def is_registered(self) -> bool:
@@ -115,8 +130,138 @@ class DomruSipListener:
         self._force_reconnect = True
         self._close_socket()
 
+    def _build_inactive_sdp(self, offer_sdp: str) -> bytes:
+        """Build an RFC 3264 compliant a=inactive SDP answer matching every m= line in the offer."""
+        cip = self._contact_ip if self._contact_ip and self._contact_ip != "0.0.0.0" else self._local_ip
+        out = [
+            "v=0",
+            f"o=domru 1000 1000 IN IP4 {cip}",
+            "s=domru",
+            f"c=IN IP4 {cip}",
+            "t=0 0",
+        ]
+        rtpmaps: Dict[str, str] = {}
+        m_lines = []
+        for raw_line in (offer_sdp or "").splitlines():
+            ln = raw_line.strip()
+            if ln.startswith("a=rtpmap:"):
+                rest = ln[len("a=rtpmap:"):].strip()
+                if " " in rest:
+                    pt, desc = rest.split(" ", 1)
+                    rtpmaps[pt.strip()] = desc.strip()
+            elif ln.startswith("m="):
+                m_lines.append(ln[2:].strip())
+
+        audio_answered = False
+        if m_lines:
+            for ml in m_lines:
+                parts = ml.split()
+                if len(parts) < 4:
+                    continue
+                media, _port, proto = parts[0].lower(), parts[1], parts[2]
+                fmts = parts[3:]
+                if media == "audio" and not audio_answered:
+                    audio_answered = True
+                    chosen = "8" if "8" in fmts else ("0" if "0" in fmts else fmts[0])
+                    out.append(f"m=audio 40000 {proto} {chosen}")
+                    if chosen == "8":
+                        out.append("a=rtpmap:8 PCMA/8000")
+                    elif chosen == "0":
+                        out.append("a=rtpmap:0 PCMU/8000")
+                    elif chosen in rtpmaps:
+                        out.append(f"a=rtpmap:{chosen} {rtpmaps[chosen]}")
+                    out.append("a=inactive")
+                else:
+                    # Reject video / extra media lines cleanly with port 0 per RFC 3264
+                    out.append(f"m={media} 0 {proto} {fmts[0]}")
+        if not audio_answered:
+            out.extend([
+                "m=audio 40000 RTP/AVP 8 0",
+                "a=rtpmap:8 PCMA/8000",
+                "a=rtpmap:0 PCMU/8000",
+                "a=inactive",
+            ])
+        return ("\r\n".join(out) + "\r\n").encode("utf-8")
+
+    def _build_bye(self, inv: Dict[str, object]) -> bytes:
+        branch = "z9hG4bK" + _rand_str(12)
+        target_uri = str(inv.get("remote_contact") or _extract_sip_uri(str(inv.get("from") or "")) or f"sip:{self.realm}")
+        lines = [
+            f"BYE {target_uri} SIP/2.0",
+            f"Via: SIP/2.0/TCP {self._local_ip}:{self._local_port};rport;branch={branch}",
+            "Max-Forwards: 70",
+        ]
+        for rr in (inv.get("record_routes") or []):
+            lines.append(f"Route: {rr}")
+        lines.extend([
+            f"From: {inv['to_tagged']}",
+            f"To: {inv['from']}",
+            f"Call-ID: {inv['call_id']}",
+            "CSeq: 1 BYE",
+            f"User-Agent: DomruIntercomPro/{_APP_VERSION}",
+            "Content-Length: 0",
+        ])
+        return ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8")
+
+    def _send_bye_if_pending(self, call_id: str) -> None:
+        with self._invite_lock:
+            inv = self._pending_bye.pop(call_id, None)
+        if not inv:
+            return
+        try:
+            self._send(self._build_bye(inv))
+        except Exception:
+            pass
+
+    def answer_and_hangup_active_call(self) -> None:
+        """
+        Answer with 200 OK (a=inactive SDP) and immediately send BYE after ACK (~150-450ms).
+        Forces Dom.ru SIP PBX to CANCEL all parallel forks — stopping the apartment wall handset
+        and all other devices immediately!
+        """
+        with self._invite_lock:
+            inv = self._active_invite
+            self._active_invite = None
+            self._suppress_until = time.monotonic() + 4.5
+            if inv and inv.get("call_id"):
+                cid = str(inv["call_id"])
+                self._declined_call_ids[cid] = time.monotonic()
+                ack_ev = threading.Event()
+                inv["ack_ev"] = ack_ev
+                self._pending_bye[cid] = inv
+        if not inv:
+            return
+
+        def _worker() -> None:
+            cid = str(inv["call_id"])
+            try:
+                sdp = self._build_inactive_sdp(str(inv.get("sdp") or ""))
+                resp = self._build_response(
+                    "200 OK",
+                    inv["vias"],
+                    inv["from"],
+                    inv["to_tagged"],
+                    cid,
+                    inv["cseq"],
+                    contact=True,
+                    record_routes=inv.get("record_routes") or [],
+                    body=sdp,
+                    content_type="application/sdp",
+                )
+                self._send(resp)
+            except Exception:
+                self._pending_bye.pop(cid, None)
+                return
+            ack_ev = inv.get("ack_ev")
+            if isinstance(ack_ev, threading.Event):
+                ack_ev.wait(timeout=0.45)
+            time.sleep(0.12)
+            self._send_bye_if_pending(cid)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def decline_active_call(self) -> None:
-        """Immediately terminate ringing SIP INVITE on a background thread (never blocks Tk UI)."""
+        """Globally decline ringing SIP INVITE with 603 Decline on a background thread."""
         with self._invite_lock:
             inv = self._active_invite
             self._active_invite = None
@@ -125,10 +270,10 @@ class DomruSipListener:
         if not inv:
             return
 
-        def _send_busy() -> None:
+        def _send_decline() -> None:
             try:
                 resp = self._build_response(
-                    "486 Busy Here",
+                    "603 Decline",
                     inv["vias"],
                     inv["from"],
                     inv["to_tagged"],
@@ -139,7 +284,7 @@ class DomruSipListener:
             except Exception:
                 pass
 
-        threading.Thread(target=_send_busy, daemon=True).start()
+        threading.Thread(target=_send_decline, daemon=True).start()
 
     def _set_registered(self, ok: bool) -> None:
         if self._registered != ok:
@@ -227,10 +372,15 @@ class DomruSipListener:
         call_id: str,
         cseq: str,
         contact: bool = False,
+        record_routes: Optional[list] = None,
+        body: bytes = b"",
+        content_type: str = "",
     ) -> bytes:
         lines = [f"SIP/2.0 {status}"]
         for v in vias:
             lines.append(f"Via: {v}")
+        for rr in (record_routes or []):
+            lines.append(f"Record-Route: {rr}")
         lines.append(f"From: {from_hdr}")
         lines.append(f"To: {to_hdr}")
         lines.append(f"Call-ID: {call_id}")
@@ -238,8 +388,10 @@ class DomruSipListener:
         if contact:
             lines.append(f"Contact: {self._contact_uri()}")
         lines.append(f"User-Agent: DomruIntercomPro/{_APP_VERSION}")
-        lines.append("Content-Length: 0")
-        return ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8")
+        if body and content_type:
+            lines.append(f"Content-Type: {content_type}")
+        lines.append(f"Content-Length: {len(body)}")
+        return ("\r\n".join(lines) + "\r\n\r\n").encode("utf-8") + body
 
     def _extract_messages(self, buf: bytes) -> Tuple[list, bytes]:
         msgs = []
@@ -260,7 +412,8 @@ class DomruSipListener:
             total = sep + 4 + cl
             if len(buf) < total:
                 break
-            msgs.append(head_str)
+            body_str = buf[sep + 4 : total].decode("utf-8", "ignore") if cl > 0 else ""
+            msgs.append((head_str, body_str))
             buf = buf[total:]
         return msgs, buf
 
@@ -302,8 +455,8 @@ class DomruSipListener:
             except Exception:
                 pass
 
-    def _handle_message(self, raw_msg: str) -> None:
-        first, headers, vias = _parse_headers(raw_msg)
+    def _handle_message(self, raw_msg: str, body_str: str = "") -> None:
+        first, headers, vias, record_routes = _parse_headers(raw_msg)
         if not first:
             return
 
@@ -343,34 +496,47 @@ class DomruSipListener:
 
         if method == "INVITE":
             to_tagged = to_h if ";tag=" in to_h.lower() else f"{to_h};tag={_rand_str(8)}"
+            remote_contact = _extract_sip_uri(headers.get("contact") or headers.get("m") or "") or _extract_sip_uri(from_h)
             now_m = time.monotonic()
             with self._invite_lock:
                 # Prune old declined IDs (> 20s)
                 self._declined_call_ids = {
                     k: v for k, v in self._declined_call_ids.items() if now_m - v < 20.0
                 }
-                if call_id in self._declined_call_ids:
-                    # Already declined/opened: re-send 486 Busy and never re-ring!
-                    self._send(self._build_response("486 Busy Here", vias, from_h, to_tagged, call_id, cseq))
+                if call_id in self._declined_call_ids or now_m < self._suppress_until:
+                    self._send(self._build_response("603 Decline", vias, from_h, to_tagged, call_id, cseq))
                     return
                 prev = self._active_invite
                 self._active_invite = {
                     "call_id": call_id,
                     "vias": vias,
+                    "record_routes": record_routes,
                     "from": from_h,
                     "to_tagged": to_tagged,
                     "cseq": cseq,
+                    "remote_contact": remote_contact,
+                    "sdp": body_str,
                 }
                 is_new = (not prev or prev.get("call_id") != call_id)
 
             self._send(self._build_response("100 Trying", vias, from_h, to_h, call_id, cseq))
-            self._send(self._build_response("180 Ringing", vias, from_h, to_tagged, call_id, cseq, contact=True))
+            self._send(
+                self._build_response(
+                    "180 Ringing", vias, from_h, to_tagged, call_id, cseq, contact=True, record_routes=record_routes
+                )
+            )
 
             if is_new:
                 try:
                     self.on_ring_start(self.acc_id, call_id)
                 except Exception:
                     pass
+
+        elif method == "ACK":
+            with self._invite_lock:
+                pending = self._pending_bye.get(call_id)
+            if pending and isinstance(pending.get("ack_ev"), threading.Event):
+                pending["ack_ev"].set()
 
         elif method == "CANCEL":
             to_tagged = to_h if ";tag=" in to_h.lower() else f"{to_h};tag={_rand_str(8)}"
@@ -381,6 +547,7 @@ class DomruSipListener:
                     self._active_invite = None
                 else:
                     inv = None
+                self._pending_bye.pop(call_id, None)
             if inv:
                 self._send(
                     self._build_response(
@@ -402,6 +569,7 @@ class DomruSipListener:
             with self._invite_lock:
                 if self._active_invite and self._active_invite.get("call_id") == call_id:
                     self._active_invite = None
+                self._pending_bye.pop(call_id, None)
             try:
                 self.on_ring_end(self.acc_id, call_id)
             except Exception:
@@ -490,8 +658,8 @@ class DomruSipListener:
                         if len(buf) > 131072:
                             break
                         msgs, buf = self._extract_messages(buf)
-                        for m in msgs:
-                            self._handle_message(m)
+                        for m_head, m_body in msgs:
+                            self._handle_message(m_head, m_body)
                     except socket.timeout:
                         continue
             except Exception:

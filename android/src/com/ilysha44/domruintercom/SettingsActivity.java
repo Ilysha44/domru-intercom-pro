@@ -51,7 +51,7 @@ import java.util.List;
 import java.util.Locale;
 
 public final class SettingsActivity extends Activity {
-    public static final String APP_VERSION = "2.5.1";
+    public static final String APP_VERSION = "2.5.2";
     public static final String GITHUB_REPO = "Ilysha44/domru-intercom-pro";
     public static final String EXTRA_ADD_ACCOUNT = "add_account";
     private static final int RF_THRESH_MIN = 35;

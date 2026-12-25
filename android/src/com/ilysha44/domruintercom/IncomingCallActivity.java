@@ -176,7 +176,7 @@ public final class IncomingCallActivity extends Activity {
             openBtn.setBackground(pill(Color.parseColor("#059669"), 16));
             statusLbl.setText("Вибрация остановлена, открываю дверь...");
             new Thread(() -> {
-                boolean ok = DomruApi.openDoor(this);
+                boolean ok = DomruApi.openDoorFast(this);
                 ui.post(() -> {
                     if (isFinishing() || isDestroyed()) return;
                     if (ok) {
